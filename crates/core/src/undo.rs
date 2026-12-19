@@ -8,7 +8,7 @@
 //! written over.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -58,28 +58,36 @@ pub struct Restored {
 
 #[derive(Default)]
 pub struct Undo {
+    /// The program.
+    pub git: PathBuf,
     store: PathBuf,
     /// What this session knows of the files.
     index: PathBuf,
     cwd: PathBuf,
-    /// Of this turn: where it began, the paths whose files are known, and the tree they make.
+    /// Of this turn: where it began, the paths whose files are known, those below them that were there and are not
+    /// kept, and the tree the known ones make.
     since: u64,
     covered: Vec<PathBuf>,
+    left_out: HashSet<PathBuf>,
     before: Option<String>,
+    /// Why the changes of this turn are not known.
+    failed: Option<String>,
     /// Why some files cannot be taken back.
     pub gap: Option<String>,
 }
 
 impl Undo {
     pub fn new(home: &Path, trace: &Path, cwd: &Path) -> Self {
-        Self { store: home.join("files.git"), index: trace.join("files.index"), cwd: real(cwd), ..Self::default() }
+        let (store, index) = (home.join("files.git"), trace.join("files.index"));
+        Self { git: "git".into(), store, index, cwd: real(cwd), ..Self::default() }
     }
 
     /// Forgets the turn before.
     pub fn begin(&mut self) {
         self.since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.covered.clear();
-        self.before = None;
+        self.left_out.clear();
+        (self.before, self.failed) = (None, None);
     }
 
     /// Keeps the files a command may change, as they are now.
@@ -87,8 +95,13 @@ impl Undo {
         if too_wide(&self.cwd) {
             self.gap = Some("This folder is too large to keep track of its files.".into());
         } else if let Err(e) = self.try_cover(command) {
-            self.gap = Some(format!("The files could not be kept: {e}"));
+            self.fail(&e);
         }
+    }
+
+    fn fail(&mut self, why: &io::Error) {
+        let why = format!("The files could not be kept: {why}");
+        (self.gap, self.failed) = (Some(why.clone()), Some(why));
     }
 
     fn try_cover(&mut self, command: &str) -> io::Result<()> {
@@ -100,9 +113,10 @@ impl Undo {
             if known(&self.covered, &folder) || known(&new, &folder) {
                 continue;
             }
-            match self.files_below(&folder) {
-                Ok(found) => {
-                    files.extend(found);
+            match self.files_below(&folder).and_then(|found| Ok((self.ignored_in(&found.folders)?, found))) {
+                Ok((ignored, found)) => {
+                    files.extend(found.files);
+                    self.left_out.extend(ignored);
                     new.push(folder);
                 }
                 Err(_) => {
@@ -115,28 +129,37 @@ impl Undo {
             }
         }
         if !new.is_empty() {
-            self.update(&new, files)?;
+            let left_out = self.update(&new, files)?;
+            self.left_out.extend(left_out);
             self.before = Some(self.tree(&self.index)?);
             self.covered.extend(new);
         }
         Ok(())
     }
 
-    /// The trees before and after the turn, if it changed something.
+    /// The trees before and after the turn, if it changed something, or why that is not known.
     pub fn finish(&mut self) -> Option<Record> {
+        if let Some(why) = self.failed.take() {
+            return Some(Record::Unkept { why });
+        }
         let before = self.before.take()?;
         let after = (|| {
             let covered = self.covered.clone();
-            let files = covered.iter().map(|c| self.files_below(c)).collect::<io::Result<Vec<_>>>()?;
-            self.update(&covered, files.concat())?;
+            let mut files = Vec::new();
+            for path in &covered {
+                files.extend(self.files_below(path)?.files);
+            }
+            // What was there and is not known would look new, and be deleted when the turn is taken back.
+            files.retain(|f| !f.ancestors().any(|above| self.left_out.contains(above)));
+            self.update(&covered, files)?;
             self.tree(&self.index)
         })();
         match after {
             Ok(after) if after != before => Some(Record::Changed { before, after, since: self.since }),
             Ok(_) => None,
             Err(e) => {
-                self.gap = Some(format!("The files could not be kept: {e}"));
-                None
+                self.fail(&e);
+                Some(Record::Unkept { why: self.failed.take()? })
             }
         }
     }
@@ -160,31 +183,53 @@ impl Undo {
     }
 
     /// The files at a path, without those git would ignore.
-    fn files_below(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+    fn files_below(&self, path: &Path) -> io::Result<Found> {
         if !fs::symlink_metadata(self.cwd.join(path)).is_ok_and(|m| m.is_dir()) {
-            return Ok(vec![path.to_path_buf()]);
+            return Ok(Found { files: vec![path.to_path_buf()], folders: Vec::new() });
         }
-        let (mut files, mut open) = (Vec::new(), vec![path.to_path_buf()]);
+        let (mut found, mut open) = (Found::default(), vec![path.to_path_buf()]);
         while let Some(folder) = open.pop() {
-            let mut list = self.git(&self.cwd.join(&folder), &self.store.join("none"));
-            for name in lines(&in_time(list.args(["ls-files", "-z", "--others", "--exclude-standard"]))?) {
-                let path = folder.join(name);
+            for path in self.list(&folder, &[])? {
                 // A repository in here is named, not listed.
-                if name.as_bytes().ends_with(b"/") { open.push(path) } else { files.push(path) }
+                if path.as_os_str().as_bytes().ends_with(b"/") { open.push(path) } else { found.files.push(path) }
             }
-            if files.len() > MAX_FILES {
+            if found.files.len() > MAX_FILES {
                 return Err(io::Error::other("too many files"));
             }
+            found.folders.push(folder);
         }
-        Ok(files)
+        Ok(found)
     }
 
-    /// Brings what is known of `covered` up to date. `files` are the ones that are there now.
-    fn update(&self, covered: &[PathBuf], files: Vec<PathBuf>) -> io::Result<()> {
+    /// What git ignores in these folders. One that is ignored as a whole stands for everything in it.
+    fn ignored_in(&self, folders: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        let lists = folders.iter().map(|folder| self.list(folder, &["--ignored", "--directory"]));
+        Ok(lists.collect::<io::Result<Vec<_>>>()?.concat())
+    }
+
+    /// What git finds in a folder, by the rules of the repository it is in.
+    fn list(&self, folder: &Path, how: &[&str]) -> io::Result<Vec<PathBuf>> {
+        let place = self.cwd.join(folder);
+        let git = |top: &Path| {
+            let mut git = self.git(&place, &self.store.join("none"));
+            git.env("GIT_WORK_TREE", top);
+            git
+        };
+        let ignored = |top: &&Path| git(top).args(["check-ignore", "-q", "."]).status().is_ok_and(|s| s.success());
+        // In a folder that is ignored itself, its own rules are all there is to go by.
+        let top = place.ancestors().find(|d| d.join(".git").exists()).filter(|top| *top == place || !ignored(top));
+        let mut list = git(top.unwrap_or(&place));
+        let names = in_time(list.args(["ls-files", "-z", "--others", "--exclude-standard"]).args(how))?;
+        Ok(lines(&names).map(|name| folder.join(name)).collect())
+    }
+
+    /// Brings what is known of `covered` up to date. `files` are the ones that are there now. Returns those that are
+    /// too large, or cannot be read.
+    fn update(&self, covered: &[PathBuf], files: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
         let listed = output(self.git(&self.cwd, &self.index).args(["ls-files", "-z", "--cached"]), b"")?;
         let known: HashSet<&Path> =
             lines(&listed).map(Path::new).filter(|p| covered.iter().any(|c| p.starts_with(c))).collect();
-        let mut total = 0;
+        let (mut total, mut left_out) = (0, Vec::new());
         let mut paths: Vec<&Path> = known.iter().copied().collect();
         for file in files.iter().filter(|f| !known.contains(f.as_path())) {
             let path = self.cwd.join(file);
@@ -193,12 +238,15 @@ impl Undo {
             if m.is_symlink() || m.is_file() && m.len() <= MAX_FILE && fs::File::open(&path).is_ok() {
                 total += m.len();
                 paths.push(file);
+            } else {
+                left_out.push(file.clone());
             }
         }
         if total > MAX_TOTAL {
             return Err(io::Error::other("the files are too large"));
         }
-        self.stage(&self.index, &paths)
+        self.stage(&self.index, &paths)?;
+        Ok(left_out)
     }
 
     /// Puts the files at `paths` into the index, and takes out those that are gone.
@@ -212,9 +260,28 @@ impl Undo {
         };
         // Where a link took the place of a folder, the files behind it are others.
         let mut links = HashMap::new();
-        let (behind, here): (Vec<&Path>, Vec<&Path>) = paths.iter().partition(|p| self.behind_link(p, &mut links));
-        update(&["--force-remove"], &behind)?;
+        let respelled = self.respelled(paths);
+        let (gone, here): (Vec<&Path>, Vec<&Path>) =
+            paths.iter().partition(|p| respelled.contains(*p) || self.behind_link(p, &mut links));
+        update(&["--force-remove"], &gone)?;
         update(&["--add", "--remove", "--replace"], &here)
+    }
+
+    /// Paths that are there only because the disk does not tell `A` from `a`: the file has got another name.
+    fn respelled<'a>(&self, paths: &[&'a Path]) -> HashSet<&'a Path> {
+        let mut alike: HashMap<String, Vec<&Path>> = HashMap::new();
+        for path in paths {
+            alike.entry(path.to_string_lossy().to_lowercase()).or_default().push(path);
+        }
+        let mut names: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
+        let mut spelled_so = |path: &Path| {
+            path.ancestors().filter_map(|p| Some((p.parent()?, p.file_name()?))).all(|(folder, name)| {
+                let read = || fs::read_dir(self.cwd.join(folder)).into_iter().flatten().flatten();
+                names.entry(folder.into()).or_insert_with(|| read().map(|e| e.file_name()).collect()).contains(name)
+            })
+        };
+        let several = alike.into_values().filter(|paths| paths.len() > 1).flatten();
+        several.filter(|path| !spelled_so(path)).collect()
     }
 
     fn behind_link<'a>(&self, path: &'a Path, links: &mut HashMap<&'a Path, bool>) -> bool {
@@ -298,7 +365,10 @@ impl Undo {
             return Ok(());
         }
         let store = self.store.to_string_lossy();
-        output(Command::new("git").args(["init", "-q", "--bare", "--template=", &store]).stdout(Stdio::null()), b"")?;
+        output(
+            Command::new(&self.git).args(["init", "-q", "--bare", "--template=", &store]).stdout(Stdio::null()),
+            b"",
+        )?;
         fs::create_dir_all(self.store.join("info"))?;
         fs::write(self.store.join("info/exclude"), IGNORED)?;
         fs::write(self.store.join("info/attributes"), ATTRIBUTES)
@@ -307,7 +377,7 @@ impl Undo {
     /// Git for the files below `folder`. Neither the person's settings nor those of a repository in there count: they
     /// could start programs, outside the sandbox.
     fn git(&self, folder: &Path, index: &Path) -> Command {
-        let mut git = Command::new("git");
+        let mut git = Command::new(&self.git);
         for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(b"GIT_")) {
             git.env_remove(name);
         }
@@ -328,12 +398,21 @@ pub fn turns(records: &[Record]) -> (Vec<Turn>, Vec<Turn>) {
                 done.push(Turn { before, after, since: *since, message });
                 undone.clear();
             }
+            // Taking back an earlier one would leave this one's changes in between.
+            Record::Unkept { .. } => (done, undone) = (Vec::new(), Vec::new()),
             Record::Undone { .. } => undone.extend(done.pop()),
             Record::Redone { .. } => done.extend(undone.pop()),
             _ => {}
         }
     }
     (done, undone)
+}
+
+#[derive(Default)]
+struct Found {
+    files: Vec<PathBuf>,
+    /// The folder that was looked through, and the repositories in it.
+    folders: Vec<PathBuf>,
 }
 
 struct Difference {
@@ -519,13 +598,64 @@ mod tests {
         let mut p = Place::new("ignored");
         p.write(".gitignore", ".env\n");
         p.write(".env", "SECRET");
-        p.write("large", "");
         fs::File::create(p.cwd.join("video")).unwrap().set_len(MAX_FILE + 1).unwrap();
-        std::thread::sleep(Duration::from_millis(1100));
-        let turn = p.turn(&["echo > .gitignore; echo small > video"]).unwrap();
+        fs::File::create(p.cwd.join("data")).unwrap().set_len(MAX_FILE + 1).unwrap();
+        // Two of them get a new file in the place of the old one, as `sed -i` does it.
+        let commands = ["echo > .gitignore; echo small > video", "echo NEW > t; mv t .env; echo small > t; mv t data"];
+        let turn = p.turn(&commands).unwrap();
         let back = p.undo.restore(&turn, false).unwrap();
-        assert_eq!((Place::names(&back.files), Place::names(&back.kept)), (vec![".gitignore"], vec![".env", "video"]));
-        assert_eq!(p.read(".env").as_deref(), Some("SECRET"));
+        assert_eq!((Place::names(&back.files), back.kept.len()), (vec![".gitignore"], 0));
+        assert_eq!((p.read(".env").as_deref(), p.read("data").as_deref()), (Some("NEW\n"), Some("small\n")));
+        assert!(p.turn(&["echo KEY=2 > .env; echo 2 > video"]).is_some(), "they are known from now on");
+    }
+
+    #[test]
+    fn the_rules_of_the_repository_hold_in_a_folder_of_it() {
+        let mut p = Place::new("above");
+        p.write(".gitignore", ".env\nout/\n");
+        p.write("app/.env", "SECRET");
+        p.write("app/a", "1");
+        p.write("out/app/a", "1");
+        assert!(Command::new("git").args(["init", "-q"]).arg(&p.cwd).status().unwrap().success());
+        let top = p.cwd.clone();
+        // In a folder that is ignored as a whole they would leave nothing to keep.
+        for (folder, files) in [("app", vec!["a"]), ("out/app", vec![".env", "a"])] {
+            p.cwd = top.join(folder);
+            p.undo = Undo::new(top.parent().unwrap(), &top.with_file_name("trace"), &p.cwd);
+            let turn = p.turn(&["echo 2 | tee a .env > /dev/null"]).unwrap();
+            assert_eq!(Place::names(&p.undo.restore(&turn, false).unwrap().files), files, "{folder}");
+            fs::remove_file(top.with_file_name("trace").join("files.index")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_can_get_the_same_name_in_another_case() {
+        let mut p = Place::new("case");
+        p.write("Src/Button.tsx", "one");
+        let commands = ["mv Src/Button.tsx Src/button.tsx; cp Src/button.tsx t; mv t Src/button.tsx", "mv Src src"];
+        let turn = p.turn(&commands).unwrap();
+        let names = |p: &Place, folder: &str| -> Vec<String> {
+            let entries = fs::read_dir(p.cwd.join(folder)).unwrap().flatten();
+            entries.map(|e| e.file_name().into_string().unwrap()).collect()
+        };
+        p.undo.restore(&turn, false).unwrap();
+        assert_eq!((names(&p, "Src"), p.read("Src/Button.tsx").as_deref()), (vec!["Button.tsx".into()], Some("one")));
+        p.undo.restore(&turn, true).unwrap();
+        assert_eq!((names(&p, "src"), p.read("src/button.tsx").as_deref()), (vec!["button.tsx".into()], Some("one")));
+    }
+
+    #[test]
+    fn a_turn_whose_files_are_not_known_is_not_passed_over() {
+        let mut p = Place::new("unkept");
+        p.write("a", "1");
+        p.undo.begin();
+        p.undo.cover("make");
+        fs::write(p.undo.index.with_extension("index.lock"), "").unwrap();
+        p.write("a", "2");
+        let record = p.undo.finish().unwrap();
+        assert!(matches!(record, Record::Unkept { .. }), "{record:?}");
+        let before = Record::Changed { before: "a".into(), after: "b".into(), since: 0 };
+        assert!(turns(&[before, record]).0.is_empty(), "an earlier turn is not taken back in its place");
     }
 
     #[test]

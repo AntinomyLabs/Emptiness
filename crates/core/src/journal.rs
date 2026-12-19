@@ -60,6 +60,10 @@ pub enum Record {
         after: String,
         since: u64,
     },
+    /// The turn may have changed files, but the ones from before could not be kept.
+    Unkept {
+        why: String,
+    },
     /// The person took the changes of a turn back, or brought them again.
     Undone {
         files: Vec<PathBuf>,

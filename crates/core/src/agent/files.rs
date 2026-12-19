@@ -55,8 +55,9 @@ impl Agent {
     }
 
     /// Why some files of this session could not be kept.
-    pub fn undo_gap(&self) -> Option<&str> {
-        self.undo.gap.as_deref()
+    pub fn undo_gap(&self) -> Option<String> {
+        let recorded = |r: &Record| if let Record::Unkept { why } = r { Some(why.clone()) } else { None };
+        self.undo.gap.clone().or_else(|| self.history().iter().rev().find_map(recorded))
     }
 
     /// The model hears of it with the next message.

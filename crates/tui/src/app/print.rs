@@ -226,7 +226,7 @@ impl<W: Write> App<W> {
                 Record::Stopped { why } => self.print_stopped(why),
                 Record::Undone { files } => self.notice("undo", &names(files)),
                 Record::Redone { files } => self.notice("redo", &names(files)),
-                Record::Changed { .. } => {}
+                Record::Changed { .. } | Record::Unkept { .. } => {}
             }
         }
         self.end_stream();
