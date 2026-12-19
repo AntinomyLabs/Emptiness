@@ -84,7 +84,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Ctrl+C | Stop; twice to quit |
 | `?` | Show all keys |
 
-Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
+The model can ask for several commands at once. They run one after another, so that a later one can build on an earlier one. Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
 
 `/undo` takes back everything a turn did to the files of your project, named or not, and can be repeated for earlier turns, also after a restart. A file that changed since then is left alone. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
 

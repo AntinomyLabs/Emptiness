@@ -128,6 +128,30 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     assert!(edit.removed[0].starts_with("output: 1 2 3"), "{edit:?}");
 }
 
+/// The prompt promises it.
+#[tokio::test]
+async fn several_calls_run_in_order_and_their_results_come_back_together() {
+    let mut r = rig(
+        "several",
+        Box::new(|n, _| match n {
+            0 => now(vec![
+                bash("t1", "write", "sleep 0.3; echo one > f; exit 4"),
+                bash("t2", "add", "echo two >> f"),
+                bash("t3", "read", "cat f"),
+            ]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 2);
+    let second = r.sent(1);
+    let results = second["messages"][2]["content"].as_array().unwrap();
+    let ids: Vec<_> = results.iter().map(|r| r["tool_use_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["t1", "t2", "t3"]);
+    assert!(results[0]["content"].as_str().unwrap().starts_with("[exit 4, "));
+    assert!(results[2]["content"].as_str().unwrap().starts_with("one\ntwo\n[exit 0, "), "{results:#?}");
+}
+
 #[tokio::test]
 async fn an_edit_the_api_refuses_is_undone_and_no_message_is_lost() {
     let mut r = rig(
