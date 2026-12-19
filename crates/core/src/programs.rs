@@ -1,7 +1,8 @@
-//! Which program a command needs to run outside the sandbox, as far as its text tells.
+//! Finding programs: those this one starts itself, and those a command needs to run outside the sandbox, as far as its
+//! text tells.
 //!
-//! This is only what the person is offered to let out. The system makes sure that nothing else gets out with it, so a
-//! wrong guess opens nothing.
+//! The latter are only what the person is offered to let out. The system makes sure that nothing else gets out with
+//! them, so a wrong guess opens nothing.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -39,6 +40,15 @@ const RUNNERS: [&str; 24] = [
 ];
 /// What came with the system works in the sandbox, or is a tool for every purpose.
 const SYSTEM: [&str; 4] = ["/bin", "/sbin", "/usr/bin", "/usr/sbin"];
+
+/// A program of that name, but none from a folder below one of `writable`: a command could have put it there, to be
+/// started outside the sandbox. Such a folder is at the front of `PATH` when a project's virtual environment is active.
+pub fn trusted(name: &str, writable: &[PathBuf]) -> Option<PathBuf> {
+    let within = |path: &Path| path.ancestors().any(|above| writable.contains(&real(above)));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders = std::env::split_paths(&path).filter(|dir| dir.is_absolute() && !within(dir));
+    folders.map(|dir| dir.join(name)).find(|program| program.is_file() && !within(&real(program)))
+}
 
 /// The programs a command starts, without those it makes no sense to offer. What lies below one of `writable` could be
 /// replaced by a command, and then something else would get out.

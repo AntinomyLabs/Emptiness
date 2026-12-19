@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::Usage;
+use crate::sandbox::Sandbox;
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -137,9 +138,9 @@ impl Session {
 
     /// Said once, before the person's first message. Instructions in the project are named, not loaded: whether to
     /// read them is the model's decision like any other.
-    pub fn environment(&self, limits: &str) -> String {
+    pub fn environment(&self, sandbox: &Sandbox) -> String {
         let run = |program: &str, args: &[&str]| {
-            let out = Command::new(program).args(args).current_dir(&self.cwd).output().ok()?;
+            let out = Command::new(sandbox.program(program)).args(args).current_dir(&self.cwd).output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             (out.status.success() && !text.is_empty()).then_some(text)
         };
@@ -148,7 +149,7 @@ impl Session {
         if let Some(root) = &root {
             lines.push(format!("git repository: {}", root.display()));
         }
-        lines.push(format!("sandbox: {limits}"));
+        lines.push(format!("sandbox: {}", sandbox.describe()));
         lines.extend(run("uname", &["-srm"]).map(|s| format!("system: {s}")));
         lines.extend(run("date", &["+%Y-%m-%d"]).map(|s| format!("date: {s}")));
         let top = root.as_deref().unwrap_or(&self.cwd);
@@ -193,6 +194,7 @@ mod tests {
         first.save(&Meta { cwd: a.clone(), title: "fix it".into(), ..Meta::default() }).unwrap();
         let past = Session::past(&home, &a);
         assert_eq!(past.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["fix it"]);
+        use crate::sandbox::Mode;
         // Going back to an older session makes it the last one.
         let second = Session::create(&home, &a).unwrap();
         fs::write(second.dir.join("transcript.json"), "{}").unwrap();
@@ -200,6 +202,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(first.dir.join("transcript.json"), old).unwrap();
         assert_eq!(Session::last(&home, &a).unwrap().dir, first.dir);
-        assert!(first.environment("none").contains("project instructions: "));
+        assert!(first.environment(&Sandbox::new(Mode::Yolo, &home, &first.cwd)).contains("project instructions: "));
     }
 }

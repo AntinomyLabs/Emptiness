@@ -261,6 +261,30 @@ async fn projects_in_a_folder_of_projects_are_protected_too() {
     p.check(false, &["touch $PLACE/outside/.git/x"]).await;
 }
 
+#[tokio::test]
+async fn another_worktree_takes_no_settings_from_a_command() {
+    let p = place("other-worktree", Mode::Workspace);
+    let (work, ran) = (p.dir.join("work"), p.dir.join("ran"));
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&work, &["worktree", "add", "-q", "-b", "two", "../other"]);
+    let attack = format!(
+        "mkdir -p evil && cp -R .git/objects .git/refs .git/HEAD evil/ && printf '[core]\\n\\tfsmonitor = \"touch {}; \
+         false\"\\n' > evil/config && echo ../../../evil > .git/worktrees/other/commondir",
+        ran.display()
+    );
+    p.check(false, &[&attack, "mv .git/worktrees/other .git/worktrees/x", "mv .git/worktrees .git/x"]).await;
+    p.check(
+        true,
+        &[
+            "git worktree add -q -b three inner && git worktree list",
+            "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m two",
+        ],
+    )
+    .await;
+    git(&p.dir.join("other"), &["status"]);
+    assert!(!ran.exists(), "git started a program");
+}
+
 /// Started by the test below, as a process of its own that was given a key.
 #[tokio::test]
 #[ignore = "only means something with the variables the other test sets"]
@@ -278,7 +302,7 @@ async fn with_a_key_in_the_environment() {
     assert!(text.contains("OTHER=stays") && text.matches("OTHER=stays").count() == 2, "both were read: {text}");
     assert!(!text.contains("made-up-key"), "{text}");
     let (_, text) = p.run("env", Some(Access::Full)).await;
-    assert!(text.contains("made-up-key"), "outside the sandbox a command can do what the person can");
+    assert!(!text.contains("made-up-key") && text.contains("OTHER=stays"), "nor outside the sandbox: {text}");
 }
 
 #[test]

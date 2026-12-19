@@ -136,6 +136,11 @@ impl Sandbox {
         programs::named(command, &self.writable())
     }
 
+    /// A program to be started outside the sandbox without asking.
+    pub fn program(&self, name: &str) -> PathBuf {
+        programs::trusted(name, &self.writable()).unwrap_or_else(|| Path::new("/usr/bin").join(name))
+    }
+
     /// Where commands can write, in the project or beside it.
     fn writable(&self) -> Vec<PathBuf> {
         let temporary = [PathBuf::from("/private/tmp"), real(&std::env::temp_dir())];
@@ -171,13 +176,22 @@ impl Sandbox {
         }
     }
 
-    /// `line` for bash, held to the limits unless `access` lifts them.
+    /// `line` for bash, held to the limits unless `access` lifts them. No command gets the sign-ins of this program.
     pub fn command(&self, line: &str, access: Option<Access>, session: &Path) -> io::Result<Command> {
-        if self.mode == Mode::Yolo || access == Some(Access::Full) {
-            let mut command = Command::new("bash");
-            command.args(["-lc", line]);
-            return Ok(command);
+        let mut command = if self.mode == Mode::Yolo || access == Some(Access::Full) {
+            Command::new(self.program("bash"))
+        } else {
+            self.held(access, session)?
+        };
+        command.args(["-lc", line]);
+        for (name, _) in variables::sign_ins() {
+            command.env_remove(name);
         }
+        Ok(command)
+    }
+
+    /// Bash inside the sandbox.
+    fn held(&self, access: Option<Access>, session: &Path) -> io::Result<Command> {
         if !Self::supported() {
             return Err(io::Error::other("there is no sandbox for this system"));
         }
@@ -191,10 +205,7 @@ impl Sandbox {
             define.push(path);
             command.arg(define);
         }
-        command.args(["--", "bash", "-lc", line]);
-        for (name, _) in variables::sign_ins() {
-            command.env_remove(name);
-        }
+        command.args(["--", "bash"]);
         if self.mode == Mode::ReadOnly {
             let tmp = session.join("tmp");
             fs::create_dir_all(&tmp)?;
@@ -284,7 +295,8 @@ impl Rules {
 struct Repository {
     /// `.git` in the folder, whether it exists or not.
     entry: PathBuf,
-    /// Where it leads: the repository, and the one it shares its objects with when it is a linked worktree.
+    /// Where it leads: the repository, the one it shares its objects with when it is a linked worktree, and the folders
+    /// of the other worktrees.
     dirs: Vec<PathBuf>,
     common: Option<PathBuf>,
     /// Whether the repository knows the folder. A `.git` file can name any repository there is.
@@ -308,7 +320,11 @@ impl Repository {
             folder.ancestors().any(|a| dir.starts_with(a.join(".git")))
                 || back.is_some_and(|b| real(&dir.join(b.trim())) == real(&entry))
         });
+        // Other worktrees take settings from their own folder in here.
+        let worktrees = common.iter().filter_map(|c| fs::read_dir(c.join("worktrees")).ok()).flatten().flatten();
         let mut dirs: Vec<PathBuf> = dir.into_iter().chain(common.clone()).collect();
+        dirs.extend(worktrees.map(|e| e.path()));
+        dirs.sort();
         dirs.dedup();
         Self { entry, dirs, common, belongs }
     }

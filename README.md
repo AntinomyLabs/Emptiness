@@ -127,7 +127,7 @@ Limits are enforced by macOS (Seatbelt) for the command and everything it starts
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- Keys in environment variables that belong to Claude or DeepSeek are kept from commands in the sandbox. Other variables are not, and neither are keys in a file such as `~/.zshrc` or in other programs that are running. `/login` is the safer way.
+- No command gets the environment variables of the providers, which begin with `ANTHROPIC_` or `DEEPSEEK_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, or the variables a container was started with. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.

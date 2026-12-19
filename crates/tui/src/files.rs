@@ -16,20 +16,26 @@ const FRESH: Duration = Duration::from_secs(10);
 /// The files under a folder, listed beside everything else that goes on.
 #[derive(Default)]
 pub struct Files {
+    /// The program that lists them. Without it they are looked for one by one.
+    pub git: PathBuf,
     found: Vec<String>,
     made: Option<Instant>,
     coming: Option<Receiver<Vec<String>>>,
 }
 
 impl Files {
+    pub fn new(git: PathBuf) -> Self {
+        Self { git, ..Self::default() }
+    }
+
     /// Makes the list when there is none, or only an old one.
     pub fn look(&mut self, folder: &Path) {
         if self.coming.is_some() || self.made.is_some_and(|m| m.elapsed() < FRESH) {
             return;
         }
         let (to, coming) = channel();
-        let folder = folder.to_path_buf();
-        std::thread::spawn(move || to.send(tracked(&folder).unwrap_or_else(|| walk(&folder))));
+        let (git, folder) = (self.git.clone(), folder.to_path_buf());
+        std::thread::spawn(move || to.send(tracked(&git, &folder).unwrap_or_else(|| walk(&folder))));
         self.coming = Some(coming);
     }
 
@@ -50,8 +56,8 @@ impl Files {
 
 /// What git knows or would add. Its settings may come from a repository nobody has checked, so nothing in them that
 /// starts a program is used.
-fn tracked(folder: &Path) -> Option<Vec<String>> {
-    let out = Command::new("git")
+fn tracked(git: &Path, folder: &Path) -> Option<Vec<String>> {
+    let out = Command::new(git)
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .current_dir(folder)
@@ -154,7 +160,7 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "target\n.*\n").unwrap();
         let init = Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
         assert!(init.success());
-        let mut files = Files::default();
+        let mut files = Files::new("git".into());
         files.look(&dir);
         while files.busy() {
             files.get();

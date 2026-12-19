@@ -14,6 +14,7 @@ impl Agent {
     /// Keeps what `command` may change.
     pub(super) async fn keep_files(&mut self, command: &str) {
         let command = command.to_string();
+        self.undo.git = self.sandbox.program("git"); // folders may have been added
         self.aside(move |undo| undo.cover(&command)).await;
     }
 

@@ -137,7 +137,7 @@ impl<W: Write> App<W> {
             suggesting: Suggest::Nothing,
             suggestions: Menu::default(),
             dismissed: None,
-            files: Files::default(),
+            files: Files::new(agent.sandbox.program("git")),
             cwd: agent.cwd().to_path_buf(),
             show_keys: false,
             input: Input::default(),
@@ -163,6 +163,7 @@ impl<W: Write> App<W> {
         (self.inbox, self.cancel, self.meter) = (agent.inbox.clone(), agent.cancel.clone(), agent.meter());
         (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
         (self.reach, self.dirty) = (reach(&agent.sandbox), true);
+        self.files.git = agent.sandbox.program("git");
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.

@@ -128,7 +128,8 @@ impl Agent {
         events: UnboundedSender<Event>,
     ) -> io::Result<Self> {
         let transcript = Transcript::open(&session.dir, &session.trace)?;
-        let undo = Undo::new(session.home(), &session.trace, &session.cwd);
+        let mut undo = Undo::new(session.home(), &session.trace, &session.cwd);
+        undo.git = sandbox.program("git");
         let mut meta = session.load();
         if meta.prompt.is_empty() {
             (meta.prompt, meta.instructions) = (PROMPT.into(), PROMPT.into());
@@ -208,7 +209,7 @@ impl Agent {
             self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         }
         if self.transcript.is_empty() {
-            self.transcript.push_user(&(self.session.environment(&limits) + text));
+            self.transcript.push_user(&(self.session.environment(&self.sandbox) + text));
             self.meta.limits = limits;
         } else {
             self.transcript.push_user(text);
