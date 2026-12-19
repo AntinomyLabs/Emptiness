@@ -16,6 +16,8 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     if message.trim().is_empty() {
         return Err("there is no message".into());
     }
+    host.agent
+        .note("nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work.");
     let end = {
         let turn = std::pin::pin!(host.agent.turn(&message));
         tokio::select! {

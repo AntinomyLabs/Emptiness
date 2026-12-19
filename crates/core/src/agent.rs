@@ -302,6 +302,11 @@ impl Agent {
         }
     }
 
+    /// Tells the model something along with the person's next message.
+    pub fn note(&mut self, text: &str) {
+        self.meta.notes.push(format!("[harness] {text}"));
+    }
+
     /// Tells the model about the sandbox again after something about it changed.
     fn note_limits(&mut self) {
         let limits = self.sandbox.describe();
