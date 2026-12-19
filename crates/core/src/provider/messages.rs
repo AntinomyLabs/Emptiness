@@ -24,19 +24,24 @@ pub struct Connection(Mutex<Option<(Auth, Client)>>);
 
 impl Connection {
     /// `builder` sets what the service needs; the key comes from `auth`.
-    pub fn client(&self, auth: &Auth, builder: impl FnOnce() -> ClientBuilder) -> Result<Client, Failure> {
+    pub fn client(&self, auth: &Auth, builder: impl Fn() -> ClientBuilder) -> Result<Client, Failure> {
         let mut kept = self.0.lock().unwrap();
         if let Some((_, client)) = kept.as_ref().filter(|k| k.0 == *auth) {
             return Ok(client.clone());
         }
-        // The loop has its own retries, which the person can see.
-        let builder = builder().max_retries(0);
-        let builder = match &auth.key {
-            Key::Api(key) => builder.api_key(key.reveal()),
-            Key::Bearer(token) => builder.auth_token(token.reveal()),
-            Key::Ambient => builder,
+        let builder = || {
+            // The loop has its own retries, which the person can see.
+            let builder = builder().max_retries(0);
+            match &auth.key {
+                Key::Api(key) => builder.api_key(key.reveal()),
+                Key::Bearer(token) => builder.auth_token(token.reveal()),
+                Key::Ambient => builder,
+            }
         };
-        let client = builder.build().map_err(|e| Failure::fatal(e.to_string()))?;
+        let client = builder().build();
+        #[cfg(target_os = "linux")]
+        let client = client.or_else(|_| super::certificates::bring(builder())?.build());
+        let client = client.map_err(|e| Failure::fatal(e.to_string()))?;
         *kept = Some((auth.clone(), client.clone()));
         Ok(client)
     }

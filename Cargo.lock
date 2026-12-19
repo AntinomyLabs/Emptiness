@@ -392,6 +392,7 @@ dependencies = [
  "sha2",
  "similar",
  "tokio",
+ "webpki-root-certs",
 ]
 
 [[package]]

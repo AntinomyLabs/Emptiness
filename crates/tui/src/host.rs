@@ -30,6 +30,10 @@ pub struct Feed {
 impl Host {
     pub fn new(options: &Options) -> Result<Self, String> {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !std::env::split_paths(&path).any(|folder| folder.join("bash").is_file()) {
+            return Err("commands are run with bash, which is not installed here".into());
+        }
         let (sender, events) = unbounded_channel();
         let (asks, questions) = unbounded_channel();
         let session = if options.resume {

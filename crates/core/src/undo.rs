@@ -368,9 +368,28 @@ fn inside(folder: &Path, path: &Path) -> Option<PathBuf> {
     (!inner.components().any(|c| c == Component::ParentDir)).then_some(inner)
 }
 
+/// Whether the file is new since then. One that cannot tell its age is not: it would be deleted.
 fn made_since(path: &Path, since: SystemTime) -> bool {
-    let made = fs::symlink_metadata(path).and_then(|m| m.created().or(m.modified()));
-    made.is_ok_and(|t| t >= since)
+    made(path).is_some_and(|t| t >= since)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn made(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path).and_then(|m| m.created()).ok()
+}
+
+/// The standard library does not know this in a program that is linked statically.
+#[cfg(target_os = "linux")]
+fn made(path: &Path) -> Option<SystemTime> {
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: all zeros is a valid `statx`, and both pointers are good for the length of the call.
+    let (done, stat) = unsafe {
+        let mut stat: libc::statx = std::mem::zeroed();
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        (libc::statx(libc::AT_FDCWD, path.as_ptr(), flags, libc::STATX_BTIME, &mut stat), stat)
+    };
+    let known = done == 0 && stat.stx_mask & libc::STATX_BTIME != 0;
+    known.then(|| UNIX_EPOCH + Duration::new(stat.stx_btime.tv_sec.max(0) as u64, stat.stx_btime.tv_nsec))
 }
 
 fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {

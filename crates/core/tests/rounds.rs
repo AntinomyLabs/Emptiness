@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use emptiness_core::Person;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
 use emptiness_core::session::Meta;
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Record, Sandbox, Session};
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -24,7 +26,8 @@ fn agent(
     std::fs::write(home.join("auth.json"), keys).unwrap();
     let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
     let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek)]);
-    let sandbox = Sandbox::new(Mode::Workspace, home, &session.cwd);
+    let mode = if Sandbox::supported() { Mode::Workspace } else { Mode::Yolo };
+    let sandbox = Sandbox::new(mode, home, &session.cwd);
     let (tx, events) = unbounded_channel();
     (Agent::new(accounts, session, Model::find(model).unwrap(), effort, sandbox, tx).unwrap(), events)
 }
@@ -392,6 +395,7 @@ async fn a_short_command_and_a_stopped_one_refresh_nothing() {
 }
 
 /// Runs one turn with these calls in a row, and answers every question with `key`.
+#[cfg(target_os = "macos")]
 async fn asked(name: &str, calls: Vec<Value>, key: &'static str) -> (Rig, Vec<String>) {
     let mut calls = calls.into_iter();
     let mut r = rig(name, Box::new(move |_, _| now(vec![calls.next().unwrap_or_else(|| say("Done."))])));
@@ -413,6 +417,7 @@ async fn asked(name: &str, calls: Vec<Value>, key: &'static str) -> (Rig, Vec<St
     (r, seen)
 }
 
+#[cfg(target_os = "macos")]
 fn wants(id: &str, access: &str, command: &str) -> Value {
     let mut call = bash(id, "", command);
     call["input"]["access"] = access.into();
@@ -488,6 +493,7 @@ async fn the_network_opens_for_the_session_and_the_model_is_told() {
     assert!(r.sent(2).to_string().contains("The network is open."));
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn stopping_at_a_question_ends_the_turn() {
     let mut r = rig("ask-stop", Box::new(|_, _| now(vec![wants("t1", "full", "touch x"), bash("t2", "", "touch y")])));

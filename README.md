@@ -9,11 +9,11 @@ The model gets one tool, `bash`, and a context it can edit itself. Commands run 
 Written in Rust. Works with Claude and DeepSeek models.
 
 > [!NOTE]
-> Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS; other systems are not supported yet.
+> Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS. On Linux there is none yet, so use Emptiness there in a container or a virtual machine.
 
 ## Quickstart
 
-Install with Rust 1.94.1 or newer:
+Install on macOS or Linux with Rust 1.94.1 or newer:
 
 ```shell
 cargo install --locked --git https://github.com/AntinomyLabs/Emptiness emptiness
@@ -25,6 +25,8 @@ Start it in the directory you want to work in:
 cd /path/to/project
 emptiness
 ```
+
+On Linux, add `--yolo`: without a sandbox, commands have all of your permissions.
 
 Run `/login` and choose a provider:
 
@@ -160,6 +162,14 @@ git clone https://github.com/AntinomyLabs/Emptiness
 cd Emptiness
 cargo test --workspace
 ```
+
+To build programs for Linux that run on any distribution, for `x86_64` and `aarch64`, on a computer with Docker:
+
+```shell
+./scripts/build-linux.sh
+```
+
+They end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
 
 To try the interface without an account, start the mock server:
 

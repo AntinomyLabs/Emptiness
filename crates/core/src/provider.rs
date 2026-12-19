@@ -4,6 +4,8 @@
 //! sign-ins nor talks to the terminal: [`crate::auth`] keeps what `sign_in` returns and hands it back with each request,
 //! and questions go through [`Person`]. To add one, implement [`Provider`] and name it in [`all`].
 
+#[cfg(target_os = "linux")]
+mod certificates;
 pub mod claude;
 pub mod deepseek;
 mod messages;
