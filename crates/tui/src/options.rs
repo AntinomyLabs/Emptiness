@@ -1,0 +1,144 @@
+//! The command line and the environment.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use emptiness_core::agent::REFRESH_AFTER;
+use emptiness_core::session::home;
+use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, models};
+
+use crate::settings;
+
+const USAGE: &str = "\
+Emptiness: a coding agent that works through bash and manages its own context
+
+usage: emptiness [options] [message]
+
+  -c, --continue        resume the last session in this directory
+  -r, --resume          choose an earlier session of this directory
+  -p, --print           print the answer to the message (or standard input) and exit
+      --model NAME      opus (default), sonnet, fable, deepseek, or a full model ID
+      --effort LEVEL    low, medium, high (default), xhigh, max
+      --sandbox MODE    workspace (default): commands write only in the project
+                        read-only: they change nothing   off: no limits
+      --network         open the network to sandboxed commands
+      --add-dir DIR     another folder that commands may write in; can be repeated
+  -h, --help
+  -V, --version
+
+Inside the sandbox commands run without asking. What needs more is asked about first.
+
+sign in:  /login, or set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY
+also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
+          EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
+          EMPTINESS_KEEP_CACHE=off (or seconds, 240)";
+
+pub struct Options {
+    pub message: String,
+    /// Go on with the last session, or choose one.
+    pub resume: bool,
+    pub choose: bool,
+    pub print: bool,
+    pub model: Model,
+    pub effort: String,
+    pub keep_cache: Option<Duration>,
+    pub sandbox: Mode,
+    pub network: bool,
+    pub folders: Vec<PathBuf>,
+}
+
+/// Reads the command line. `None` when it only asked for a text that is printed already.
+pub fn parse() -> Result<Option<Options>, String> {
+    let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
+    let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
+    let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("emptiness {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "-c" | "--continue" => resume = true,
+            "-r" | "--resume" => choose = true,
+            "-p" | "--print" => print = true,
+            "--model" => model = Some(value("--model")?),
+            "--effort" => effort = Some(value("--effort")?),
+            "--sandbox" => sandbox = Some(value("--sandbox")?),
+            "--network" => network = true,
+            "--add-dir" => folders.push(value("--add-dir")?.into()),
+            "--" => message.extend(args.by_ref()),
+            a if a.starts_with('-') && a.len() > 1 => return Err(format!("unknown option {a}; see emptiness --help")),
+            _ => message.push(arg),
+        }
+    }
+    if print && choose {
+        return Err("--resume asks which session; with --print use --continue".into());
+    }
+    // What was chosen the last time, or else a model there is a sign-in for.
+    let model = match model {
+        Some(name) => pick_model(&name)?,
+        None => settings::get("model")
+            .and_then(|m| Model::find(&m))
+            .or_else(|| Accounts::new(&home()).first_model())
+            .unwrap_or(models()[0]),
+    };
+    let effort = match effort {
+        Some(level) => pick_effort(&level, &EFFORTS)?,
+        None => settings::get("effort").and_then(|e| pick_effort(&e, &EFFORTS).ok()).unwrap_or("high".into()),
+    };
+    Ok(Some(Options {
+        message: message.join(" "),
+        resume,
+        choose,
+        print,
+        model,
+        effort,
+        keep_cache: keep_cache(set("EMPTINESS_KEEP_CACHE").as_deref())?,
+        sandbox: pick_mode(sandbox.as_deref())?,
+        network,
+        folders,
+    }))
+}
+
+/// When the prompt cache is refreshed during a long command. It lives for five minutes.
+fn keep_cache(value: Option<&str>) -> Result<Option<Duration>, String> {
+    match value {
+        None => Ok(Some(REFRESH_AFTER)),
+        Some("off") => Ok(None),
+        Some(seconds) => match seconds.parse() {
+            Ok(s @ 1..300) => Ok(Some(Duration::from_secs(s))),
+            _ => Err("EMPTINESS_KEEP_CACHE is off, or a number of seconds below 300".into()),
+        },
+    }
+}
+
+/// Without a sandbox for this system the person has to say that they go without.
+pub fn pick_mode(name: Option<&str>) -> Result<Mode, String> {
+    let mode =
+        name.map_or(Some(Mode::Workspace), Mode::find).ok_or("the sandbox is one of: workspace, read-only, off")?;
+    if mode != Mode::Off && !Sandbox::supported() {
+        return Err("there is no sandbox for this system yet. Commands would have all your rights: if that is fine, \
+                    start with --sandbox off"
+            .into());
+    }
+    Ok(mode)
+}
+
+pub fn pick_model(name: &str) -> Result<Model, String> {
+    Model::find(name).ok_or_else(|| {
+        let all: Vec<&str> = models().iter().map(|m| m.id).collect();
+        format!("there is no model {name:?} here. These are:\n{}", all.join("\n"))
+    })
+}
+
+pub fn pick_effort(level: &str, known: &[&str]) -> Result<String, String> {
+    let level = level.trim().to_lowercase();
+    if known.contains(&level.as_str()) { Ok(level) } else { Err(format!("effort is one of: {}", known.join(", "))) }
+}

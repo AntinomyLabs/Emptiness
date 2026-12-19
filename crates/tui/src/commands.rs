@@ -1,0 +1,351 @@
+//! The commands that begin with a slash, and what they do.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crossterm::terminal;
+use emptiness_core::provider::Provider;
+use emptiness_core::session::{Past, home};
+use emptiness_core::transcript::{role, text_of};
+use emptiness_core::{EFFORTS, Mode, Model, Session, models};
+use serde_json::Value;
+
+use crate::app::{KEYS, OnPick};
+use crate::format::{ago, dollars, short, tilde};
+use crate::host::Host;
+use crate::line::{Ink, Line};
+use crate::menu::Item;
+use crate::options::{pick_effort, pick_mode, pick_model};
+use crate::ui::Ui;
+use crate::{clipboard, editor, files, settings};
+
+pub const COMMANDS: [(&str, &str); 12] = [
+    ("/new", "start a new session"),
+    ("/resume", "go back to an earlier session"),
+    ("/model", "choose the model"),
+    ("/effort", "choose how much the model thinks"),
+    ("/context", "see what fills the context; edit opens it"),
+    ("/copy", "copy the last answer"),
+    ("/workspace", "choose which folders can be changed"),
+    ("/sandbox", "choose what commands may do"),
+    ("/login", "sign in"),
+    ("/logout", "remove the stored sign-in"),
+    ("/help", "show commands and keys"),
+    ("/quit", "leave; emptiness -c comes back"),
+];
+
+/// What people type out of habit.
+pub const ALIASES: [(&str, &str); 3] = [("/exit", "/quit"), ("/clear", "/new"), ("/permissions", "/sandbox")];
+
+/// Runs a command. Without anything after their name, many of them show a list to choose from.
+pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Result<()> {
+    match name {
+        "/new" => {
+            host.new_session()?;
+            ui.app.sync(&host.agent);
+            show_opening(ui, host);
+        }
+        "/resume" => resume_session(ui, host, rest)?,
+        "/model" => change_model(ui, host, rest).await?,
+        "/effort" => change_effort(ui, host, rest),
+        "/context" if rest == "edit" => edit_context(ui, host)?,
+        "/context" => show_context(ui, host),
+        "/copy" => copy_answer(ui, host),
+        "/workspace" => change_workspace(ui, host, rest),
+        "/sandbox" => change_sandbox(ui, host, rest),
+        "/login" => match find_provider(host, rest) {
+            Some(provider) => sign_in(ui, host, &*provider).await?,
+            None => list_providers(ui, host, "/login"),
+        },
+        "/logout" => match find_provider(host, rest) {
+            Some(provider) => {
+                let (Ok(said) | Err(said)) = host.accounts.sign_out(&*provider).await;
+                ui.app.notice("sign-in", &said);
+            }
+            None => list_providers(ui, host, "/logout"),
+        },
+        _ => show_help(ui),
+    }
+    Ok(())
+}
+
+/// The first screen of a session.
+pub fn show_opening(ui: &mut Ui, host: &Host) {
+    let mut notes = vec![describe_sandbox(host)];
+    let provider = host.accounts.provider(&host.agent.model);
+    if host.accounts.source(&*provider).is_none() {
+        notes.push(format!("Not signed in to {}. Type /login.", provider.name()));
+    }
+    ui.app.show_opening(&tilde(&host.cwd), &notes);
+}
+
+fn show_help(ui: &mut Ui) {
+    let table = |rows: &[(&str, &str)]| -> String { rows.iter().map(|r| format!("{:<14}{}\n", r.0, r.1)).collect() };
+    ui.app.notice("help", &format!("{}\n{}", table(&COMMANDS), table(&KEYS)));
+}
+
+async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()> {
+    if name.is_empty() {
+        let item = |m: &Model| Item::new(m.id, price(m), m.id).current(*m == host.agent.model);
+        ui.app.show_picker("model", models().iter().map(item).collect(), false, OnPick::RunCommand("/model"));
+        return Ok(());
+    }
+    match pick_model(name) {
+        Ok(model) => use_model(ui, host, model),
+        Err(why) => ui.app.notice("model", &why),
+    }
+    let provider = host.accounts.provider(&host.agent.model);
+    if host.accounts.source(&*provider).is_none() {
+        sign_in(ui, host, &*provider).await?;
+    }
+    Ok(())
+}
+
+fn use_model(ui: &mut Ui, host: &mut Host, model: Model) {
+    host.agent.model = model;
+    settings::set("model", model.id);
+    ui.app.sync(&host.agent);
+}
+
+fn price(m: &Model) -> String {
+    let peak = if m.peak_hours.is_empty() { "" } else { "; twice that at peak hours" };
+    format!("{} in, {} out per million tokens{peak}", dollars(m.input), dollars(m.output))
+}
+
+fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
+    let model = &host.agent.model;
+    if level.is_empty() {
+        let notes = ["for simple tasks", "for most tasks", "thinks longer", "for hard tasks", "slow and expensive"];
+        let levels = EFFORTS.iter().zip(notes).filter(|(level, _)| model.efforts.contains(level));
+        let now = model.effort(&host.agent.effort);
+        let items = levels.map(|(&level, note)| Item::new(level, note, level).current(level == now));
+        return ui.app.show_picker("effort", items.collect(), false, OnPick::RunCommand("/effort"));
+    }
+    match pick_effort(level, model.efforts) {
+        Ok(effort) => {
+            settings::set("effort", &effort);
+            host.agent.effort = effort;
+            ui.app.sync(&host.agent);
+        }
+        Err(why) => ui.app.notice("effort", &why),
+    }
+}
+
+async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<()> {
+    let cancel = host.agent.cancel.clone();
+    let outcome = ui.drive(&mut host.feed, &cancel, host.accounts.sign_in(provider, &host.person)).await?;
+    if let Some(Ok(said) | Err(said)) = &outcome {
+        ui.app.notice("sign-in", said);
+    }
+    // Whoever signs in for the first time wants to use it.
+    let signed_in = |p: &dyn Provider| host.accounts.source(p).is_some();
+    if signed_in(provider)
+        && !signed_in(&*host.accounts.provider(&host.agent.model))
+        && let Some(first) = models().into_iter().find(|m| m.provider == provider.id())
+    {
+        use_model(ui, host, first);
+    }
+    Ok(())
+}
+
+fn find_provider(host: &Host, name: &str) -> Option<Arc<dyn Provider>> {
+    host.accounts.providers().iter().find(|p| p.id().eq_ignore_ascii_case(name)).cloned()
+}
+
+fn list_providers(ui: &mut Ui, host: &Host, command: &'static str) {
+    let item = |p: &Arc<dyn Provider>| {
+        let source = host.accounts.source(&**p).unwrap_or("not signed in".into());
+        Item::new(p.name(), source, p.id()).current(p.id() == host.agent.model.provider)
+    };
+    let items = host.accounts.providers().iter().map(item).collect();
+    ui.app.show_picker(&command[1..], items, false, OnPick::RunCommand(command));
+}
+
+/// Shows the sessions of this directory, or goes back to one.
+fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
+    let past = Session::past(&home(), &host.cwd);
+    let name = |s: &Session| s.dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let Some(chosen) = past.iter().find(|p| name(&p.session) == id) {
+        host.open_session(chosen.session.clone())?;
+        ui.app.sync(&host.agent);
+        ui.app.replay(host.agent.transcript().items());
+        return Ok(());
+    }
+    if past.is_empty() || !id.is_empty() {
+        ui.app.notice("resume", "There is no earlier session in this directory.");
+        return Ok(());
+    }
+    let here = host.agent.transcript().path().parent().map(Path::to_path_buf);
+    let item = |p: &Past| {
+        let title = if p.title.is_empty() { "(no title)" } else { &p.title };
+        Item::new(ago(p.used), title, name(&p.session)).current(Some(&p.session.dir) == here.as_ref())
+    };
+    ui.app.show_picker("resume", past.iter().map(item).collect(), true, OnPick::RunCommand("/resume"));
+    Ok(())
+}
+
+/// The last answer as it was written, without the line breaks of the screen.
+fn copy_answer(ui: &mut Ui, host: &Host) {
+    let items = host.agent.transcript().items();
+    let answers = items.iter().rev().filter(|m| role(m) == "assistant").map(|m| text_of(m));
+    let Some(answer) = answers.into_iter().find(|t| !t.trim().is_empty()) else {
+        return ui.app.notice("copy", "There is no answer yet.");
+    };
+    let said = match clipboard::copy(&answer) {
+        Ok(()) => format!("Copied the last answer, {} characters.", answer.chars().count()),
+        Err(e) => e.to_string(),
+    };
+    ui.app.notice("copy", &said);
+}
+
+/// Shows the folders commands may write in, adds one or takes one back.
+fn change_workspace(ui: &mut Ui, host: &mut Host, rest: &str) {
+    let (what, dir) = rest.split_once(' ').unwrap_or((rest, ""));
+    let dir = dir.trim();
+    let path = files::expand(dir, &host.cwd);
+    let said = match what {
+        "add" if dir.is_empty() => return ui.app.set_draft("/workspace add ~/"),
+        "add" => host.agent.sandbox.add(&path).map(|d| format!("Commands can now write in {}.", tilde(&d))),
+        "remove" if !dir.is_empty() => {
+            host.agent.sandbox.remove(&path).map(|d| format!("Commands can no longer write in {}.", tilde(&d)))
+        }
+        "" => {
+            let folders = host.agent.sandbox.workspace();
+            let project = folders.first().filter(|d| host.cwd.starts_with(d) || canonical(&host.cwd).starts_with(d));
+            let mut items: Vec<Item> = folders
+                .iter()
+                .map(|d| {
+                    let name = tilde(d);
+                    if Some(d) == project {
+                        return Item::new(name, "this project", "");
+                    }
+                    let value = format!("remove {}", d.display());
+                    Item::new(name, "added; enter removes it", value)
+                })
+                .collect();
+            items.push(Item::new("Add a folder", "for as long as the program runs", "add"));
+            return ui.app.show_picker("workspace", items, false, OnPick::RunCommand("/workspace"));
+        }
+        _ => Err("/workspace add DIR\n/workspace remove DIR".into()),
+    };
+    ui.app.notice("workspace", &said.unwrap_or_else(|why| why));
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Lets the person choose what holds the commands, or changes it.
+fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    match words.as_slice() {
+        [] => {
+            let (mode, network) = (host.agent.sandbox.mode, host.agent.sandbox.network);
+            let item = |(name, m): (&str, Mode)| {
+                let note = match m {
+                    Mode::Workspace => "changes files in the workspace, asks about the rest",
+                    Mode::ReadOnly => "reads files, changes nothing",
+                    Mode::Off => "no limits, and no questions",
+                };
+                Item::new(name, note, name).current(m == mode)
+            };
+            let mut items: Vec<Item> = Mode::ALL.into_iter().map(item).collect();
+            if mode != Mode::Off {
+                items.push(if network {
+                    Item::new("network off", "ask before commands go online", "network off")
+                } else {
+                    Item::new("network on", "let commands go online without asking", "network on")
+                });
+            }
+            return ui.app.show_picker("sandbox", items, false, OnPick::RunCommand("/sandbox"));
+        }
+        ["network", "on"] => host.agent.sandbox.network = true,
+        ["network", "off"] => host.agent.sandbox.network = false,
+        [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
+            Ok(mode) => host.agent.sandbox.mode = mode,
+            Err(why) => return ui.app.notice("sandbox", &why),
+        },
+        _ => return ui.app.notice("sandbox", "/sandbox workspace, read-only or off\n/sandbox network on or off"),
+    }
+    ui.app.sync(&host.agent);
+    ui.app.notice("sandbox", &describe_sandbox(host));
+}
+
+/// What commands may do, in a sentence or two for the person.
+fn describe_sandbox(host: &Host) -> String {
+    let sandbox = &host.agent.sandbox;
+    let here = canonical(&host.cwd);
+    let folders = sandbox.workspace();
+    let network = if sandbox.network { "The network is open." } else { "Asks before using the network" };
+    match (sandbox.mode, folders.as_slice()) {
+        (Mode::Off, _) => "The sandbox is off: commands run without asking first.".into(),
+        (Mode::ReadOnly, _) if sandbox.network => "Reads files and changes nothing. The network is open.".into(),
+        (Mode::ReadOnly, _) => "Reads files and changes nothing. /sandbox workspace allows edits.".into(),
+        (Mode::Workspace, []) => {
+            "This is your home directory, so nothing in it can be changed. Start in a project folder, or open one with \
+             /workspace add DIR."
+                .into()
+        }
+        (Mode::Workspace, all) => {
+            let names: Vec<String> =
+                all.iter().map(|d| if *d == here { "this folder".into() } else { tilde(d) }).collect();
+            let ask =
+                if sandbox.network { "Asks before changing anything else." } else { "or changing anything else." };
+            format!("Edits files in {}. {network} {ask}", names.join(", "))
+        }
+    }
+}
+
+/// What takes the space: the largest messages, and the file they are in.
+fn show_context(ui: &mut Ui, host: &Host) {
+    let transcript = host.agent.transcript();
+    let items = transcript.items();
+    let total: usize = items.iter().map(|m| m.get().len()).sum();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].get().len()));
+    let mut lines = vec![
+        Line::of("■ CONTEXT", Ink::Full).with(format!("  {} MESSAGES", items.len()), Ink::Dim),
+        Line::of(format!("  {}", transcript.path().display()), Ink::Dim),
+    ];
+    for i in order.into_iter().take(8) {
+        let share = items[i].get().len() * 100 / total.max(1);
+        let v: Value = serde_json::from_str(items[i].get()).unwrap_or_default();
+        let blocks = v["content"].as_array().cloned().unwrap_or_default();
+        let block = blocks.iter().find(|b| b["type"] != "thinking").cloned().unwrap_or_default();
+        let preview = [&block["text"], &block["content"], &block["input"]["command"], &v["content"]];
+        let preview = preview.iter().find_map(|p| p.as_str()).unwrap_or_default();
+        let preview: String = preview.split_whitespace().take(30).collect::<Vec<_>>().join(" ");
+        let kind = if block["type"] == "tool_result" { "output".into() } else { role(&items[i]) };
+        lines.push(
+            Line::of(format!("  {share:>3}%  "), Ink::Full)
+                .with(format!("{:<11}", kind.to_uppercase()), Ink::Mute)
+                .with(preview, Ink::Dim),
+        );
+    }
+    let m = host.agent.meter();
+    for (label, usage) in [("LAST ROUND", m.last), ("SESSION", m.usage)] {
+        if let Some(rate) = usage.hit_rate() {
+            let parts = [(usage.cache_read, "read"), (usage.cache_write, "written"), (usage.input, "not cached")];
+            let parts = parts.map(|(n, what)| format!("{} {what}", short(n))).join(", ");
+            let line = Line::of(format!("  CACHE {rate:>3}%  "), Ink::Full).with(format!("{label:<11}"), Ink::Mute);
+            lines.push(line.with(parts, Ink::Dim));
+        }
+    }
+    if m.refreshes > 0 {
+        let text = format!("{} times during long commands, {}", m.refreshes, dollars(m.refresh_cost));
+        lines.push(Line::of("  CACHE KEPT  ", Ink::Full).with(text, Ink::Dim));
+    }
+    let width = terminal::size().map_or(80, |s| s.0 as usize);
+    ui.app.print(lines.into_iter().map(|l| l.cut(width)));
+}
+
+fn edit_context(ui: &mut Ui, host: &Host) -> io::Result<()> {
+    let path = host.agent.transcript().path();
+    if !path.exists() {
+        ui.app.notice("context", "It is empty.");
+    } else if let Err(e) = ui.release(|| editor::edit(path))? {
+        ui.app.notice("context", &e.to_string());
+    }
+    Ok(())
+}

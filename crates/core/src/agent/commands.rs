@@ -1,0 +1,149 @@
+//! Runs what the model asks for, inside the sandbox unless the person allows more.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::{Agent, Event};
+use crate::bash;
+use crate::provider::Call;
+use crate::sandbox::Access;
+
+const INTERRUPTED: &str = "[not run: interrupted by the person]";
+
+/// What became of a call, with the text the model reads about it.
+enum Outcome {
+    /// The command ran. Whether it did well is in the text.
+    Ran(String),
+    NotRun(String),
+    /// The person stopped it, and with it everything after it.
+    Stopped(&'static str),
+}
+
+impl Agent {
+    /// Runs the calls in order: one may depend on what the one before it did. Returns the results, and whether the
+    /// person stopped them.
+    pub(super) async fn run_calls(&mut self, calls: Vec<Call>) -> io::Result<(Value, bool)> {
+        let mut results = Vec::new();
+        let mut stopped = false;
+        for (i, call) in calls.into_iter().enumerate() {
+            let outcome = match &call.input {
+                _ if stopped => Outcome::Stopped(INTERRUPTED),
+                Ok(input) => self.run_command(input, i + 1).await,
+                Err(why) => Outcome::NotRun(why.clone()),
+            };
+            let (text, failed) = match outcome {
+                Outcome::Ran(text) => (text, false),
+                Outcome::NotRun(why) => (why, true),
+                Outcome::Stopped(why) => {
+                    stopped = true;
+                    (why.into(), true)
+                }
+            };
+            let mut result = json!({"type": "tool_result", "tool_use_id": call.id, "content": text});
+            if failed {
+                result["is_error"] = true.into();
+            }
+            results.push(result);
+        }
+        Ok((results.into(), stopped))
+    }
+
+    /// Runs one command, the `number`th of this round.
+    async fn run_command(&mut self, input: &bash::Input, number: usize) -> Outcome {
+        let access = match self.permission(input).await {
+            Ok(access) => access,
+            Err(outcome) => return outcome,
+        };
+        let path = bash::output_path(&self.session.dir, self.meta.round, number);
+        self.emit(Event::Started {
+            command: input.command.clone(),
+            description: input.description.clone(),
+            output: path.clone(),
+        });
+        let started = Instant::now();
+        let result = match self.sandbox.command(&input.command, access, &self.session.dir) {
+            Ok(mut command) => {
+                command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
+                let cancel = self.cancel.clone();
+                self.keeping_cache(bash::run(command, input.timeout_s, &path, &cancel)).await
+            }
+            Err(e) => Err(e),
+        };
+        let finished = |label: String, ok: bool, took: Duration| {
+            let last = if ok { Vec::new() } else { bash::last_lines(&path, 3) };
+            Event::Finished { label, ok, took, last }
+        };
+        match result {
+            Ok(Some(mut out)) => {
+                let label = match (out.timed_out, out.code) {
+                    (true, _) => "timeout".into(),
+                    (_, Some(code)) => format!("exit {code}"),
+                    (_, None) => "signal".into(),
+                };
+                self.emit(finished(label, out.code == Some(0) && !out.timed_out, out.took));
+                let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
+                if sandboxed && out.code != Some(0) && looks_blocked(&out.text) {
+                    out.text += "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
+                }
+                Outcome::Ran(out.text)
+            }
+            Ok(None) => {
+                self.emit(finished("stopped".into(), false, started.elapsed()));
+                Outcome::Stopped("[interrupted by the person before this finished]")
+            }
+            Err(e) => {
+                self.emit(finished("not run".into(), false, Duration::ZERO));
+                Outcome::NotRun(format!("bash could not be started: {e}"))
+            }
+        }
+    }
+
+    /// What a command may do beyond the sandbox. The person decides about that.
+    async fn permission(&mut self, input: &bash::Input) -> Result<Option<Access>, Outcome> {
+        let Some(access) = input.access.filter(|a| self.sandbox.lacks(*a)) else {
+            return Ok(input.access);
+        };
+        if access == Access::Full && self.allowed.contains(&input.command) {
+            return Ok(Some(access));
+        }
+        if !self.person.is_there() {
+            let why = "[not run: it needs more than the sandbox gives, and there is nobody to ask]";
+            return Err(Outcome::NotRun(why.into()));
+        }
+        let (title, session) = match access {
+            Access::Network => ("needs the network", "open it for this session"),
+            Access::Full => ("needs to leave the sandbox", "always allow this exact command in this session"),
+        };
+        let choices = [('y', "allow once"), ('a', session), ('n', "no")];
+        let (person, cancel) = (self.person.clone(), self.cancel.clone());
+        let question = person.choose(title, &input.reason, Some(&input.command), &choices);
+        let answer = self.keeping_cache(async {
+            tokio::select! {
+                answer = question => Some(answer),
+                _ = cancel.cancelled() => None,
+            }
+        });
+        match answer.await {
+            None => return Err(Outcome::Stopped(INTERRUPTED)),
+            Some(Some('y')) => {}
+            Some(Some('a')) => {
+                match access {
+                    Access::Network => self.sandbox.network = true,
+                    Access::Full => drop(self.allowed.insert(input.command.clone())),
+                }
+                self.note_limits();
+            }
+            Some(_) => return Err(Outcome::NotRun("[not run: the person said no]".into())),
+        }
+        Ok(Some(access))
+    }
+}
+
+/// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
+fn looks_blocked(output: &str) -> bool {
+    let signs =
+        ["peration not permitted", "EPERM", "ould not resolve host", "nodename nor servname", "PermissionError"];
+    signs.iter().any(|s| output.contains(s))
+}

@@ -152,10 +152,16 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 
 | | |
 |---|---|
-| [`crates/core`](crates/core) | Agent loop, context, sandbox, sign-ins and model providers |
-| [`crates/tui`](crates/tui) | Terminal interface |
+| [`crates/core`](crates/core/src) | The agent, without any interface |
+| [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
+| [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
+| [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
+| [`crates/tui`](crates/tui/src) | The terminal interface |
+| [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
+| [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
 
-To add a model provider, implement the `Provider` trait in [`provider/mod.rs`](crates/core/src/provider/mod.rs) and register it there. API keys and OAuth are both supported. Conversations are stored in the Claude Messages format, so other providers have to convert it.
+To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it.
 
 ## License
 

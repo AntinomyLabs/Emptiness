@@ -6,7 +6,7 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
 use super::messages::{Body, Connection, parse};
-use super::{Delta, Failure, Later, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
+use super::{BoxFuture, Delta, Failure, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
 use crate::bash;
@@ -74,7 +74,7 @@ impl Provider for DeepSeek {
         VARIABLE
     }
 
-    fn sign_in<'a>(&'a self, person: &'a Person) -> Later<'a, SignIn> {
+    fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
         let text = "An API key from platform.deepseek.com. Usage is billed to that account.";
         Box::pin(ask_for_key(person, "sign in to DeepSeek", text))
     }
@@ -89,7 +89,7 @@ impl Provider for DeepSeek {
         auth: &'a Auth,
         request: Request<'a>,
         on: &'a mut dyn FnMut(Delta),
-    ) -> Later<'a, Result<Reply, Failure>> {
+    ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
             // Not `from_env`, which would add what is meant for Anthropic. No redirects: the key stays with this server.
             let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);

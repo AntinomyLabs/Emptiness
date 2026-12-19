@@ -1,0 +1,135 @@
+//! A question to the person, in the place of everything else the keys do.
+
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use emptiness_core::Question;
+
+use super::App;
+use crate::format::{help, indent, indented, visible};
+use crate::input::INDENT;
+use crate::line::{Ink, Line, Style};
+use crate::menu::{Item, Menu};
+
+/// How long the keys must have been quiet before one of them answers a question. Someone who is typing when the
+/// question comes up must not agree to it by accident.
+pub(super) const TYPING_GUARD: Duration = Duration::from_millis(600);
+
+pub(super) struct OpenQuestion {
+    question: Question,
+    menu: Menu,
+    pub(super) last_key: Instant,
+    /// The arrow keys were used, so whoever presses enter next means it.
+    navigated: bool,
+    /// What was typed so far, when the answer is a secret.
+    typed: String,
+}
+
+impl OpenQuestion {
+    /// The answer is a line that must not be shown, not one of several choices.
+    pub(super) fn is_secret(&self) -> bool {
+        self.question.choices.is_empty()
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        if self.is_secret() {
+            self.typed.extend(text.trim().chars().filter(|c| !c.is_control()));
+        }
+    }
+
+    /// What stands in the place of the input while a secret is typed, and the column of the cursor.
+    pub(super) fn secret_line(&self, width: usize) -> (Line, usize) {
+        let typed = self.typed.chars().count().min(width.saturating_sub(INDENT + 1));
+        let line = Line::of("› ", Ink::Full);
+        let line = match typed {
+            0 => line.with("Paste it here, then press enter", Ink::Dim),
+            _ => line.with("•".repeat(typed), Ink::Full),
+        };
+        (line.cut(width), INDENT + typed)
+    }
+
+    /// The choices and how to make one. `esc` says what that key does.
+    pub(super) fn lines(&self, width: usize, esc: &str) -> Vec<Line> {
+        let mut lines = vec![Line::new()];
+        if self.is_secret() {
+            lines.push(indent().with(esc, Ink::Dim));
+        } else {
+            lines.extend(self.menu.lines(width));
+            lines.push(help("enter choose", esc).cut(width));
+        }
+        lines
+    }
+
+    /// How far above the end of [`lines`](Self::lines) the chosen one is.
+    pub(super) fn rows_below_choice(&self) -> usize {
+        self.question.choices.len() + 1 - self.menu.row()
+    }
+}
+
+impl<W: Write> App<W> {
+    /// Puts a question. What it is about is printed whole, above the keys that answer it.
+    pub fn ask(&mut self, question: Question) {
+        let bold = Style { bold: true, ..Style::default() };
+        let mut lines = vec![Line::of(format!("■ {}", question.title.to_uppercase()), bold)];
+        for line in visible(&question.text).lines() {
+            lines.extend(indented(line, Ink::Mute, self.width));
+        }
+        if let Some(command) = &question.command {
+            let (first, rest) = (Line::of("  $ ", Ink::Dim), Line::of("    ", Ink::Dim));
+            for (i, line) in visible(command).lines().enumerate() {
+                lines.extend(Line::of(line, Ink::Full).wrap(self.width, if i == 0 { &first } else { &rest }, &rest));
+            }
+        }
+        self.print(lines);
+        self.notify("Emptiness has a question");
+        let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
+        let menu = Menu::new(items.collect());
+        self.question =
+            Some(OpenQuestion { question, menu, last_key: Instant::now(), navigated: false, typed: String::new() });
+    }
+
+    /// A key while a question is open.
+    pub(super) fn handle_question_key(&mut self, mut asked: OpenQuestion, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let quiet = std::mem::replace(&mut asked.last_key, Instant::now()).elapsed() >= TYPING_GUARD;
+        let secret = asked.is_secret();
+        match key.code {
+            // Going away without an answer. A turn ends with it.
+            KeyCode::Esc | KeyCode::Char('c') if ctrl || key.code == KeyCode::Esc => {
+                self.cancel.cancel();
+                return;
+            }
+            KeyCode::Char('u') if ctrl => asked.typed.clear(),
+            KeyCode::Char(c) if secret && !ctrl => asked.typed.push(c),
+            KeyCode::Backspace if secret => drop(asked.typed.pop()),
+            KeyCode::Enter if secret => return drop(asked.question.answer.send(asked.typed)),
+            KeyCode::Up | KeyCode::Down => {
+                asked.menu.go(if key.code == KeyCode::Up { -1 } else { 1 });
+                asked.navigated |= quiet;
+            }
+            KeyCode::Enter if quiet || asked.navigated => {
+                let chosen = asked.menu.row();
+                return self.answer(asked, chosen);
+            }
+            KeyCode::Char(c) if !ctrl && quiet => {
+                let typed = c.to_ascii_lowercase();
+                if let Some(chosen) = asked.question.choices.iter().position(|choice| choice.0 == typed) {
+                    return self.answer(asked, chosen);
+                }
+            }
+            _ => {}
+        }
+        self.question = Some(asked);
+    }
+
+    fn answer(&mut self, asked: OpenQuestion, chosen: usize) {
+        let Some(chosen) = asked.question.choices.get(chosen) else { return };
+        self.pending.push(indent().with(choice(chosen), Ink::Mute).cut(self.width));
+        let _ = asked.question.answer.send(chosen.0.to_string());
+    }
+}
+
+fn choice((key, label): &(char, String)) -> String {
+    format!("({}) {label}", key.to_ascii_uppercase())
+}

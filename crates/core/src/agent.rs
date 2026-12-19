@@ -1,39 +1,31 @@
 //! The loop. It sends the context, runs the commands the model asks for, and adds what they print. Everything else is
 //! the model's decision.
 
+mod cache;
+mod commands;
+
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
-use crate::bash;
-use crate::provider::{Call, Delta, Failure, Model, Reply, Request, Stop, Usage};
-use crate::sandbox::{Access, Sandbox};
+use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage};
+use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, Transcript, message, said};
+use cache::CacheEntry;
 
+pub use cache::REFRESH_AFTER;
+
+/// How often a request is tried.
 const ATTEMPTS: u32 = 6;
-/// When an entry is refreshed, counted from the last time it was read.
-pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
-
-/// The last request, as far as its cache entry can still be kept alive.
-struct Warm {
-    /// How many messages it had, and where the ones before it ended: enough to send the same request again.
-    sent: usize,
-    ends: Vec<usize>,
-    /// By the wall clock, which goes on while the computer sleeps.
-    read_at: SystemTime,
-    tokens: u64,
-    /// What keeping it alive has cost so far.
-    spent: f64,
-}
+const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Meter {
@@ -114,7 +106,7 @@ pub struct Agent {
     meta: Meta,
     prompt: String,
     ends: Vec<usize>,
-    warm: Option<Warm>,
+    cache_entry: Option<CacheEntry>,
     notes: Vec<String>,
     events: UnboundedSender<Event>,
 }
@@ -146,7 +138,7 @@ impl Agent {
             transcript,
             prompt,
             ends: Vec::new(),
-            warm: None,
+            cache_entry: None,
             notes: Vec::new(),
             events,
         })
@@ -178,7 +170,7 @@ impl Agent {
     pub async fn turn(&mut self, text: &str) -> io::Result<End> {
         let started = Instant::now();
         self.cancel.reset();
-        self.adopt(true)?;
+        self.adopt_edit(true)?;
         if self.meta.provider != self.model.provider {
             self.transcript.hand_over();
             self.meta.provider = self.model.provider.into();
@@ -192,14 +184,14 @@ impl Agent {
             self.meta.limits = limits;
         } else {
             self.transcript.push_user(text);
-            self.tell_limits();
+            self.note_limits();
         }
         self.flush_notes();
         self.transcript.save()?;
         let before = self.meta.seconds;
         let end = self.rounds(started, before).await;
         self.meta.seconds = before + started.elapsed().as_secs_f64();
-        self.adopt(true)?; // saving must not overwrite what the person changed during the last reply
+        self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
         self.session.save(&self.meta)?;
         end
@@ -208,11 +200,11 @@ impl Agent {
     async fn rounds(&mut self, started: Instant, before: f64) -> io::Result<End> {
         let mut empty = 0;
         loop {
-            let reply = match self.call().await? {
+            let reply = match self.request_reply().await? {
                 Ok(reply) => reply,
                 Err(end) => return Ok(end),
             };
-            self.account(&reply);
+            self.count_usage(&reply);
             if let Stop::Refusal(category) = &reply.stop {
                 return Ok(End::Stopped(format!(
                     "declined by a safety classifier ({category}); nothing of it was kept"
@@ -230,18 +222,16 @@ impl Agent {
             self.transcript.push(reply.message.unwrap_or_else(|| said("[cut off]")));
 
             if !reply.calls.is_empty() {
-                let (results, stopped) = self.run(reply.calls).await?;
+                let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
-                self.adopt(false)?;
+                self.adopt_edit(false)?;
                 if stopped {
                     self.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
                 }
             }
             match reply.stop {
-                Stop::ContextFull => {
-                    return Ok(End::Stopped("the context is full: shorten it with /context, or /new".into()));
-                }
+                Stop::ContextFull => return Ok(End::Stopped(CONTEXT_FULL.into())),
                 Stop::MaxTokens => self.notes.push("[harness] your reply was cut off at the output limit.".into()),
                 _ if matches!(self.transcript.items().last(), Some(m) if crate::transcript::role(m) == "assistant") => {
                     return Ok(End::Done);
@@ -267,7 +257,7 @@ impl Agent {
     }
 
     /// Tells the model about the sandbox again after something about it changed.
-    fn tell_limits(&mut self) {
+    fn note_limits(&mut self) {
         let limits = self.sandbox.describe();
         if self.meta.limits != limits {
             self.notes.push(format!("[harness] sandbox: {limits}"));
@@ -298,7 +288,7 @@ impl Agent {
         }
     }
 
-    fn adopt(&mut self, by_person: bool) -> io::Result<()> {
+    fn adopt_edit(&mut self, by_person: bool) -> io::Result<()> {
         match self.transcript.adopt_edit(self.meta.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
@@ -320,199 +310,7 @@ impl Agent {
         Ok(())
     }
 
-    /// Runs the calls in order: one may depend on what the one before it did. Returns the results, and whether the
-    /// person stopped them.
-    async fn run(&mut self, calls: Vec<Call>) -> io::Result<(Value, bool)> {
-        let mut results = Vec::new();
-        let mut stopped = false;
-        for (k, call) in calls.into_iter().enumerate() {
-            let result = |text: String, error: bool| {
-                let mut v = json!({"type": "tool_result", "tool_use_id": call.id, "content": text});
-                if error {
-                    v["is_error"] = true.into();
-                }
-                v
-            };
-            if stopped {
-                results.push(result("[not run: interrupted by the person]".into(), true));
-                continue;
-            }
-            let input = match &call.input {
-                Ok(input) => input,
-                Err(why) => {
-                    results.push(result(why.clone(), true));
-                    continue;
-                }
-            };
-            let access = match self.permit(input).await {
-                Permit::Run(access) => access,
-                Permit::Refused(why) => {
-                    results.push(result(why.into(), true));
-                    continue;
-                }
-                Permit::Stop => {
-                    stopped = true;
-                    results.push(result("[not run: interrupted by the person]".into(), true));
-                    continue;
-                }
-            };
-            let path = bash::output_path(&self.session.dir, self.meta.round, k + 1);
-            self.emit(Event::Started {
-                command: input.command.clone(),
-                description: input.description.clone(),
-                output: path.clone(),
-            });
-            let finished = |label: String, ok, took| {
-                let last = if ok { Vec::new() } else { bash::last_lines(&path, 3) };
-                Event::Finished { label, ok, took, last }
-            };
-            let begun = Instant::now();
-            let outcome = match self.sandbox.command(&input.command, access, &self.session.dir) {
-                Ok(mut command) => {
-                    command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
-                    let cancel = self.cancel.clone();
-                    self.meanwhile(bash::run(command, input.timeout_s, &path, &cancel)).await
-                }
-                Err(e) => Err(e),
-            };
-            match outcome {
-                Ok(Some(mut out)) => {
-                    let held = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
-                    if held && out.code != Some(0) && looks_blocked(&out.text) {
-                        out.text += "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
-                    }
-                    let label = match (out.timed_out, out.code) {
-                        (true, _) => "timeout".into(),
-                        (_, Some(code)) => format!("exit {code}"),
-                        (_, None) => "signal".into(),
-                    };
-                    self.emit(finished(label, out.code == Some(0) && !out.timed_out, out.took));
-                    results.push(result(out.text, false));
-                }
-                Ok(None) => {
-                    stopped = true;
-                    self.emit(finished("stopped".into(), false, begun.elapsed()));
-                    results.push(result("[interrupted by the person before this finished]".into(), true));
-                }
-                Err(e) => {
-                    self.emit(finished("not run".into(), false, Duration::ZERO));
-                    results.push(result(format!("bash could not be started: {e}"), true));
-                }
-            }
-        }
-        Ok((Value::Array(results), stopped))
-    }
-
-    /// Whether a command may run, and how. The person decides about what goes beyond the sandbox.
-    async fn permit(&mut self, input: &bash::Input) -> Permit {
-        let Some(access) = input.access.filter(|a| self.sandbox.lacks(*a)) else {
-            return Permit::Run(input.access);
-        };
-        if access == Access::Full && self.allowed.contains(&input.command) {
-            return Permit::Run(Some(access));
-        }
-        if !self.person.is_there() {
-            return Permit::Refused("[not run: it needs more than the sandbox gives, and there is nobody to ask]");
-        }
-        let (title, session) = match access {
-            Access::Network => ("needs the network", "open it for this session"),
-            Access::Full => ("needs to leave the sandbox", "always allow this exact command in this session"),
-        };
-        let choices = [('y', "allow once"), ('a', session), ('n', "no")];
-        let (person, cancel) = (self.person.clone(), self.cancel.clone());
-        let answer = self
-            .meanwhile(async {
-                tokio::select! {
-                    answer = person.choose(title, &input.reason, Some(&input.command), &choices) => Some(answer),
-                    _ = cancel.cancelled() => None,
-                }
-            })
-            .await;
-        match answer {
-            None => Permit::Stop,
-            Some(Some('y')) => Permit::Run(Some(access)),
-            Some(Some('a')) => {
-                match access {
-                    Access::Network => self.sandbox.network = true,
-                    Access::Full => drop(self.allowed.insert(input.command.clone())),
-                }
-                self.tell_limits();
-                Permit::Run(Some(access))
-            }
-            Some(_) => Permit::Refused("[not run: the person said no]"),
-        }
-    }
-
-    /// Waits for something that takes its time, and keeps the prompt cache alive for as long.
-    async fn meanwhile<T>(&mut self, work: impl Future<Output = T>) -> T {
-        let mut work = std::pin::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                done = &mut work => return done,
-                _ = wait(self.refresh_in()) => {}
-            }
-            // The work does not wait for the refresh, whatever becomes of it.
-            tokio::select! {
-                biased;
-                done = &mut work => return done,
-                _ = self.refresh() => {}
-            }
-        }
-    }
-
-    /// How long until the cache entry of the last request should be read again. `None` when it is not worth it.
-    ///
-    /// Without this, a command that runs longer than the entry lives makes the next request write the whole context
-    /// again. A refresh only reads it, which is far cheaper, until many of them together cost what they save.
-    fn refresh_in(&self) -> Option<Duration> {
-        let (after, warm, life) = (self.refresh_after?, self.warm.as_ref()?, self.model.cache_life?);
-        let (read, write) = self.model.cache_cost(warm.tokens);
-        let age = warm.read_at.elapsed().unwrap_or_default();
-        (age < life && warm.spent + read < write - read).then(|| after.saturating_sub(age))
-    }
-
-    async fn refresh(&mut self) {
-        // Looked at again: the computer may have slept since.
-        let Some(warm) = self.warm.as_ref().filter(|_| self.refresh_in().is_some()) else {
-            self.warm = None;
-            return;
-        };
-        let read_at = SystemTime::now();
-        let request = Request {
-            model: self.model,
-            effort: self.model.effort(&self.effort),
-            prompt: &self.prompt,
-            items: &self.transcript.items()[..warm.sent],
-            ends: &warm.ends,
-        };
-        let provider = self.accounts.provider(&self.model);
-        let outcome = match self.accounts.auth(&*provider).await {
-            Ok(auth) => provider.keep_cache(&auth, request).await,
-            Err(failure) => Err(failure),
-        };
-        let Some(mut warm) = self.warm.take() else { return };
-        match outcome {
-            Ok(usage) => {
-                let cost = self.model.cost(&usage);
-                self.meta.refreshes += 1;
-                self.meta.refresh_cost += cost;
-                self.meta.cost += cost;
-                self.emit(Event::Meter(self.meter()));
-                // If something was written the entry was gone already, and another refresh would save nothing.
-                if usage.cache_read >= warm.tokens && usage.cache_write == 0 {
-                    (warm.read_at, warm.spent) = (read_at, warm.spent + cost);
-                    self.warm = Some(warm);
-                }
-            }
-            // A gateway that does not know such requests will not learn it.
-            Err(failure) if matches!(failure.status, 400 | 404 | 422) => self.refresh_after = None,
-            // Any other failure lets the entry expire. It is not worth a second attempt, or the person's attention.
-            Err(_) => {}
-        }
-    }
-
-    fn account(&mut self, reply: &Reply) {
+    fn count_usage(&mut self, reply: &Reply) {
         let (m, u) = (&mut self.meta, &reply.usage);
         m.round += 1;
         m.context = u.context();
@@ -523,63 +321,17 @@ impl Agent {
     }
 
     /// One reply, through retries and through an edit that the API does not accept.
-    async fn call(&mut self) -> io::Result<Result<Reply, End>> {
+    async fn request_reply(&mut self) -> io::Result<Result<Reply, End>> {
         let (mut attempt, mut stripped) = (0, false);
         loop {
             self.emit(Event::Thinking);
-            let mut heard = String::new();
-            let sent = self.transcript.items().len();
-            let read_at = SystemTime::now();
-            let outcome = {
-                let request = Request {
-                    model: self.model,
-                    effort: self.model.effort(&self.effort),
-                    prompt: &self.prompt,
-                    items: self.transcript.items(),
-                    ends: &self.ends,
-                };
-                let events = self.events.clone();
-                let mut on = |delta: Delta| {
-                    let _ = events.send(match delta {
-                        Delta::Text(t) => {
-                            heard.push_str(&t);
-                            Event::Text(t)
-                        }
-                        Delta::Update(t) => Event::Update(t),
-                        Delta::Thought(t) => Event::Thought(t),
-                        Delta::Command => Event::Writing,
-                    });
-                };
-                let provider = self.accounts.provider(&self.model);
-                let reply = async {
-                    let auth = self.accounts.auth(&*provider).await?;
-                    provider.send(&auth, request, &mut on).await
-                };
-                tokio::select! {
-                    outcome = reply => Some(outcome),
-                    _ = self.cancel.cancelled() => None,
-                }
-            };
-            let failure = match outcome {
+            let failure = match self.send().await {
                 Some(Ok(reply)) => {
                     self.transcript.accepted()?;
-                    let tokens = reply.usage.cache_read + reply.usage.cache_write;
-                    let ends = self.ends.clone();
-                    self.warm = (tokens > 0).then_some(Warm { sent, ends, read_at, tokens, spent: 0.0 });
-                    self.ends.push(sent);
-                    if self.ends.len() > 3 {
-                        self.ends.remove(0);
-                    }
                     return Ok(Ok(reply));
                 }
                 Some(Err(failure)) => failure,
-                None => {
-                    if !heard.trim().is_empty() {
-                        self.transcript.push(said(heard.trim_end()));
-                    }
-                    self.notes.push("[harness] the person interrupted you.".into());
-                    return Ok(Err(End::Interrupted));
-                }
+                None => return Ok(Err(End::Interrupted)),
             };
             if failure.rejects_thinking() && !stripped {
                 stripped = true;
@@ -590,13 +342,9 @@ impl Agent {
             if failure.rejects_history() && self.roll_back(&failure)? {
                 continue;
             }
-            if failure.context_full() {
-                return Ok(Err(End::Stopped("the context is full: shorten it with /context, or /new".into())));
-            }
             attempt += 1;
-            if !failure.retry || attempt == ATTEMPTS {
-                let status = if failure.status > 200 { format!("HTTP {}: ", failure.status) } else { String::new() };
-                return Ok(Err(End::Stopped(format!("{status}{}", failure.text))));
+            if !failure.retry || attempt == ATTEMPTS || failure.context_full() {
+                return Ok(Err(End::Stopped(explain(&failure))));
             }
             let wait = failure.retry_after.unwrap_or(Duration::from_secs(1 << (attempt - 1).min(5)));
             self.emit(Event::Retrying { why: failure.text, wait });
@@ -605,6 +353,58 @@ impl Agent {
                 _ = self.cancel.cancelled() => return Ok(Err(End::Interrupted)),
             }
         }
+    }
+
+    /// Sends the context once. `None` when the person stopped it; what they could read until then is kept.
+    async fn send(&mut self) -> Option<Result<Reply, Failure>> {
+        let (sent, read_at) = (self.transcript.items().len(), SystemTime::now());
+        let mut heard = String::new();
+        let mut on = |delta: Delta| {
+            let _ = self.events.send(match delta {
+                Delta::Text(t) => {
+                    heard.push_str(&t);
+                    Event::Text(t)
+                }
+                Delta::Update(t) => Event::Update(t),
+                Delta::Thought(t) => Event::Thought(t),
+                Delta::Command => Event::Writing,
+            });
+        };
+        let request = Request {
+            model: self.model,
+            effort: self.model.effort(&self.effort),
+            prompt: &self.prompt,
+            items: self.transcript.items(),
+            ends: &self.ends,
+        };
+        let reply = async {
+            let provider = self.accounts.provider(&self.model);
+            let auth = self.accounts.auth(&*provider).await?;
+            provider.send(&auth, request, &mut on).await
+        };
+        let outcome = tokio::select! {
+            outcome = reply => Some(outcome),
+            _ = self.cancel.cancelled() => None,
+        };
+        match &outcome {
+            Some(Ok(reply)) => {
+                let tokens = reply.usage.cache_read + reply.usage.cache_write;
+                let ends = self.ends.clone();
+                self.cache_entry = (tokens > 0).then_some(CacheEntry { sent, ends, read_at, tokens, spent: 0.0 });
+                self.ends.push(sent);
+                if self.ends.len() > 3 {
+                    self.ends.remove(0);
+                }
+            }
+            Some(Err(_)) => {}
+            None => {
+                if !heard.trim().is_empty() {
+                    self.transcript.push(said(heard.trim_end()));
+                }
+                self.notes.push("[harness] the person interrupted you.".into());
+            }
+        }
+        outcome
     }
 
     fn roll_back(&mut self, failure: &Failure) -> io::Result<bool> {
@@ -623,24 +423,13 @@ impl Agent {
     }
 }
 
-/// What became of the question whether a command may run.
-enum Permit {
-    Run(Option<Access>),
-    Refused(&'static str),
-    Stop,
-}
-
-/// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
-fn looks_blocked(output: &str) -> bool {
-    let signs =
-        ["peration not permitted", "EPERM", "ould not resolve host", "nodename nor servname", "PermissionError"];
-    signs.iter().any(|s| output.contains(s))
-}
-
-async fn wait(time: Option<Duration>) {
-    match time {
-        Some(time) => tokio::time::sleep(time).await,
-        None => std::future::pending().await,
+/// Why a turn ended, for the person.
+fn explain(failure: &Failure) -> String {
+    match failure.status {
+        _ if failure.context_full() => CONTEXT_FULL.into(),
+        401 => format!("HTTP 401: {}\nType /login to sign in again.", failure.text),
+        status if status > 200 => format!("HTTP {status}: {}", failure.text),
+        _ => failure.text.clone(),
     }
 }
 
@@ -654,43 +443,4 @@ pub fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_cache_is_kept_only_while_that_is_worth_it() {
-        let dir = std::env::temp_dir().join(format!("emptiness-agent-{}", std::process::id()));
-        let session = Session::create(&dir, &dir).unwrap();
-        let sandbox = Sandbox::new(crate::Mode::Workspace, &dir, &dir);
-        let events = tokio::sync::mpsc::unbounded_channel().0;
-        let mut agent =
-            Agent::new(Accounts::new(&dir), session, Model::find("opus").unwrap(), "high", sandbox, events).unwrap();
-        assert!(agent.refresh_in().is_none(), "nothing was sent yet");
-
-        let warm = |age: u64, spent: f64| {
-            let read_at = SystemTime::now() - Duration::from_secs(age);
-            Some(Warm { sent: 1, ends: Vec::new(), read_at, tokens: 100_000, spent })
-        };
-        agent.warm = warm(100, 0.0);
-        assert!((139..=140).contains(&agent.refresh_in().unwrap().as_secs()));
-        agent.warm = warm(250, 0.0);
-        assert_eq!(agent.refresh_in(), Some(Duration::ZERO));
-        agent.warm = warm(301, 0.0);
-        assert!(agent.refresh_in().is_none(), "expired, for example while the computer slept");
-
-        // 100,000 tokens: $0.02 to read, $0.50 to write again.
-        agent.warm = warm(100, 0.45);
-        assert!(agent.refresh_in().is_some());
-        agent.warm = warm(100, 0.47);
-        assert!(agent.refresh_in().is_none(), "more refreshes would cost what they save");
-        agent.warm = warm(100, 0.0);
-        agent.model = Model::find("deepseek").unwrap();
-        assert!(agent.refresh_in().is_none(), "its cache lives for hours");
-        agent.model = Model::find("opus").unwrap();
-        agent.refresh_after = None;
-        assert!(agent.refresh_in().is_none());
-    }
 }

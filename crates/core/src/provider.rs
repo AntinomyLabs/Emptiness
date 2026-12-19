@@ -20,7 +20,7 @@ use crate::auth::{Auth, Credential, OAuth, Secret};
 use crate::bash;
 use crate::transcript::Raw;
 
-pub type Later<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait Provider {
     /// Its name in the file of sign-ins and in [`Model::provider`].
@@ -33,13 +33,13 @@ pub trait Provider {
     fn variable(&self) -> &'static str;
 
     /// Asks the person for whatever it takes to sign in: a key, or a visit to the browser.
-    fn sign_in<'a>(&'a self, person: &'a Person) -> Later<'a, SignIn>;
+    fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn>;
 
     /// A sign-in that is there without this program's doing, such as an environment variable.
     fn ambient(&self) -> Option<Auth>;
 
     /// A new access token for one that runs out. Called with the file of sign-ins locked.
-    fn renew<'a>(&'a self, _old: &'a OAuth) -> Later<'a, Result<OAuth, Failure>> {
+    fn renew<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
         Box::pin(async { Err(Failure::fatal("this sign-in cannot be renewed; sign in again with /login")) })
     }
 
@@ -48,10 +48,10 @@ pub trait Provider {
         auth: &'a Auth,
         request: Request<'a>,
         on: &'a mut dyn FnMut(Delta),
-    ) -> Later<'a, Result<Reply, Failure>>;
+    ) -> BoxFuture<'a, Result<Reply, Failure>>;
 
     /// Sends a request again for no reply, which only starts the lifetime of its prompt cache anew.
-    fn keep_cache<'a>(&'a self, _auth: &'a Auth, _request: Request<'a>) -> Later<'a, Result<Usage, Failure>> {
+    fn keep_cache<'a>(&'a self, _auth: &'a Auth, _request: Request<'a>) -> BoxFuture<'a, Result<Usage, Failure>> {
         Box::pin(async { Err(Failure { status: 404, ..Failure::fatal("no such request") }) })
     }
 }

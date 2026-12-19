@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret};
-use emptiness_core::provider::{Delta, Failure, Later, Provider, Reply, Request, SignIn};
+use emptiness_core::provider::{BoxFuture, Delta, Failure, Provider, Reply, Request, SignIn};
 use emptiness_core::{Accounts, Person, Question};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -39,7 +39,7 @@ impl Provider for Other {
     fn variable(&self) -> &'static str {
         "OTHER_API_KEY"
     }
-    fn sign_in<'a>(&'a self, person: &'a Person) -> Later<'a, SignIn> {
+    fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
         Box::pin(async {
             match person.secret("code", "").await.as_deref() {
                 Some("open") => SignIn::Done(Credential::Oauth(token(0, 60))),
@@ -51,7 +51,7 @@ impl Provider for Other {
     fn ambient(&self) -> Option<Auth> {
         self.variable.then(|| Auth { key: Key::Ambient, source: "OTHER_API_KEY".into() })
     }
-    fn renew<'a>(&'a self, old: &'a OAuth) -> Later<'a, Result<OAuth, Failure>> {
+    fn renew<'a>(&'a self, old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(old.more["account"], "a1");
@@ -64,7 +64,7 @@ impl Provider for Other {
         _: &'a Auth,
         _: Request<'a>,
         _: &'a mut dyn FnMut(Delta),
-    ) -> Later<'a, Result<Reply, Failure>> {
+    ) -> BoxFuture<'a, Result<Reply, Failure>> {
         unimplemented!()
     }
 }

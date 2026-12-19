@@ -1,0 +1,89 @@
+//! The session in the terminal: what the person does, and what follows from it.
+
+use std::io::{self, IsTerminal};
+
+use emptiness_core::session::home;
+use emptiness_core::{End, bash};
+
+use crate::app::Action;
+use crate::host::Host;
+use crate::options::Options;
+use crate::ui::{Raw, Ui};
+use crate::{commands, editor, ended};
+
+pub async fn interactive(mut host: Host, options: Options) -> Result<(), String> {
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err("this is not a terminal; use -p".into());
+    }
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        bash::kill_running();
+        Raw::leave();
+        default(panic);
+    }));
+    let raw = Raw::enter().map_err(|e| e.to_string())?;
+    let result = tokio::select! {
+        result = run(&mut host, options) => result.map_err(|e| e.to_string()),
+        _ = ended() => Ok(()),
+    };
+    drop(raw);
+    result
+}
+
+async fn run(host: &mut Host, options: Options) -> io::Result<()> {
+    let mut ui = Ui::new(&host.agent)?;
+    ui.app.load_history(home().join("history.jsonl"));
+    if options.resume {
+        ui.app.replay(host.agent.transcript().items());
+    } else {
+        commands::show_opening(&mut ui, host);
+    }
+    if options.choose {
+        commands::run(&mut ui, host, "/resume", "").await?;
+    }
+    let mut message = Some(options.message).filter(|m| !m.trim().is_empty());
+    while !ui.leaving {
+        let action = match message.take() {
+            Some(text) => Action::Send(text),
+            None => ui.next_action().await?,
+        };
+        match action {
+            Action::Quit => break,
+            Action::Send(text) => {
+                run_turn(&mut ui, host, &text).await?;
+                // A message can arrive while the last reply is being written.
+                let waiting: Vec<String> = host.agent.inbox.lock().unwrap().drain(..).collect();
+                message = Some(waiting.join("\n\n")).filter(|m| !m.is_empty());
+            }
+            Action::Command(name, rest) => commands::run(&mut ui, host, name, &rest).await?,
+            Action::Compose => {
+                let draft = ui.app.draft().to_string();
+                match ui.release(|| editor::compose(&host.agent, &draft))? {
+                    Ok(text) => ui.app.set_draft(&text),
+                    Err(e) => ui.app.notice("editor", &e.to_string()),
+                }
+            }
+            Action::Suspend => ui.release(|| {
+                // SAFETY: raise only sends a signal to this process, which stops here until it is continued.
+                unsafe { libc::raise(libc::SIGTSTP) };
+            })?,
+        }
+    }
+    ui.app.screen.clear()?;
+    if !host.agent.transcript().is_empty() {
+        print!("To continue this session, run emptiness -c\r\n");
+    }
+    Ok(())
+}
+
+async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<()> {
+    ui.app.begin_turn(text);
+    let cancel = host.agent.cancel.clone();
+    let end = ui.drive(&mut host.feed, &cancel, host.agent.turn(text)).await??;
+    if end == End::Interrupted {
+        ui.app.restore_queued();
+    }
+    ui.app.sync(&host.agent);
+    ui.app.end_turn(end);
+    Ok(())
+}

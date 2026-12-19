@@ -1,0 +1,89 @@
+//! Numbers, times and text as they are shown.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::input::INDENT;
+use crate::line::{Ink, Line};
+
+/// Everything that is not a mark begins where the typed text does.
+pub fn indent() -> Line {
+    Line::of(" ".repeat(INDENT), Ink::Full)
+}
+
+/// The row that explains a list.
+pub fn help(enter: &str, esc: &str) -> Line {
+    indent().with(format!("↑↓ move   {enter}   {esc}"), Ink::Dim)
+}
+
+/// Text someone decides about, with the characters that would not show, or would change the order of others, spelled
+/// out.
+pub fn visible(text: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
+            || matches!(c, '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    text.chars().flat_map(|c| if hidden(c) { c.escape_unicode().collect() } else { vec![c] }).collect()
+}
+
+pub fn indented(text: &str, ink: Ink, width: usize) -> Vec<Line> {
+    Line::of(text, ink).wrap(width, &indent(), &indent())
+}
+
+pub fn short(n: u64) -> String {
+    let scaled = |v: f64, unit: &str| format!("{v:.1}").trim_end_matches(".0").to_string() + unit;
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => scaled(n as f64 / 1e3, "K"),
+        _ => scaled(n as f64 / 1e6, "M"),
+    }
+}
+
+/// Small amounts with one more digit: a round can cost less than a cent.
+pub fn dollars(amount: f64) -> String {
+    if (0.0005..0.1).contains(&amount) { format!("${amount:.3}") } else { format!("${amount:.2}") }
+}
+
+pub fn seconds(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..60 => format!("{s}S"),
+        s => format!("{}M {:02}S", s / 60, s % 60),
+    }
+}
+
+pub fn tenths(d: Duration) -> String {
+    if d.as_secs() < 10 { format!("{:.1}S", d.as_secs_f64()) } else { seconds(d) }
+}
+
+pub fn tilde(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
+    match home.and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+pub fn ago(then: SystemTime) -> String {
+    let minutes = then.elapsed().unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        1440..2880 => "yesterday".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers() {
+        assert_eq!([999, 1000, 48_249, 999_949, 1_000_000].map(short), ["999", "1K", "48.2K", "999.9K", "1M"]);
+        assert_eq!(seconds(Duration::from_secs(65)), "1M 05S");
+        assert_eq!([0.0001, 0.0042, 0.15, 4.0].map(dollars), ["$0.00", "$0.004", "$0.15", "$4.00"]);
+    }
+}

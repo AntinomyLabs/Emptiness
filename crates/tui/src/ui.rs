@@ -1,0 +1,145 @@
+//! The terminal while the program has it: raw mode, the keys, and when to draw.
+
+use std::io::{self, Stdout, Write};
+use std::time::Instant;
+
+use crossterm::event::{self, EventStream};
+use crossterm::{execute, terminal};
+use emptiness_core::{Agent, Cancel};
+use futures_util::StreamExt;
+
+use crate::app::{Action, App};
+use crate::host::Feed;
+use crate::screen::Screen;
+use crate::theme::Theme;
+
+/// The terminal in raw mode, and back as it was when this goes away.
+pub struct Raw;
+
+impl Raw {
+    pub fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        execute!(io::stdout(), event::EnableBracketedPaste, event::EnableFocusChange)?;
+        // Lets a terminal tell Shift+Enter from Enter. Apple's has no such thing.
+        if std::env::var("TERM_PROGRAM").as_deref() != Ok("Apple_Terminal") {
+            execute!(
+                io::stdout(),
+                event::PushKeyboardEnhancementFlags(event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        Ok(Self)
+    }
+
+    pub fn leave() {
+        if std::env::var("TERM_PROGRAM").as_deref() != Ok("Apple_Terminal") {
+            let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(io::stdout(), event::DisableBracketedPaste, event::DisableFocusChange);
+        let _ = io::stdout().write_all(b"\x1b[?25h");
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        Self::leave();
+    }
+}
+
+pub struct Ui {
+    pub app: App<Stdout>,
+    /// The person asked to leave while something was under way.
+    pub leaving: bool,
+    /// `None` while something else has the terminal: two readers would take keys from each other.
+    keys: Option<EventStream>,
+}
+
+impl Ui {
+    pub fn new(agent: &Agent) -> io::Result<Self> {
+        let (width, height) = terminal::size().map(|(w, h)| (w as usize, h as usize))?;
+        let screen = Screen::new(io::stdout(), Theme::detect(), width);
+        Ok(Self { app: App::new(screen, (width, height), agent), leaving: false, keys: None })
+    }
+
+    /// Waits until the person wants something.
+    pub async fn next_action(&mut self) -> io::Result<Action> {
+        loop {
+            let due = self.draw()?;
+            tokio::select! {
+                event = next(&mut self.keys) => {
+                    let Some(event) = event? else { return Ok(Action::Quit) };
+                    if let Some(action) = self.app.handle_terminal(event)? {
+                        return Ok(action);
+                    }
+                }
+                _ = sleep_until(due) => {}
+            }
+        }
+    }
+
+    /// Keeps the screen and the keys going until `work` is done.
+    pub async fn drive<T>(&mut self, feed: &mut Feed, cancel: &Cancel, work: impl Future<Output = T>) -> io::Result<T> {
+        let mut work = std::pin::pin!(work);
+        let done = loop {
+            let due = self.draw()?;
+            tokio::select! {
+                biased;
+                event = next(&mut self.keys) => {
+                    let action = event?.map(|e| self.app.handle_terminal(e)).transpose()?;
+                    if matches!(action, None | Some(Some(Action::Quit))) {
+                        self.leaving = true;
+                        cancel.cancel();
+                    }
+                }
+                Some(event) = feed.events.recv() => {
+                    self.app.handle_event(event);
+                    self.catch_up(feed);
+                }
+                Some(question) = feed.questions.recv() => self.app.ask(question),
+                done = &mut work => break done,
+                _ = sleep_until(due) => {}
+            }
+        };
+        self.catch_up(feed);
+        Ok(done)
+    }
+
+    /// Leaves the terminal to something else until that is done.
+    pub fn release<T>(&mut self, work: impl FnOnce() -> T) -> io::Result<T> {
+        self.app.screen.clear()?;
+        self.keys = None;
+        Raw::leave();
+        let done = work();
+        std::mem::forget(Raw::enter()?);
+        // It may have another size now.
+        let (width, height) = terminal::size()?;
+        self.app.handle_terminal(event::Event::Resize(width, height))?;
+        Ok(done)
+    }
+
+    fn catch_up(&mut self, feed: &mut Feed) {
+        while let Ok(event) = feed.events.try_recv() {
+            self.app.handle_event(event);
+        }
+    }
+
+    /// Draws if it is time to. Returns when it is time again.
+    fn draw(&mut self) -> io::Result<Option<Instant>> {
+        if self.app.next_draw().is_some_and(|due| due <= Instant::now()) {
+            self.app.draw()?;
+        }
+        Ok(self.app.next_draw())
+    }
+}
+
+/// The next key, paste or change of size. `None` when the terminal is gone.
+async fn next(keys: &mut Option<EventStream>) -> io::Result<Option<event::Event>> {
+    keys.get_or_insert_with(EventStream::new).next().await.transpose()
+}
+
+async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}

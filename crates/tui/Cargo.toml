@@ -8,7 +8,7 @@ repository.workspace = true
 description = "A terminal coding agent with one tool, bash, whose model edits its own context"
 
 [dependencies]
-emptiness-core = { path = "../core" }
+emptiness-core.workspace = true
 tokio.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -16,7 +16,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json.workspace = true
-libc = "0.2"
+libc.workspace = true
 
 [dev-dependencies]
 vt100 = "0.18"

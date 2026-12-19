@@ -9,7 +9,9 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::messages::{Body, Connection, count, parse};
-use super::{Delta, EFFORTS, Failure, Later, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key};
+use super::{
+    BoxFuture, Delta, EFFORTS, Failure, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
+};
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
 use crate::bash;
@@ -98,7 +100,7 @@ impl Provider for Claude {
         "ANTHROPIC_API_KEY"
     }
 
-    fn sign_in<'a>(&'a self, person: &'a Person) -> Later<'a, SignIn> {
+    fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
         Box::pin(async {
             let ways = [('1', "Claude Console account, in the browser"), ('2', "API key")];
             match person.choose("sign in to Claude", "Usage is billed to your Claude Console.", None, &ways).await {
@@ -132,7 +134,7 @@ impl Provider for Claude {
         auth: &'a Auth,
         request: Request<'a>,
         on: &'a mut dyn FnMut(Delta),
-    ) -> Later<'a, Result<Reply, Failure>> {
+    ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
             let body = body(&request, MAX_TOKENS);
             let call = self.client(auth)?.post("/v1/messages").json_body(&body).header("anthropic-beta", BETAS);
@@ -140,7 +142,7 @@ impl Provider for Claude {
         })
     }
 
-    fn keep_cache<'a>(&'a self, auth: &'a Auth, request: Request<'a>) -> Later<'a, Result<Usage, Failure>> {
+    fn keep_cache<'a>(&'a self, auth: &'a Auth, request: Request<'a>) -> BoxFuture<'a, Result<Usage, Failure>> {
         Box::pin(async move {
             let body = body(&request, 0);
             let call = self.client(auth)?.post::<Value>("/v1/messages").json_body(&body);
