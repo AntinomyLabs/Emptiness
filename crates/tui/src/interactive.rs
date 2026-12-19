@@ -34,7 +34,7 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
     let mut ui = Ui::new(&host.agent)?;
     ui.app.load_history(home().join("history.jsonl"));
     if options.resume {
-        ui.app.replay(&host.agent.history(), commands::REPLAYED);
+        commands::show_session(&mut ui, host);
     } else {
         commands::show_opening(&mut ui, host);
     }

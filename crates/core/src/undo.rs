@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::changes::paths;
 use crate::journal::Record;
-use crate::sandbox::{real, too_wide};
+use crate::sandbox::{projects, real, too_wide};
 
 const MAX_FILES: usize = 20_000;
 const MAX_FILE: u64 = 5 << 20;
@@ -145,7 +145,7 @@ impl Undo {
     /// paths in it that the command names.
     fn reach(&self, command: &str) -> Vec<(PathBuf, Vec<PathBuf>)> {
         let named = paths(command, &self.cwd).into_iter().filter_map(|p| inside(&self.cwd, &p));
-        if self.cwd.join(".git").exists() || !holds_projects(&self.cwd) {
+        if self.cwd.join(".git").exists() || projects(&self.cwd).is_empty() {
             return vec![(PathBuf::new(), named.collect())];
         }
         let mut reach: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
@@ -366,10 +366,6 @@ fn joined(paths: &[&Path]) -> Vec<u8> {
 fn inside(folder: &Path, path: &Path) -> Option<PathBuf> {
     let inner: PathBuf = path.strip_prefix(folder).ok()?.components().filter(|c| *c != Component::CurDir).collect();
     (!inner.components().any(|c| c == Component::ParentDir)).then_some(inner)
-}
-
-fn holds_projects(folder: &Path) -> bool {
-    fs::read_dir(folder).into_iter().flatten().flatten().any(|e| e.path().join(".git").exists())
 }
 
 fn made_since(path: &Path, since: SystemTime) -> bool {

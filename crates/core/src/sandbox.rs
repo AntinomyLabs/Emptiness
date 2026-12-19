@@ -220,7 +220,7 @@ impl Sandbox {
             open.extend(repositories.iter().filter(|g| g.belongs).filter_map(|g| g.common.clone()));
             // A folder full of projects: theirs are protected too, but a `.git` in there opens nothing.
             let full: Vec<&PathBuf> = open.iter().filter(|d| !d.join(".git").exists()).collect();
-            repositories.extend(full.into_iter().flat_map(|d| projects(d)));
+            repositories.extend(full.into_iter().flat_map(|d| projects(d)).map(|d| Repository::at(&d)));
             open.extend([PathBuf::from("/private/tmp"), real(&std::env::temp_dir())]);
             open.retain(|d| !too_wide(d));
         }
@@ -343,11 +343,10 @@ impl Repository {
     }
 }
 
-/// The repositories directly in a folder that is none itself.
-fn projects(folder: &Path) -> Vec<Repository> {
+/// The repositories directly in a folder.
+pub fn projects(folder: &Path) -> Vec<PathBuf> {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let dirs = entries.map(|e| e.path()).filter(|d| !d.is_symlink() && d.join(".git").exists());
-    dirs.map(|d| Repository::at(&d)).collect()
+    entries.map(|e| e.path()).filter(|d| !d.is_symlink() && d.join(".git").exists()).collect()
 }
 
 /// The home directory, or something around it: with that as a workspace there would be no limit worth the name.

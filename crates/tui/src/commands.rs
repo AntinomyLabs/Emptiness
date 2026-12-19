@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crossterm::terminal;
 use emptiness_core::provider::Provider;
+use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
 use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Mode, Model, Session, models};
@@ -40,7 +41,7 @@ pub const COMMANDS: [(&str, &str); 16] = [
 ];
 
 /// How many messages are printed again when a session is taken up.
-pub const REPLAYED: usize = 50;
+const REPLAYED: usize = 50;
 
 /// What people type out of habit.
 pub const ALIASES: [(&str, &str); 3] = [("/exit", "/quit"), ("/clear", "/new"), ("/permissions", "/sandbox")];
@@ -86,11 +87,20 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
 /// The first screen of a session.
 pub fn show_opening(ui: &mut Ui, host: &Host) {
     let mut notes = vec![describe_sandbox(host)];
+    notes.extend(describe_projects(host));
     let provider = host.accounts.provider(&host.agent.model);
     if host.accounts.source(&*provider).is_none() {
         notes.push(format!("Not signed in to {}. Type /login.", provider.name()));
     }
     ui.app.show_opening(&tilde(&host.cwd), &notes);
+}
+
+/// Goes on with a session: the end of what was said in it.
+pub fn show_session(ui: &mut Ui, host: &Host) {
+    ui.app.replay(&host.agent.history(), REPLAYED);
+    if let Some(text) = describe_projects(host) {
+        ui.app.notice("workspace", &text);
+    }
 }
 
 fn show_help(ui: &mut Ui) {
@@ -182,7 +192,7 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
     if let Some(chosen) = past.iter().find(|p| name(&p.session) == id) {
         host.open_session(chosen.session.clone())?;
         ui.app.sync(&host.agent);
-        ui.app.replay(&host.agent.history(), REPLAYED);
+        show_session(ui, host);
         return Ok(());
     }
     if past.is_empty() {
@@ -333,6 +343,17 @@ fn describe_sandbox(host: &Host) -> String {
         return limits;
     }
     format!("{limits} {} runs outside the sandbox.", outside.join(", "))
+}
+
+/// In a folder full of projects the limits are wider than someone may expect.
+fn describe_projects(host: &Host) -> Option<String> {
+    let count = if host.cwd.join(".git").exists() { 0 } else { projects(&host.cwd).len() };
+    (count > 1 && host.agent.sandbox.mode != Mode::ReadOnly).then(|| {
+        format!(
+            "This folder holds {count} repositories, and commands may change all of them. /undo covers only those a \
+             command names. To keep to one project, start in its folder."
+        )
+    })
 }
 
 fn describe_limits(host: &Host) -> String {
