@@ -352,10 +352,16 @@ async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> R
     r
 }
 
+/// The refreshes while the long command ran. On a busy computer the quick one before it can take long enough for its own.
+fn refreshes_of_the_long_command(r: &Rig) -> Vec<Value> {
+    let asked = r.sent(1)["messages"].clone();
+    r.mock.refreshes.lock().unwrap().iter().filter(|body| body["messages"] == asked).cloned().collect()
+}
+
 #[tokio::test]
 async fn a_long_command_keeps_the_cache_alive() {
     let r = long_command("refresh", 1.65, None).await;
-    let refreshes = r.mock.refreshes.lock().unwrap().clone();
+    let refreshes = refreshes_of_the_long_command(&r);
     assert!((3..=5).contains(&refreshes.len()), "{}", refreshes.len());
     let mut again = r.sent(1);
     again["max_tokens"] = 0.into();
@@ -364,7 +370,7 @@ async fn a_long_command_keeps_the_cache_alive() {
     assert_eq!(refreshes[0], refreshes[2]);
 
     let m = r.agent.meter();
-    assert_eq!((m.refreshes, m.round), (refreshes.len() as u64, 3));
+    assert_eq!((m.refreshes, m.round), (r.mock.refreshes.lock().unwrap().len() as u64, 3));
     assert!(m.refresh_cost > 0.0 && m.refresh_cost < m.cost);
     let all: u64 =
         [&r.sent(0), &r.sent(1), &r.sent(2)].iter().map(|b| b["messages"].to_string().len() as u64 / 4).sum();
@@ -375,8 +381,9 @@ async fn a_long_command_keeps_the_cache_alive() {
 #[tokio::test]
 async fn a_refresh_that_finds_no_cache_is_the_last() {
     let r = long_command("refresh-miss", 1.5, Some((200, 500))).await;
-    assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
-    assert_eq!(r.agent.meter().refreshes, 1, "it was paid for all the same");
+    assert_eq!(refreshes_of_the_long_command(&r).len(), 1);
+    let all = r.mock.refreshes.lock().unwrap().len() as u64;
+    assert_eq!(r.agent.meter().refreshes, all, "it was paid for all the same");
     assert!(r.agent.refresh_after.is_some());
 }
 
