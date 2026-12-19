@@ -24,6 +24,8 @@ const IMAGE_TOKENS: usize = 1500;
 const TOKEN_CHARS: usize = 3;
 /// An edit that takes out more than this many blocks is not described in full.
 const MAX_REMOVED: usize = 50;
+/// The kind of a part that holds what the person said.
+pub const SAID: &str = "message";
 
 pub struct Transcript {
     path: PathBuf,
@@ -335,8 +337,10 @@ impl Transcript {
         if gone.is_empty() {
             return Ok(Vec::new());
         }
-        let described = gone.iter().flat_map(|m| parts(m)).filter(|p| p.kind != "thinking");
-        let described = described.take(MAX_REMOVED).map(|p| format!("{}: {}", p.kind, p.text)).collect();
+        let mut described: Vec<Part> = gone.iter().flat_map(|m| parts(m)).filter(|p| p.kind != "thinking").collect();
+        // What the person said matters most.
+        described.sort_by_key(|p| p.kind != SAID);
+        let described = described.iter().take(MAX_REMOVED).map(|p| format!("{}: {}", p.kind, p.text)).collect();
         let mut file = fs::OpenOptions::new().create(true).append(true).open(&self.removed)?;
         serde_json::to_writer(&mut file, &gone)?;
         file.write_all(b"\n")?;
@@ -403,7 +407,7 @@ pub fn parts(m: &RawValue) -> Vec<Part> {
             _ if blocks.iter().any(|b| b["type"] == "image") => ("image", field("text").to_string()),
             _ if role == "assistant" => ("answer", field("text").to_string()),
             _ if role == "system" || field("text").starts_with("[harness]") => ("harness", field("text").to_string()),
-            _ => ("message", field("text").rsplit("</environment>").next().unwrap_or_default().to_string()),
+            _ => (SAID, field("text").rsplit("</environment>").next().unwrap_or_default().to_string()),
         };
         let (mut size, mut images) = (0, 0);
         weigh_value(b, &mut size, &mut images);

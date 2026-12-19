@@ -141,7 +141,7 @@ The conversation is stored in a JSON file that the model can read and edit with 
 
 - If an edit leaves the file unusable, the previous version is kept and the model is told why.
 - If the API rejects an edited context, the last accepted version is restored.
-- Removed messages are kept in `~/.emptiness/trace`.
+- Removed messages are kept in `~/.emptiness/trace`. When the model removes something you said, the interface names it.
 
 Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, and the tokens and cost of every round. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox cannot write to it.
 

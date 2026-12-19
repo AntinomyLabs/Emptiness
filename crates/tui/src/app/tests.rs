@@ -94,7 +94,7 @@ fn a_turn_from_start_to_end() {
         tokens_after: 12_100,
         tokens_resent: 0,
         thinking_dropped: 2,
-        removed: vec!["output: 1 2 3".into()],
+        removed: vec!["message: never touch the lock file".into(), "output: 1 2 3".into()],
     };
     r.app.handle_event(Event::Edited { edit, by_person: false });
     r.app.handle_event(Event::Text("All **green**.\n\nSecond".into()));
@@ -102,7 +102,7 @@ fn a_turn_from_start_to_end() {
     r.app.end_turn(End::Done);
     let shown = r.shown();
     assert_eq!(
-        shown[3..18],
+        shown[3..19],
         [
             "",
             "Looking at the tests.",
@@ -114,6 +114,7 @@ fn a_turn_from_start_to_end() {
             "  cargo test  +1 LINES",
             "",
             "○ EMPTIED  48.2K → 12.1K  30 → 8 MESSAGES               −75%",
+            "  − YOU SAID  never touch the lock file",
             "",
             "All green.",
             "",
@@ -121,7 +122,7 @@ fn a_turn_from_start_to_end() {
             "",
         ]
     );
-    assert_eq!(shown.len(), 21, "{shown:#?}");
+    assert_eq!(shown.len(), 22, "{shown:#?}");
 }
 
 #[test]

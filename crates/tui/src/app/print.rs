@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use emptiness_core::transcript::Edit;
+use emptiness_core::transcript::{Edit, SAID};
 use emptiness_core::{Finished, Miss, Record};
 
 use super::entry::{Entry, Unfolded};
@@ -12,6 +12,9 @@ use crate::diff::Diff;
 use crate::format::{dollars, indented, names, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
+
+/// How many of the person's own messages are named when the model removes them.
+const MAX_FORGOTTEN: usize = 3;
 
 impl<W: Write> App<W> {
     pub fn print(&mut self, lines: impl IntoIterator<Item = Line>) {
@@ -139,11 +142,30 @@ impl<W: Write> App<W> {
             .with(format!("{} → {}", short(before as u64), short(after as u64)), Ink::Full)
             .with(format!("  {} → {} MESSAGES", edit.messages_before, edit.messages_after), Ink::Dim)
             .and_right(Line::of(change, Ink::Full), self.width);
-        self.print([line]);
+        let mut lines = vec![line];
+        if !by_person {
+            lines.extend(self.forgotten(&edit.removed));
+        }
+        self.print(lines);
         let width = self.width;
         self.pending.push(Entry::Details(
             edit.removed.iter().map(|r| Line::of(format!("  − {r}"), Ink::Mute).cut(width)).collect(),
         ));
+    }
+
+    /// What the person said and the model will not see again. A wish could be among it, so this is never folded.
+    fn forgotten(&self, removed: &[String]) -> Vec<Line> {
+        let said = |r: &String| r.strip_prefix(SAID)?.strip_prefix(": ").map(str::to_string);
+        let said: Vec<String> = removed.iter().filter_map(said).collect();
+        let mut lines: Vec<Line> = said
+            .iter()
+            .take(MAX_FORGOTTEN)
+            .map(|text| Line::of("  − YOU SAID  ", Ink::Caution).with(text, Ink::Mute).cut(self.width))
+            .collect();
+        if said.len() > MAX_FORGOTTEN {
+            lines.push(Line::of(format!("  − {} MORE OF YOUR MESSAGES", said.len() - MAX_FORGOTTEN), Ink::Caution));
+        }
+        lines
     }
 
     /// Part of the context had to be paid in full, which nothing else on the screen explains.
