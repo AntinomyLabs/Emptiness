@@ -163,7 +163,8 @@ pub async fn run(
     Ok(Some(Output { text, code, timed_out, took }))
 }
 
-/// A command and everything it started, registered for as long as it runs.
+/// A command and everything it started, registered for as long as it runs. The number is that of its session, and of
+/// the first process group in it.
 struct Group(i32);
 
 impl Group {
@@ -184,11 +185,45 @@ impl Drop for Group {
     }
 }
 
-fn kill(group: i32) {
-    if group > 0 {
-        // SAFETY: a plain system call; the group is the session that `run` started.
-        unsafe { libc::killpg(group, libc::SIGKILL) };
+fn kill(session: i32) {
+    if session <= 0 {
+        return;
     }
+    // SAFETY: plain system calls, about the session that `run` started. Its number is taken until `run` has waited for
+    // its first process.
+    unsafe { libc::killpg(session, libc::SIGKILL) };
+    // Some programs give their children a group of their own, as `timeout` does on Linux. One that is being killed can
+    // still start another, so this goes on until none is alive.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        let alive = alive_in(session);
+        if alive.is_empty() {
+            return;
+        }
+        alive.iter().for_each(|process| unsafe { _ = libc::kill(*process, libc::SIGKILL) });
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The processes of a session, without those that have ended and were not waited for.
+#[cfg(target_os = "linux")]
+fn alive_in(session: i32) -> Vec<i32> {
+    let number = |entry: std::fs::DirEntry| entry.file_name().to_str()?.parse::<i32>().ok();
+    let here = |process: &i32| {
+        // `7 (name) S 1 7 7 …`: how it is, its parent, its group and its session.
+        let about = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
+        let fields: Vec<&str> = about.rsplit(')').next().unwrap_or_default().split_whitespace().take(4).collect();
+        matches!(fields[..], [state, _, _, of] if state != "Z" && of == session.to_string())
+    };
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(number).filter(here).collect()
+}
+
+/// The processes of a session. The system has no list to ask for, but says of every number whether it is one; it does
+/// not count those that have ended.
+#[cfg(not(target_os = "linux"))]
+fn alive_in(session: i32) -> Vec<i32> {
+    // SAFETY: a plain system call.
+    (1..100_000).filter(|process| unsafe { libc::getsid(*process) } == session).collect()
 }
 
 /// Ends every running command. Each has a session of its own, so none ends with this process: whoever ends the
@@ -291,6 +326,18 @@ mod tests {
         assert!(!late("ended").exists(), "the call did not wait for its job");
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(late("ended").exists() && !late("out").exists());
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_jobs_in_a_group_of_their_own() {
+        let late = std::env::temp_dir().join(format!("emptiness-bash-{}/late", std::process::id()));
+        // `timeout` makes one on Linux. The job starts others all the time.
+        let job = "sh -c 'for i in 1 2 3 4 5 6 7 8 9; do (sleep 1; echo > late) & sleep 0.2; done'";
+        sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = std::fs::remove_file(&late); // the first may have been done by then
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!late.exists());
     }
 
     #[tokio::test]
