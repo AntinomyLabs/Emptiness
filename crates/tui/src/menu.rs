@@ -12,15 +12,22 @@ pub struct Item {
     pub value: String,
     /// What is in use now.
     pub current: bool,
+    /// A colour of its own, for what has to stand out.
+    pub ink: Option<Ink>,
 }
 
 impl Item {
     pub fn new(label: impl Into<String>, note: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { label: label.into(), note: note.into(), value: value.into(), current: false }
+        Self { label: label.into(), note: note.into(), value: value.into(), current: false, ink: None }
     }
 
     pub fn current(mut self, current: bool) -> Self {
         self.current = current;
+        self
+    }
+
+    pub fn ink(mut self, ink: Ink) -> Self {
+        self.ink = Some(ink);
         self
     }
 }
@@ -102,7 +109,8 @@ impl Menu {
         let shown = self.items.iter().enumerate().map(|(i, item)| {
             let chosen = i == self.at;
             let style = |ink| Style { ink: if chosen { Ink::Full } else { ink }, block: chosen, ..Style::default() };
-            let bold = Style { bold: chosen, ..style(Ink::Mute) };
+            let mut bold = Style { bold: chosen, ..style(Ink::Mute) };
+            bold.ink = item.ink.unwrap_or(bold.ink);
             let mut line = Line::of("  ", style(Ink::Full)).with(&item.label, bold);
             if item.current {
                 line.push(" •", style(Ink::Full));

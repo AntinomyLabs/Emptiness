@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::changes::Change;
 use crate::provider::{Thinking, Usage};
+use crate::sandbox::Access;
 use crate::transcript::{Edit, Raw, role};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +77,9 @@ pub struct Finished {
     pub result: String,
     pub ok: bool,
     pub seconds: f64,
+    /// What it was allowed beyond the sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
     /// The end of its output, when it failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub last: Vec<String>,

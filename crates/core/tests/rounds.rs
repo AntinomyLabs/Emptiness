@@ -398,6 +398,31 @@ async fn a_command_leaves_the_sandbox_only_when_the_person_agrees() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn a_program_that_was_let_out_takes_nothing_else_with_it() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("let-out-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("an app")).unwrap();
+    let program = dir.join("an app/Toucher");
+    let file = |name: &str| dir.join(name);
+    std::fs::write(file("t.c"), "#include <stdio.h>\nint main(int n, char **a) { return !fopen(a[1], \"w\"); }")
+        .unwrap();
+    assert!(std::process::Command::new("cc").arg(file("t.c")).arg("-o").arg(&program).status().unwrap().success());
+    let both = format!("T='{}'; \"$T\" {}; touch {}", program.display(), file("a").display(), file("b").display());
+    let alone = format!("'{}' {}", program.display(), file("c").display());
+    let calls = vec![wants("t1", "full", &both), wants("t2", "full", &alone), bash("t3", "", &alone)];
+    let (r, seen) = asked("let-out", calls, "p").await;
+    assert_eq!(seen.len(), 1, "the program is out for the session: {seen:?}");
+    assert!(file("a").exists() && file("c").exists());
+    assert!(!file("b").exists(), "what else is in the command stays in the sandbox");
+    let told = r.sent(1)["messages"].to_string();
+    assert!(
+        told.contains("only the programs that were let out") && told.contains("runs outside the sandbox"),
+        "{told}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn the_network_opens_for_the_session_and_the_model_is_told() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let reach = format!("nc -z 127.0.0.1 {} && echo reached", server.local_addr().unwrap().port());

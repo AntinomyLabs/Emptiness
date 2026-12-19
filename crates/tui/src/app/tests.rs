@@ -1,6 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers};
 use emptiness_core::changes::{Change, Kind};
-use emptiness_core::{Finished, Question, Record};
+use emptiness_core::{Access, Finished, Question, Record};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -80,7 +80,7 @@ fn a_turn_from_start_to_end() {
             "",
             &"─".repeat(60),
             "› Add a message while it works",
-            "  CLAUDE-OPUS-5-5 / HIGH                      0 / 1M   $0.00"
+            "  CLAUDE-OPUS-5-5 / HIGH   WORKSPACE          0 / 1M   $0.00"
         ]
         .map(|s| s.replace("                                    0S", "                                   0S"))
     );
@@ -346,7 +346,7 @@ fn keys_people_are_used_to() {
 
 #[test]
 fn an_idle_screen_is_not_drawn() {
-    let mut r = rig("idle", 20, 60);
+    let mut r = rig("idle", 20, 70);
     r.draw();
     assert!(r.app.next_draw().is_none());
     r.app.handle_event(Event::Meter(Meter {
@@ -370,7 +370,7 @@ fn an_idle_screen_is_not_drawn() {
 
 #[test]
 fn the_first_screen_moves_until_something_is_said() {
-    let mut r = rig("opening", 40, 58);
+    let mut r = rig("opening", 34, 58);
     let note = "Edits files in this folder.".to_string();
     r.app.show_opening("~/project", std::slice::from_ref(&note));
     let shown = r.shown();
@@ -384,7 +384,7 @@ fn the_first_screen_moves_until_something_is_said() {
 
     r.write("/");
     let shown = r.shown();
-    assert!(shown.len() <= 40 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
+    assert!(shown.len() <= 34 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
     assert!(shown.iter().any(|l| l.contains(&note)));
 
     r.app.begin_turn("hello");
@@ -427,6 +427,10 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     r.press(KeyCode::Char('y'));
     r.write("y");
     assert!(answer.try_recv().is_err() && r.app.question.is_some());
+    r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+    r.write("a pasted message");
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err(), "pasting is typing too");
     r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
     r.press(KeyCode::Char('x'));
     assert!(answer.try_recv().is_err());
@@ -638,4 +642,53 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     for part in ["the code.", "echo", "a long one", "round 1", "no balance"] {
         assert!(text.contains(part), "{part}");
     }
+}
+
+#[test]
+fn the_further_commands_reach_the_louder_it_is_said() {
+    let dir = std::env::temp_dir();
+    let mut sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
+    let said = |sandbox: &Sandbox| -> Vec<(String, Ink)> {
+        reach(sandbox).0.iter().map(|s| (s.text.clone(), s.style.ink)).collect()
+    };
+    assert_eq!(said(&sandbox), [("WORKSPACE".into(), Ink::Mute)]);
+    sandbox.outside.push("/Applications/Some App.app/Some App".into());
+    (sandbox.mode, sandbox.network) = (Mode::ReadOnly, true);
+    assert_eq!(said(&sandbox), [("READ-ONLY".into(), Ink::Dim), (" + NETWORK + SOME APP".into(), Ink::Caution)]);
+    sandbox.mode = Mode::Yolo;
+    assert_eq!(said(&sandbox), [(" YOLO ".into(), Ink::Danger)]);
+
+    // It is there while a turn is under way, and changes with an answer.
+    let mut r = rig("reach", 30, 90);
+    r.app.begin_turn("go");
+    assert!(r.shown().last().unwrap().contains("WORKSPACE"));
+    r.app.handle_event(Event::Allowed(sandbox));
+    assert!(r.shown().last().unwrap().contains(" YOLO "));
+}
+
+#[test]
+fn a_command_that_was_allowed_more_says_so() {
+    let mut r = rig("allowed", 30, 90);
+    r.app.begin_turn("go");
+    r.app.handle_event(Event::Finished(Finished { access: Some(Access::Full), ..finished(true) }));
+    assert!(r.shown().iter().any(|l| l.ends_with("FULL ACCESS  EXIT 0  1.2S")), "{:#?}", r.shown());
+}
+
+#[test]
+fn what_commands_may_do_is_not_cut_off_in_a_narrow_window() {
+    let mut r = rig("narrow", 30, 65);
+    (r.app.model, r.app.meter.context, r.app.meter.cost) = ("deepseek-flash".into(), 120_200, 0.1);
+    r.app.meter.usage = Usage { input: 5, cache_read: 95, ..Usage::default() };
+    let dir = std::env::temp_dir();
+    let mut sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
+    let mut last = |sandbox: &Sandbox| {
+        r.app.handle_event(Event::Allowed(sandbox.clone()));
+        r.shown().pop().unwrap()
+    };
+    sandbox.network = true;
+    assert_eq!(last(&sandbox), "  DEEPSEEK-FLA…   WORKSPACE + NETWORK  120.2K   CACHE 95%   $0.10");
+    sandbox.outside.push("/Applications/Google Chrome".into());
+    assert_eq!(last(&sandbox), "  WORKSPACE + NETWORK + GOOGLE CHROME  120.2K   CACHE 95%   $0.10");
+    sandbox.mode = Mode::Yolo;
+    assert_eq!(last(&sandbox), "  DEEPSEEK-FLASH / HIGH    YOLO   120.2K / 1M   CACHE 95%   $0.10");
 }

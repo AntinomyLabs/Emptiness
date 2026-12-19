@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use emptiness_core::Finished;
+use emptiness_core::{Access, Finished};
 
 use crate::diff::Diff;
 use crate::format::{indented, seconds, tenths};
@@ -84,6 +84,11 @@ fn command_lines(done: &Finished, diffs: &[Diff], whole: bool, width: usize) -> 
         let style = if done.ok { Ink::Dim.into() } else { Style { bold: true, ..Style::default() } };
         let took = tenths(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
         right = Line::of(done.result.to_uppercase(), style).with(format!("  {took}"), Ink::Dim);
+    }
+    if let Some(access) = done.access {
+        let mut allowed = Line::of(if access == Access::Full { "FULL ACCESS  " } else { "NETWORK  " }, Ink::Caution);
+        allowed.append(right);
+        right = allowed;
     }
     let head = if whole { whole_command } else { command_head };
     let mut lines = head(&done.command, &done.description, right, width);

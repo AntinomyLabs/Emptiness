@@ -3,7 +3,8 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// The palette is one colour at different strengths: weight and shade carry the meaning. Only code has hues.
+/// The palette is one colour at different strengths: weight and shade carry the meaning. Only code has hues, and what
+/// commands may do beyond the sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
     #[default]
@@ -21,6 +22,10 @@ pub enum Ink {
     /// Behind lines that were added and removed.
     AddedGround,
     RemovedGround,
+    /// Something may leave the sandbox.
+    Caution,
+    /// There is none.
+    Danger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

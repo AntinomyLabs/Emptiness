@@ -8,6 +8,7 @@ pub mod changes;
 pub mod edit;
 pub mod journal;
 pub mod keychain;
+mod programs;
 pub mod provider;
 pub mod sandbox;
 pub mod session;
@@ -20,7 +21,7 @@ pub use auth::Accounts;
 pub use changes::Change;
 pub use journal::{Finished, Record};
 pub use provider::{EFFORTS, Model, models};
-pub use sandbox::{Mode, Sandbox};
+pub use sandbox::{Access, Mode, Sandbox};
 pub use session::Session;
 
 use std::sync::Arc;

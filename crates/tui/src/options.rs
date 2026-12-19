@@ -20,7 +20,9 @@ usage: emptiness [options] [message]
       --model NAME      opus (default), sonnet, fable, deepseek, or a full model ID
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
-                        read-only: they change nothing   off: no limits
+                        read-only: they change nothing   yolo: no limits
+      --yolo            the same as --sandbox yolo: commands can do anything you
+                        can, and nothing is asked
       --network         open the network to sandboxed commands
       --add-dir DIR     another folder that commands may write in; can be repeated
   -h, --help
@@ -71,6 +73,7 @@ pub fn parse() -> Result<Option<Options>, String> {
             "--model" => model = Some(value("--model")?),
             "--effort" => effort = Some(value("--effort")?),
             "--sandbox" => sandbox = Some(value("--sandbox")?),
+            "--yolo" => sandbox = Some("yolo".into()),
             "--network" => network = true,
             "--add-dir" => folders.push(value("--add-dir")?.into()),
             "--" => message.extend(args.by_ref()),
@@ -122,10 +125,10 @@ fn keep_cache(value: Option<&str>) -> Result<Option<Duration>, String> {
 /// Without a sandbox for this system the person has to say that they go without.
 pub fn pick_mode(name: Option<&str>) -> Result<Mode, String> {
     let mode =
-        name.map_or(Some(Mode::Workspace), Mode::find).ok_or("the sandbox is one of: workspace, read-only, off")?;
-    if mode != Mode::Off && !Sandbox::supported() {
+        name.map_or(Some(Mode::Workspace), Mode::find).ok_or("the sandbox is one of: read-only, workspace, yolo")?;
+    if mode != Mode::Yolo && !Sandbox::supported() {
         return Err("there is no sandbox for this system yet. Commands would have all your rights: if that is fine, \
-                    start with --sandbox off"
+                    start with --yolo"
             .into());
     }
     Ok(mode)

@@ -15,6 +15,8 @@ use crate::provider::Call;
 use crate::sandbox::Access;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
+const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
+                             command needs to leave it too, send the same command again, and the person is asked]";
 
 /// What became of a call, with the text the model reads about it.
 enum Outcome {
@@ -89,6 +91,7 @@ impl Agent {
                 description: input.description.clone(),
                 result,
                 ok,
+                access: input.access.and(access),
                 seconds: took.as_secs_f64(),
                 last: if ok { Vec::new() } else { bash::last_lines(&path, 3) },
                 changes: before.changes(),
@@ -106,7 +109,9 @@ impl Agent {
                 };
                 finish(label, out.code == Some(0) && !out.timed_out, out.took);
                 let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
-                if sandboxed && out.code != Some(0) && looks_blocked(&out.text) {
+                if input.access == Some(Access::Full) && access.is_none() && out.code != Some(0) {
+                    out.text += ONLY_PROGRAMS;
+                } else if sandboxed && out.code != Some(0) && looks_blocked(&out.text) {
                     out.text += "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
                 }
                 Outcome::Ran(out.text)
@@ -135,8 +140,16 @@ impl Agent {
         let Some(access) = input.access.filter(|a| self.sandbox.lacks(*a)) else {
             return Ok(input.access);
         };
-        if access == Access::Full && self.allowed.contains(&input.command) {
-            return Ok(Some(access));
+        let programs = if access == Access::Full { self.sandbox.programs(&input.command) } else { Vec::new() };
+        let held = programs.iter().find(|p| !self.sandbox.outside.contains(p)).cloned();
+        if access == Access::Full {
+            if self.allowed.contains(&input.command) {
+                return Ok(Some(access));
+            }
+            // All it names is out already. Only when that was not enough the person is asked, the next time.
+            if !programs.is_empty() && held.is_none() && self.tried_inside.insert(input.command.clone()) {
+                return Ok(None);
+            }
         }
         if !self.person.is_there() {
             let why = "[not run: it needs more than the sandbox gives, and there is nobody to ask]";
@@ -146,7 +159,12 @@ impl Agent {
             Access::Network => ("needs the network", "open it for this session"),
             Access::Full => ("needs to leave the sandbox", "always allow this exact command in this session"),
         };
-        let choices = [('y', "allow once"), ('a', session), ('n', "no")];
+        let name = held.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+        let program = format!("let only {name} out, whenever it runs in this session");
+        let mut choices = vec![('y', "allow once"), ('a', session), ('n', "no")];
+        if held.is_some() {
+            choices.insert(1, ('p', &program));
+        }
         let (person, cancel) = (self.person.clone(), self.cancel.clone());
         let question = person.choose(title, &input.reason, Some(&input.command), &choices);
         let answer = self.keeping_cache(async {
@@ -155,19 +173,26 @@ impl Agent {
                 _ = cancel.cancelled() => None,
             }
         });
-        match answer.await {
+        let granted = match answer.await {
             None => return Err(Outcome::Stopped(INTERRUPTED)),
-            Some(Some('y')) => {}
+            Some(Some('y')) => Some(access),
+            Some(Some('p')) => {
+                self.sandbox.outside.extend(held);
+                self.tried_inside.insert(input.command.clone());
+                None
+            }
             Some(Some('a')) => {
                 match access {
                     Access::Network => self.sandbox.network = true,
                     Access::Full => drop(self.allowed.insert(input.command.clone())),
                 }
-                self.note_limits();
+                Some(access)
             }
             Some(_) => return Err(Outcome::NotRun("[not run: the person said no]".into())),
-        }
-        Ok(Some(access))
+        };
+        self.note_limits();
+        self.emit(Event::Allowed(self.sandbox.clone()));
+        Ok(granted)
     }
 }
 

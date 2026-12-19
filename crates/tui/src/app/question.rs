@@ -33,6 +33,7 @@ impl OpenQuestion {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        self.last_key = Instant::now();
         if self.is_secret() {
             self.typed.extend(text.trim().chars().filter(|c| !c.is_control()));
         }
@@ -70,7 +71,9 @@ impl OpenQuestion {
 impl<W: Write> App<W> {
     /// Puts a question. What it is about is printed whole, above the keys that answer it.
     pub fn ask(&mut self, question: Question) {
-        let bold = Style { bold: true, ..Style::default() };
+        // A command is only asked about when it wants more than the sandbox gives.
+        let ink = if question.command.is_some() { Ink::Caution } else { Ink::Full };
+        let bold = Style { ink, bold: true, ..Style::default() };
         let mut lines = vec![Line::of(format!("■ {}", question.title.to_uppercase()), bold)];
         for line in visible(&question.text).lines() {
             lines.extend(indented(line, Ink::Mute, self.width));

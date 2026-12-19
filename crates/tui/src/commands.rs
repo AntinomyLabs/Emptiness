@@ -11,7 +11,7 @@ use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Mode, Model, Session, models};
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
-use crate::format::{ago, dollars, names, short, tilde};
+use crate::format::{ago, dollars, names, program_name, short, tilde};
 use crate::host::{Host, no_session};
 use crate::line::{Ink, Line};
 use crate::menu::Item;
@@ -20,7 +20,7 @@ use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
 
-pub const COMMANDS: [(&str, &str); 15] = [
+pub const COMMANDS: [(&str, &str); 16] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -32,6 +32,7 @@ pub const COMMANDS: [(&str, &str); 15] = [
     ("/redo", "bring them back"),
     ("/workspace", "choose which folders can be changed"),
     ("/sandbox", "choose what commands may do"),
+    ("/yolo", "no sandbox, no questions; again to end it"),
     ("/login", "sign in"),
     ("/logout", "remove the stored sign-in"),
     ("/help", "show commands and keys"),
@@ -62,6 +63,10 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/undo" | "/redo" => restore_files(ui, host, name == "/redo"),
         "/workspace" => change_workspace(ui, host, rest),
         "/sandbox" => change_sandbox(ui, host, rest),
+        "/yolo" => {
+            let on = host.agent.sandbox.mode == Mode::Yolo;
+            change_sandbox(ui, host, if on { "workspace" } else { "yolo" });
+        }
         "/login" => match find_provider(host, rest) {
             Some(provider) => sign_in(ui, host, &*provider).await?,
             None => list_providers(ui, host, "/login"),
@@ -211,6 +216,9 @@ fn restore_files(ui: &mut Ui, host: &mut Host, again: bool) {
                 text += "\nThese stay as they are, because they are no longer as that turn left them:\n";
                 text += &names(&restored.kept);
             }
+            if !again {
+                text += "\n/redo brings the changes back.";
+            }
             text
         }
         Ok(None) if again => "Nothing was taken back.".into(),
@@ -284,27 +292,34 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
                 let note = match m {
                     Mode::Workspace => "changes files in the workspace, asks about the rest",
                     Mode::ReadOnly => "reads files, changes nothing",
-                    Mode::Off => "no limits, and no questions",
+                    Mode::Yolo => "no sandbox and no questions: commands can do anything you can",
                 };
-                Item::new(name, note, name).current(m == mode)
+                let item = Item::new(name, note, name).current(m == mode);
+                if m == Mode::Yolo { item.ink(Ink::Danger) } else { item }
             };
             let mut items: Vec<Item> = Mode::ALL.into_iter().map(item).collect();
-            if mode != Mode::Off {
+            if mode != Mode::Yolo {
                 items.push(if network {
                     Item::new("network off", "ask before commands go online", "network off")
                 } else {
-                    Item::new("network on", "let commands go online without asking", "network on")
+                    Item::new("network on", "let commands go online without asking", "network on").ink(Ink::Caution)
                 });
+                let names: Vec<String> = host.agent.sandbox.outside.iter().map(|p| program_name(p)).collect();
+                if !names.is_empty() {
+                    let note = format!("{} runs in the sandbox again", names.join(", "));
+                    items.push(Item::new("programs in", note, "programs in"));
+                }
             }
             return ui.app.show_picker("sandbox", items, false, OnPick::RunCommand("/sandbox"));
         }
         ["network", "on"] => host.agent.sandbox.network = true,
         ["network", "off"] => host.agent.sandbox.network = false,
+        ["programs", "in"] => host.agent.sandbox.outside.clear(),
         [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
             Ok(mode) => host.agent.sandbox.mode = mode,
             Err(why) => return ui.app.notice("sandbox", &why),
         },
-        _ => return ui.app.notice("sandbox", "/sandbox workspace, read-only or off\n/sandbox network on or off"),
+        _ => return ui.app.notice("sandbox", "/sandbox read-only, workspace or yolo\n/sandbox network on or off"),
     }
     ui.app.sync(&host.agent);
     ui.app.notice("sandbox", &describe_sandbox(host));
@@ -312,12 +327,23 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
 
 /// What commands may do, in a sentence or two for the person.
 fn describe_sandbox(host: &Host) -> String {
+    let limits = describe_limits(host);
+    let outside: Vec<String> = host.agent.sandbox.outside.iter().map(|p| program_name(p)).collect();
+    if host.agent.sandbox.mode == Mode::Yolo || outside.is_empty() {
+        return limits;
+    }
+    format!("{limits} {} runs outside the sandbox.", outside.join(", "))
+}
+
+fn describe_limits(host: &Host) -> String {
     let sandbox = &host.agent.sandbox;
     let here = canonical(&host.cwd);
     let folders = sandbox.workspace();
     let network = if sandbox.network { "The network is open." } else { "Asks before using the network" };
     match (sandbox.mode, folders.as_slice()) {
-        (Mode::Off, _) => "The sandbox is off: commands run without asking first.".into(),
+        (Mode::Yolo, _) => {
+            "YOLO: there is no sandbox, and nothing is asked. Commands can do anything you can. /yolo ends it.".into()
+        }
         (Mode::ReadOnly, _) if sandbox.network => "Reads files and changes nothing. The network is open.".into(),
         (Mode::ReadOnly, _) => "Reads files and changes nothing. /sandbox workspace allows edits.".into(),
         (Mode::Workspace, []) => {

@@ -62,6 +62,8 @@ pub enum Event {
         output: PathBuf,
     },
     Finished(Finished),
+    /// The person answered, and commands may do more from now on.
+    Allowed(Sandbox),
     /// The model changed its context. `by_person` when it was edited between turns.
     Edited {
         edit: Edit,
@@ -101,6 +103,8 @@ pub struct Agent {
     pub person: Person,
     /// Commands the person let out of the sandbox for the rest of the session, word for word.
     allowed: HashSet<String>,
+    /// Commands that asked to leave the sandbox and ran in it, with the programs that were let out.
+    tried_inside: HashSet<String>,
     accounts: Accounts,
     transcript: Transcript,
     journal: Journal,
@@ -136,6 +140,7 @@ impl Agent {
             sandbox,
             person: Person::default(),
             allowed: HashSet::new(),
+            tried_inside: HashSet::new(),
             accounts,
             transcript,
             journal,

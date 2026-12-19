@@ -65,6 +65,10 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
+pub fn program_name(program: &Path) -> String {
+    program.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Files below each other, and only the first of many.
 pub fn names(files: &[PathBuf]) -> String {
     const MOST: usize = 12;

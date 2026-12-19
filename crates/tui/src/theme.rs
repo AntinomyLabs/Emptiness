@@ -25,6 +25,8 @@ pub struct Theme {
     removed: Hue,
     added_ground: Hue,
     removed_ground: Hue,
+    caution: Hue,
+    danger: Hue,
     exact: bool,
 }
 
@@ -43,6 +45,8 @@ impl Theme {
             removed: ((0xe6, 0x7f, 0x7f), 174),
             added_ground: ((0x10, 0x28, 0x19), 22),
             removed_ground: ((0x33, 0x17, 0x1a), 52),
+            caution: ((0xf0, 0xc0, 0x4c), 221),
+            danger: ((0xff, 0x5c, 0x5c), 203),
             exact: true,
         }
     }
@@ -61,6 +65,8 @@ impl Theme {
             removed: ((0xc4, 0x2b, 0x32), 160),
             added_ground: ((0xdd, 0xf7, 0xe3), 194),
             removed_ground: ((0xfd, 0xe7, 0xe6), 224),
+            caution: ((0x9a, 0x67, 0x00), 136),
+            danger: ((0xd1, 0x1f, 0x2a), 160),
             exact: true,
         }
     }
@@ -88,6 +94,8 @@ impl Theme {
             Ink::Removed => return hue(self.removed),
             Ink::AddedGround => return hue(self.added_ground),
             Ink::RemovedGround => return hue(self.removed_ground),
+            Ink::Caution => return hue(self.caution),
+            Ink::Danger => return hue(self.danger),
             Ink::Full => self.ink,
             Ink::Mute => self.mute,
             Ink::Dim => self.dim,

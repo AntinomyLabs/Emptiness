@@ -15,10 +15,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode};
+use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode, Sandbox};
 
 use crate::files::Files;
-use crate::format::{indented, seconds};
+use crate::format::{indented, program_name, seconds};
 use crate::input::Input;
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
@@ -105,8 +105,7 @@ pub struct App<W: Write> {
     drawn_context: f64,
     pub model: String,
     pub effort: String,
-    /// What is unusual about the sandbox.
-    sandbox_label: &'static str,
+    reach: Line,
     turns: usize,
     hint: Option<String>,
     inbox: Inbox,
@@ -148,7 +147,7 @@ impl<W: Write> App<W> {
             meter,
             model: agent.model.id.to_string(),
             effort: agent.model.effort(&agent.effort).to_string(),
-            sandbox_label: sandbox_label(agent),
+            reach: reach(&agent.sandbox),
             turns: 0,
             hint: None,
             inbox: agent.inbox.clone(),
@@ -163,7 +162,7 @@ impl<W: Write> App<W> {
     pub fn sync(&mut self, agent: &Agent) {
         (self.inbox, self.cancel, self.meter) = (agent.inbox.clone(), agent.cancel.clone(), agent.meter());
         (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
-        (self.sandbox_label, self.dirty) = (sandbox_label(agent), true);
+        (self.reach, self.dirty) = (reach(&agent.sandbox), true);
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.
@@ -280,6 +279,7 @@ impl<W: Write> App<W> {
                 }
                 self.print_command(done);
             }
+            Event::Allowed(sandbox) => self.reach = reach(&sandbox),
             Event::Edited { edit, by_person } => self.print_edit(&edit, by_person),
             Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Retrying { why, wait } => {
@@ -302,13 +302,19 @@ impl<W: Write> App<W> {
     }
 }
 
-/// What someone should know about the sandbox at any time, because it is not as usual.
-fn sandbox_label(agent: &Agent) -> &'static str {
-    match (agent.sandbox.mode, agent.sandbox.network) {
-        (Mode::Off, _) => "NO SANDBOX",
-        (Mode::ReadOnly, false) => "READ-ONLY",
-        (Mode::ReadOnly, true) => "READ-ONLY, NETWORK ON",
-        (Mode::Workspace, true) => "NETWORK ON",
-        (Mode::Workspace, false) => "",
+/// What commands may do, for the person to see at any time: the further they reach, the louder.
+fn reach(sandbox: &Sandbox) -> Line {
+    let name = sandbox.mode.name().to_uppercase();
+    if sandbox.mode == Mode::Yolo {
+        let loud = Style { ink: Ink::Danger, bold: true, invert: true, ..Style::default() };
+        return Line::of(format!(" {name} "), loud);
     }
+    let mut reach = Line::of(name, if sandbox.mode == Mode::ReadOnly { Ink::Dim } else { Ink::Mute });
+    if sandbox.network {
+        reach = reach.with(" + NETWORK", Ink::Caution);
+    }
+    for program in &sandbox.outside {
+        reach = reach.with(format!(" + {}", program_name(program).to_uppercase()), Ink::Caution);
+    }
+    reach
 }

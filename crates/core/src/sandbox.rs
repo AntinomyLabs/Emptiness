@@ -12,8 +12,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+
+use crate::programs;
 
 const POLICY: &str = include_str!("sandbox.sbpl");
 
@@ -39,15 +41,17 @@ const CACHES: [(&str, &str); 5] = [
 pub enum Mode {
     ReadOnly,
     Workspace,
-    Off,
+    /// No sandbox, and no questions.
+    Yolo,
 }
 
 impl Mode {
     pub const ALL: [(&'static str, Self); 3] =
-        [("workspace", Self::Workspace), ("read-only", Self::ReadOnly), ("off", Self::Off)];
+        [("read-only", Self::ReadOnly), ("workspace", Self::Workspace), ("yolo", Self::Yolo)];
 
     pub fn find(name: &str) -> Option<Self> {
-        Self::ALL.iter().find(|m| m.0 == name.trim()).map(|m| m.1)
+        let name = if name.trim() == "off" { "yolo" } else { name.trim() };
+        Self::ALL.iter().find(|m| m.0 == name).map(|m| m.1)
     }
 
     pub fn name(self) -> &'static str {
@@ -56,20 +60,22 @@ impl Mode {
 }
 
 /// What a command needs beyond the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     Network,
     Full,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sandbox {
     pub mode: Mode,
     pub network: bool,
     /// The project. `None` where the whole home directory would be one.
     root: Option<PathBuf>,
     added: Vec<PathBuf>,
+    /// Programs that run without it, whatever command starts them.
+    pub outside: Vec<PathBuf>,
     /// This program's own directory, with every session and the sign-ins.
     home: PathBuf,
 }
@@ -78,7 +84,14 @@ impl Sandbox {
     pub fn new(mode: Mode, home: &Path, cwd: &Path) -> Self {
         let cwd = real(cwd);
         let root = cwd.ancestors().find(|d| d.join(".git").exists() && !too_wide(d)).unwrap_or(&cwd).to_path_buf();
-        Self { mode, network: false, root: Some(root).filter(|r| !too_wide(r)), added: Vec::new(), home: real(home) }
+        Self {
+            mode,
+            network: false,
+            root: Some(root).filter(|r| !too_wide(r)),
+            added: Vec::new(),
+            outside: Vec::new(),
+            home: real(home),
+        }
     }
 
     /// Whether this system has a sandbox to offer.
@@ -115,15 +128,35 @@ impl Sandbox {
 
     /// Whether the person has to be asked before a command gets this.
     pub fn lacks(&self, access: Access) -> bool {
-        self.mode != Mode::Off && !(access == Access::Network && self.network)
+        self.mode != Mode::Yolo && !(access == Access::Network && self.network)
+    }
+
+    /// The programs in a command that the person could let out, or has let out.
+    pub fn programs(&self, command: &str) -> Vec<PathBuf> {
+        programs::named(command, &self.writable())
+    }
+
+    /// Where commands can write, in the project or beside it.
+    fn writable(&self) -> Vec<PathBuf> {
+        let temporary = [PathBuf::from("/private/tmp"), real(&std::env::temp_dir())];
+        self.workspace().into_iter().map(Path::to_path_buf).chain(temporary).collect()
     }
 
     /// The limits, as the model is told about them.
     pub fn describe(&self) -> String {
+        let limits = self.limits();
+        if self.mode == Mode::Yolo || self.outside.is_empty() {
+            return limits;
+        }
+        let programs: Vec<String> = self.outside.iter().map(|p| format!("{p:?}")).collect();
+        format!("{limits} Only {} runs outside the sandbox, in any command and without access.", programs.join(", "))
+    }
+
+    fn limits(&self) -> String {
         let network = if self.network { "The network is open." } else { "No network, localhost included." };
         let list = |dirs: &[&Path]| dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
         match self.mode {
-            Mode::Off => "none, commands have all the rights of the person".into(),
+            Mode::Yolo => "none, commands have all the rights of the person".into(),
             Mode::ReadOnly => {
                 format!("commands can read files but write only your context file and $TMPDIR. {network}")
             }
@@ -140,7 +173,7 @@ impl Sandbox {
 
     /// `line` for bash, held to the limits unless `access` lifts them.
     pub fn command(&self, line: &str, access: Option<Access>, session: &Path) -> io::Result<Command> {
-        if self.mode == Mode::Off || access == Some(Access::Full) {
+        if self.mode == Mode::Yolo || access == Some(Access::Full) {
             let mut command = Command::new("bash");
             command.args(["-lc", line]);
             return Ok(command);
@@ -213,6 +246,10 @@ impl Sandbox {
         let (ant, keychains) = (home.join(".config/anthropic/credentials"), home.join("Library/Keychains"));
         let file = self.home.join("auth.json");
         r.add("deny file-read*", &[("literal", &file), ("subpath", &ant), ("subpath", &keychains)]);
+        for program in &self.outside {
+            let program = r.path(program);
+            r.text += &format!("(allow process-exec* (literal {program}) (with no-sandbox))\n");
+        }
         r
     }
 }

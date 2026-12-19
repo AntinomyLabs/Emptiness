@@ -63,6 +63,7 @@ impl Host {
         let old = &self.agent;
         let mut sandbox = old.sandbox.clone();
         sandbox.network = self.network;
+        sandbox.outside.clear();
         let mut new = Agent::new(self.accounts.clone(), session, old.model, &old.effort, sandbox, self.sender.clone())?;
         (new.refresh_after, new.person) = (old.refresh_after, self.person.clone());
         self.agent = new;

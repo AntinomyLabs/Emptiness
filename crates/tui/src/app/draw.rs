@@ -8,6 +8,7 @@ use super::keys::KEYS;
 use super::suggest::Suggest;
 use super::{App, Block, MAX_LIST_ROWS, Opening};
 use crate::format::{dollars, help, indent, short};
+use crate::input::INDENT;
 use crate::line::{Ink, Line};
 use crate::opening::{STILL, circle};
 
@@ -165,18 +166,31 @@ impl<W: Write> App<W> {
             lines.push(help(enter, "esc close").cut(self.width));
             return lines;
         }
-        let m = &self.meter;
-        let left = indent()
-            .with(self.model.to_uppercase(), Ink::Mute)
-            .with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim)
-            .with(if self.sandbox_label.is_empty() { "" } else { "   " }, Ink::Full)
-            .with(self.sandbox_label, Ink::Full);
-        let mut right = Line::of(short(m.context), Ink::Mute).with(format!(" / {}", short(m.window)), Ink::Dim);
-        if let Some(rate) = m.usage.hit_rate() {
-            right = right.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
+        let model =
+            Line::of(self.model.to_uppercase(), Ink::Mute).with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim);
+        // In a narrow window the rest gives way: what commands may do is always there to read.
+        let room = |right: &Line| self.width.saturating_sub(INDENT + self.reach.width() + right.width() + 5);
+        let full = self.usage(true);
+        let right = if model.width() <= room(&full) { full } else { self.usage(false) };
+        let mut left = indent();
+        if room(&right) > 5 {
+            left.append(model.cut(room(&right)).with("   ", Ink::Dim));
         }
-        right = right.with(format!("   {}", dollars(m.cost)), Ink::Mute);
+        left.append(self.reach.clone());
         vec![left.and_right(right, self.width)]
+    }
+
+    /// The size of the context, how much of what was sent came from the cache, and the cost.
+    fn usage(&self, with_window: bool) -> Line {
+        let m = &self.meter;
+        let mut line = Line::of(short(m.context), Ink::Mute);
+        if with_window {
+            line = line.with(format!(" / {}", short(m.window)), Ink::Dim);
+        }
+        if let Some(rate) = m.usage.hit_rate() {
+            line = line.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
+        }
+        line.with(format!("   {}", dollars(m.cost)), Ink::Mute)
     }
 
     /// The question, or the work under way and the messages that wait for it.
