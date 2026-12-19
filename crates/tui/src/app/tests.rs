@@ -49,7 +49,13 @@ impl Rig {
         self.app.handle_event(Event::Started { command, description, output: "/nonexistent".into() });
         let label = if ok { "exit 0" } else { "exit 101" }.to_string();
         let last = last.iter().map(|l| l.to_string()).collect();
-        self.app.handle_event(Event::Finished { label, ok, took: Duration::from_millis(1234), last });
+        self.app.handle_event(Event::Finished {
+            label,
+            ok,
+            took: Duration::from_millis(1234),
+            last,
+            changes: Vec::new(),
+        });
     }
 }
 
@@ -73,8 +79,6 @@ fn a_turn_from_start_to_end() {
         ]
         .map(|s| s.replace("                                    0S", "                                   0S"))
     );
-    r.app.handle_event(Event::Thought("First the tests, ".repeat(200) + "then the code."));
-    assert!(r.shown().iter().any(|l| l.ends_with("then the code.")), "a thought is shown while it lasts");
     r.app.handle_event(Event::Update("Looking at the tests.".into()));
     r.command(false, &["test x ... FAILED"]);
     r.command(true, &[]);
@@ -459,4 +463,118 @@ fn a_secret_is_never_on_the_screen_or_in_the_history() {
     assert_eq!(answer.try_recv().unwrap(), "sk-test");
     r.press(KeyCode::Up);
     assert!(r.app.input.is_empty());
+}
+
+/// A turn with a thought before each of two commands and one before the answer.
+fn thinking_turn(r: &mut Rig) {
+    r.app.begin_turn("fix it");
+    for thought in ["First the tests.", "Now\nthe code."] {
+        r.app.handle_event(Event::Thinking);
+        r.app.handle_event(Event::Thought(thought.into()));
+        r.app.handle_event(Event::Writing(String::new()));
+        r.command(true, &[]);
+    }
+    r.app.handle_event(Event::Thinking);
+    r.app.handle_event(Event::Thought("It works.".into()));
+    r.app.handle_event(Event::Text("Done.".into()));
+    r.app.end_turn(End::Done);
+}
+
+fn ctrl(r: &mut Rig, key: char) {
+    r.app.handle_terminal(Terminal::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL))).unwrap();
+}
+
+#[test]
+fn thoughts_are_folded_and_open_in_their_place() {
+    let mut r = rig("thoughts", 40, 60);
+    r.app.print([Line::of("before", Ink::Full)]);
+    r.draw();
+    thinking_turn(&mut r);
+    let command = ["↳ Run the tests                                 EXIT 0  1.2S", "  cargo test  +1 LINES"];
+    let folded = r.shown();
+    let marker = &format!("○ THOUGHT{}(CTRL+T) SHOW", " ".repeat(38));
+    let expected = [&["", command[0], command[1], command[0], command[1], "", marker, "", "Done.", ""][..]].concat();
+    assert_eq!(folded[5..15], expected);
+
+    ctrl(&mut r, 't');
+    let open = r.shown();
+    let thought = |text: &'static [&str]| [&["○ THOUGHT"][..], text].concat();
+    let expected = [
+        vec![""],
+        thought(&["  First the tests.", ""]),
+        command.to_vec(),
+        vec![""],
+        thought(&["  Now", "  the code.", ""]),
+        command.to_vec(),
+        vec![""],
+        thought(&["  It works.", "", "Done.", ""]),
+    ];
+    assert_eq!(open[5..5 + expected.concat().len()], expected.concat());
+    assert_eq!(open.iter().filter(|l| *l == "before" || l.starts_with("■ YOU")).count(), 2, "nothing twice");
+
+    ctrl(&mut r, 't');
+    r.press(KeyCode::Left); // the hint goes away
+    assert_eq!(r.shown(), folded);
+}
+
+#[test]
+fn a_thought_is_shown_while_it_lasts_only_when_unfolded() {
+    let mut r = rig("live-thought", 30, 60);
+    r.app.begin_turn("fix it");
+    r.app.handle_event(Event::Thinking);
+    r.app.handle_event(Event::Thought("First the tests, ".repeat(400) + "then the code."));
+    let shown = |r: &mut Rig| r.shown().iter().any(|l| l.ends_with("then the code."));
+    assert!(!shown(&mut r) && r.shown().iter().any(|l| l.starts_with("■ THINKING   (CTRL+T) SHOW")));
+    ctrl(&mut r, 't');
+    assert!(shown(&mut r));
+    // A reply that failed leaves nothing of its thoughts.
+    r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(1) });
+    assert!(!shown(&mut r));
+}
+
+#[test]
+fn folding_after_the_window_changed_takes_nothing_else_away() {
+    let mut r = rig("fold-resize", 40, 60);
+    r.app.print([Line::of("before", Ink::Full)]);
+    r.draw();
+    thinking_turn(&mut r);
+    r.draw();
+    r.app.handle_terminal(Terminal::Resize(60, 40)).unwrap();
+    ctrl(&mut r, 't');
+    assert!(r.shown().iter().any(|l| l == "before"));
+    ctrl(&mut r, 'l');
+    ctrl(&mut r, 't');
+    assert_eq!(r.shown().iter().filter(|l| l.starts_with("■ YOU")).count(), 1);
+}
+
+#[test]
+fn a_command_is_shown_while_it_is_written_and_then_what_it_changed() {
+    let mut r = rig("writing", 60, 60);
+    r.app.begin_turn("write it");
+    r.app.handle_event(Event::Thinking);
+    r.app.handle_event(Event::Writing(String::new()));
+    let text: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    let command = format!("cat > n.txt <<'EOF'\n{text}EOF");
+    let json = serde_json::json!({"command": command, "description": "Write it"}).to_string();
+    let half = json.find("\\n12").unwrap() + 4;
+    r.app.handle_event(Event::Writing(json[..half].into()));
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l.starts_with("■ WRITING A COMMAND")).unwrap();
+    assert_eq!(shown[at + 1..at + 9], ["5", "6", "7", "8", "9", "10", "11", "12"].map(|n| format!("  {n}")));
+
+    let (description, output) = ("Write it".to_string(), "/nonexistent".into());
+    r.app.handle_event(Event::Started { command, description, output });
+    let change = emptiness_core::Change { path: "n.txt".into(), before: None, after: Some(text) };
+    let (label, took, last, changes) = ("exit 0".into(), Duration::ZERO, Vec::new(), vec![change]);
+    r.app.handle_event(Event::Finished { label, ok: true, took, last, changes });
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l.starts_with("  cat > n.txt")).unwrap();
+    assert_eq!(shown[at..at + 3], ["  cat > n.txt <<'EOF'  +21 LINES", "  n.txt  NEW  +20", "    1 + 1"]);
+    assert_eq!(shown[at + 13], "  +9 LINES                                     (CTRL+O) SHOW");
+
+    ctrl(&mut r, 'o');
+    let shown = r.shown();
+    assert!(shown.contains(&"  EOF".into()) && shown.contains(&"   20 + 20".into()), "{shown:#?}");
+    assert!(!shown.iter().any(|l| l.contains("LINES")));
 }

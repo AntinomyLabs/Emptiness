@@ -72,9 +72,13 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Up, Down | Earlier messages, also from previous sessions |
 | Ctrl+R | Search earlier messages |
 | Ctrl+G | Write the message in your editor |
+| Ctrl+T | Show or hide what the model thinks (DeepSeek only) |
+| Ctrl+O | Show long commands and changes whole, or shorten them |
 | Esc | Stop; twice to clear the input |
 | Ctrl+C | Stop; twice to quit |
 | `?` | Show all keys |
+
+Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
 
 When the agent finishes or has a question while you are in another window, the terminal notifies you.
 
@@ -157,6 +161,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |

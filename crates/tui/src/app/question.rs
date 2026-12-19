@@ -125,7 +125,7 @@ impl<W: Write> App<W> {
 
     fn answer(&mut self, asked: OpenQuestion, chosen: usize) {
         let Some(chosen) = asked.question.choices.get(chosen) else { return };
-        self.pending.push(indent().with(choice(chosen), Ink::Mute).cut(self.width));
+        self.put([indent().with(choice(chosen), Ink::Mute).cut(self.width)]);
         let _ = asked.question.answer.send(chosen.0.to_string());
     }
 }

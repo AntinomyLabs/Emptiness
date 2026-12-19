@@ -225,8 +225,8 @@ pub enum Delta {
     Update(String),
     /// A piece of what it thinks.
     Thought(String),
-    /// The model has begun to write a command.
-    Command,
+    /// A piece of the command it writes, as JSON. An empty one begins the command.
+    Command(String),
 }
 
 #[derive(Debug, Clone)]

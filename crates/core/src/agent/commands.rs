@@ -1,12 +1,14 @@
 //! Runs what the model asks for, inside the sandbox unless the person allows more.
 
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Agent, Event};
 use crate::bash;
+use crate::changes::Snapshot;
 use crate::provider::Call;
 use crate::sandbox::Access;
 
@@ -62,6 +64,7 @@ impl Agent {
             description: input.description.clone(),
             output: path.clone(),
         });
+        let before = Snapshot::take(&input.command, &self.session.cwd, &self.unseen());
         let started = Instant::now();
         let result = match self.sandbox.command(&input.command, access, &self.session.dir) {
             Ok(mut command) => {
@@ -73,7 +76,7 @@ impl Agent {
         };
         let finished = |label: String, ok: bool, took: Duration| {
             let last = if ok { Vec::new() } else { bash::last_lines(&path, 3) };
-            Event::Finished { label, ok, took, last }
+            Event::Finished { label, ok, took, last, changes: before.changes() }
         };
         match result {
             Ok(Some(mut out)) => {
@@ -98,6 +101,14 @@ impl Agent {
                 Outcome::NotRun(format!("bash could not be started: {e}"))
             }
         }
+    }
+
+    /// Where changes to files are nothing the person has to see: temporary files, and the context, whose edits are
+    /// reported on their own.
+    fn unseen(&self) -> Vec<PathBuf> {
+        let temporary = ["/tmp".into(), "/private/tmp".into(), std::env::temp_dir()];
+        let elsewhere = temporary.into_iter().filter(|dir: &PathBuf| !self.session.cwd.starts_with(dir));
+        elsewhere.chain([self.session.dir.clone()]).collect()
     }
 
     /// What a command may do beyond the sandbox. The person decides about that.

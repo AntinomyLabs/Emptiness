@@ -1,6 +1,7 @@
 //! The interface: what is on the screen, and what the keys do. It knows the agent only through its events.
 
 mod draw;
+mod entry;
 mod keys;
 mod picker;
 mod print;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode};
 
+use crate::diff::Diff;
 use crate::files::Files;
 use crate::format::{indented, seconds, short, tenths};
 use crate::input::Input;
@@ -23,17 +25,18 @@ use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 use crate::menu::Menu;
 use crate::screen::Screen;
+use entry::{Command, Entry};
 use picker::Picker;
-use print::command_lines;
 use question::OpenQuestion;
 use suggest::Suggest;
 use work::{Running, Work};
 
+pub use entry::Unfolded;
 pub use keys::KEYS;
 pub use picker::OnPick;
 
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 12;
+const MAX_LIST_ROWS: usize = 13;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -71,8 +74,14 @@ pub struct App<W: Write> {
     pub screen: Screen<W>,
     width: usize,
     height: usize,
-    /// Finished lines that are not printed yet.
-    pending: Vec<Line>,
+    /// What is finished and not printed yet.
+    pending: Vec<Entry>,
+    /// What was printed since the person's last message, and how many rows of the window above the live lines it has.
+    printed: Vec<Entry>,
+    printed_rows: usize,
+    pub unfolded: Unfolded,
+    /// How long the model thought since the last answer.
+    thought_for: Option<Duration>,
     last_block: Block,
     opening: Option<Opening>,
     animated: bool,
@@ -116,6 +125,10 @@ impl<W: Write> App<W> {
             width: size.0,
             height: size.1,
             pending: Vec::new(),
+            printed: Vec::new(),
+            printed_rows: 0,
+            unfolded: Unfolded::default(),
+            thought_for: None,
             last_block: Block::Nothing,
             opening: None,
             animated: std::env::var("EMPTINESS_MOTION").as_deref() != Ok("off"),
@@ -187,17 +200,26 @@ impl<W: Write> App<W> {
             text.extend(indented(note, Ink::Mute, self.width));
         }
         (self.turns, self.dirty) = (0, true);
+        self.forget_printed();
         (self.opening, self.last_input) = (Some(Opening { since: Instant::now(), text }), Instant::now());
+    }
+
+    /// What is in the window stays as it is from now on.
+    fn forget_printed(&mut self) {
+        self.printed.clear();
+        (self.printed_rows, self.thought_for) = (0, None);
     }
 
     pub fn begin_turn(&mut self, text: &str) {
         self.input.keep(text);
+        self.forget_printed();
         self.print_user_message(text);
         self.work = Some(Work::new());
     }
 
     pub fn end_turn(&mut self, end: End) {
         self.end_stream();
+        self.end_thought(Block::Other);
         self.work = None;
         self.notify(if end == End::Done { "Emptiness is done" } else { "Emptiness has stopped" });
         match end {
@@ -233,8 +255,20 @@ impl<W: Write> App<W> {
             }
         };
         match event {
-            Event::Thinking => label(self, "THINKING"),
-            Event::Writing => label(self, "WRITING A COMMAND"),
+            Event::Thinking => {
+                if let Some(work) = &mut self.work {
+                    work.start_over("THINKING");
+                }
+            }
+            Event::Writing(piece) => {
+                if piece.is_empty() {
+                    self.end_thought(Block::Command);
+                    label(self, "WRITING A COMMAND");
+                }
+                if let Some(work) = &mut self.work {
+                    if piece.is_empty() { work.writing.clear() } else { work.writing.push_str(&piece) }
+                }
+            }
             Event::Text(text) => {
                 label(self, "ANSWERING");
                 self.write_stream(&text, false);
@@ -248,16 +282,16 @@ impl<W: Write> App<W> {
             Event::Started { command, description, output } => {
                 self.end_stream();
                 if let Some(w) = &mut self.work {
+                    w.writing.clear();
                     w.running = Some(Running { command, description, output, since: Instant::now() });
                 }
             }
-            Event::Finished { label, ok, took, last } => {
+            Event::Finished { label, ok, took, last, changes } => {
                 let Some(run) = self.work.as_mut().and_then(|w| w.running.take()) else { return };
                 let style = if ok { Ink::Dim.into() } else { Style { bold: true, ..Style::default() } };
                 let right = Line::of(label.to_uppercase(), style).with(format!("  {}", tenths(took)), Ink::Dim);
-                self.start_block(Block::Command);
-                self.pending.extend(command_lines(&run.command, &run.description, right, self.width));
-                self.pending.extend(last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(self.width)));
+                let diffs = changes.iter().map(|c| Diff::of(c, &self.cwd)).collect();
+                self.print_command(Command { text: run.command, description: run.description, right, last, diffs });
             }
             Event::Edited { edit, by_person } => {
                 let (before, after) = (edit.tokens_before as f64, edit.tokens_after as f64);
@@ -286,7 +320,9 @@ impl<W: Write> App<W> {
                 let mut lines = vec![Line::of(text, Ink::Mute).with(note, Ink::Dim)];
                 lines.extend(indented(&why, Ink::Dim, self.width));
                 self.print(lines);
-                label(self, "WAITING");
+                if let Some(work) = &mut self.work {
+                    work.start_over("WAITING");
+                }
             }
             Event::Delivered(text) => {
                 self.input.keep(&text);

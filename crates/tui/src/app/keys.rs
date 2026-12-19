@@ -8,11 +8,11 @@ use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyEventKind, KeyMo
 
 use super::picker::OnPick;
 use super::suggest::Suggest;
-use super::{Action, App, PressAgain};
+use super::{Action, App, PressAgain, Unfolded};
 use crate::commands::{ALIASES, COMMANDS};
 use crate::menu::Item;
 
-pub const KEYS: [(&str, &str); 11] = [
+pub const KEYS: [(&str, &str); 13] = [
     ("enter", "send; while it works, send when the command is done"),
     ("shift+enter", "new line (alt+enter and ctrl+j too)"),
     ("/", "commands"),
@@ -20,6 +20,8 @@ pub const KEYS: [(&str, &str); 11] = [
     ("up, down", "earlier messages"),
     ("ctrl+r", "search earlier messages"),
     ("ctrl+g", "write in your editor"),
+    ("ctrl+t", "show or hide what the model thinks"),
+    ("ctrl+o", "show or shorten long commands and changes"),
     ("esc", "stop; twice to clear the input"),
     ("ctrl+l", "clear the window"),
     ("ctrl+z", "suspend; fg comes back"),
@@ -46,6 +48,7 @@ impl<W: Write> App<W> {
             Terminal::Resize(width, height) => {
                 (self.width, self.height) = (width as usize, height as usize);
                 self.screen.resize(self.width)?;
+                self.printed_rows = 0; // it may have wrapped them, so where they begin is not known
             }
             _ => {}
         }
@@ -116,7 +119,21 @@ impl<W: Write> App<W> {
             }
             KeyCode::Char('g') if ctrl => return Some(Action::Compose),
             KeyCode::Char('z') if ctrl => return Some(Action::Suspend),
-            KeyCode::Char('l') if ctrl => drop(self.screen.wipe()),
+            KeyCode::Char('t') if ctrl => {
+                let thoughts = !self.unfolded.thoughts;
+                self.unfold(Unfolded { thoughts, ..self.unfolded });
+                self.hint = Some(if thoughts { "Thinking is shown" } else { "Thinking is hidden" }.into());
+            }
+            KeyCode::Char('o') if ctrl => {
+                let commands = !self.unfolded.commands;
+                self.unfold(Unfolded { commands, ..self.unfolded });
+                let now = if commands { "Commands and changes are shown whole" } else { "Long ones are shortened" };
+                self.hint = Some(now.into());
+            }
+            KeyCode::Char('l') if ctrl => {
+                let _ = self.screen.wipe();
+                self.printed_rows = 0;
+            }
             KeyCode::Char('?') if input.is_empty() && !ctrl && !alt => self.show_keys = true,
             KeyCode::Char('j') if ctrl => input.insert("\n"),
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => input.insert("\n"),

@@ -1,10 +1,12 @@
 mod app;
 mod clipboard;
 mod commands;
+mod diff;
 mod editor;
 mod files;
 mod format;
 mod headless;
+mod highlight;
 mod host;
 mod input;
 mod interactive;

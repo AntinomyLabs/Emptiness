@@ -48,6 +48,31 @@ impl Input {
     }
 }
 
+/// The command in an input that is still being written, as far as it is there.
+pub fn unfinished(json: &str) -> String {
+    let start =
+        json.match_indices("\"command\"").find(|(i, _)| !json[..*i].ends_with('\\')).map(|(i, key)| i + key.len());
+    let rest = start.map(|i| json[i..].trim_start().trim_start_matches(':').trim_start());
+    let Some(text) = rest.and_then(|r| r.strip_prefix('"')) else { return String::new() };
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes
+    });
+    let mut text = &text[..end.unwrap_or(text.len())];
+    loop {
+        match serde_json::from_str(&format!("\"{text}\"")) {
+            Ok(command) => return command,
+            // The last escape is not complete yet.
+            Err(_) => match text.rfind('\\') {
+                Some(i) => text = &text[..i],
+                None => return String::new(),
+            },
+        }
+    }
+}
+
 pub fn spec() -> Value {
     json!({
         "name": "bash",
@@ -227,6 +252,16 @@ mod tests {
         let mut bash = Command::new("bash");
         bash.args(["-c", command]).current_dir(&dir);
         run(bash, timeout_s, &dir.join(name), cancel).await.unwrap()
+    }
+
+    #[test]
+    fn a_command_can_be_read_while_it_is_written() {
+        let whole = r#"{"description": "say \"command\": no", "command": "echo \"hi\"\ncat \u00e9 \ud83d\ude00 \\", "timeout_s": 5}"#;
+        let command = "echo \"hi\"\ncat é 😀 \\";
+        assert_eq!(unfinished(whole), command);
+        for (end, _) in whole.char_indices() {
+            assert!(command.starts_with(&unfinished(&whole[..end])), "{}", &whole[..end]);
+        }
     }
 
     #[tokio::test]

@@ -13,21 +13,24 @@ pub struct Screen<W: Write> {
     live: Vec<Line>,
     /// The row of `live` the terminal's cursor is in.
     row: usize,
+    /// How many rows above the live lines the next drawing replaces.
+    replace: usize,
     buf: Vec<u8>,
 }
 
 impl<W: Write> Screen<W> {
     pub fn new(out: W, theme: Theme, width: usize) -> Self {
-        Self { out, theme, width, live: Vec::new(), row: 0, buf: Vec::new() }
+        Self { out, theme, width, live: Vec::new(), row: 0, replace: 0, buf: Vec::new() }
     }
 
     /// Prints `done` above the live lines, for good, and shows `live` with the cursor at (row, column).
     pub fn draw(&mut self, done: &[Line], live: Vec<Line>, cursor: (usize, usize)) -> io::Result<()> {
         self.buf.clear();
         self.buf.extend(b"\x1b[?2026h\x1b[?25l\r");
-        up(&mut self.buf, self.row);
+        let replace = std::mem::take(&mut self.replace);
+        up(&mut self.buf, self.row + replace);
         let mut old = std::mem::take(&mut self.live);
-        if !done.is_empty() {
+        if !done.is_empty() || replace > 0 {
             erase(&mut self.buf);
             old.clear();
             for line in done {
@@ -62,6 +65,12 @@ impl<W: Write> Screen<W> {
         self.live = live;
         self.out.write_all(&self.buf)?;
         self.out.flush()
+    }
+
+    /// What was printed last, in this many rows, is about to be printed again and takes its place. Rows that have left
+    /// the window are out of reach and stay.
+    pub fn replace(&mut self, rows: usize) {
+        self.replace = rows;
     }
 
     /// The terminal has a new width. It has wrapped the live lines again by itself, so where they begin has to be
@@ -132,8 +141,8 @@ impl<W: Write> Screen<W> {
             }
         }
         let _ = write!(self.buf, ";38;{}", self.theme.code(s.ink));
-        if s.block {
-            let _ = write!(self.buf, ";48;{}", self.theme.code(Ink::Shade(self.theme.block)));
+        if let Some(ground) = s.ground.or(s.block.then_some(Ink::Shade(self.theme.block))) {
+            let _ = write!(self.buf, ";48;{}", self.theme.code(ground));
         }
         self.buf.push(b'm');
     }
@@ -192,6 +201,20 @@ mod tests {
         r.draw(&["a", "b", "c", "d"], &["work", "input", "foot"], (1, 2));
         assert_eq!(r.shown(), ["c", "d", "work", "input", "foot"]);
         assert_eq!(r.term.screen().cursor_position(), (3, 2));
+    }
+
+    #[test]
+    fn what_was_printed_can_be_replaced_while_it_is_in_the_window() {
+        let mut r = Rig::new(6, 20);
+        r.draw(&["kept", "a", "b"], &["live"], (0, 0));
+        r.screen.replace(2);
+        r.draw(&["one"], &["live"], (0, 0));
+        assert_eq!(r.shown(), ["kept", "one", "live"]);
+        let many: Vec<String> = (0..9).map(|i| i.to_string()).collect();
+        r.draw(&many.iter().map(String::as_str).collect::<Vec<_>>(), &["live"], (0, 0));
+        r.screen.replace(9);
+        r.draw(&["short"], &["live"], (0, 0));
+        assert_eq!(r.shown(), ["short", "live"]);
     }
 
     #[test]

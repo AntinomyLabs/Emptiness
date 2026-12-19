@@ -8,7 +8,7 @@ use crossterm::{execute, terminal};
 use emptiness_core::{Agent, Cancel};
 use futures_util::StreamExt;
 
-use crate::app::{Action, App};
+use crate::app::{Action, App, Unfolded};
 use crate::host::Feed;
 use crate::screen::Screen;
 use crate::theme::Theme;
@@ -58,7 +58,9 @@ impl Ui {
     pub fn new(agent: &Agent) -> io::Result<Self> {
         let (width, height) = terminal::size().map(|(w, h)| (w as usize, h as usize))?;
         let screen = Screen::new(io::stdout(), Theme::detect(), width);
-        Ok(Self { app: App::new(screen, (width, height), agent), leaving: false, keys: None })
+        let mut app = App::new(screen, (width, height), agent);
+        app.unfolded = Unfolded::saved();
+        Ok(Self { app, leaving: false, keys: None })
     }
 
     /// Waits until the person wants something.
@@ -68,7 +70,7 @@ impl Ui {
             tokio::select! {
                 event = next(&mut self.keys) => {
                     let Some(event) = event? else { return Ok(Action::Quit) };
-                    if let Some(action) = self.app.handle_terminal(event)? {
+                    if let Some(action) = self.handle(event)? {
                         return Ok(action);
                     }
                 }
@@ -85,7 +87,7 @@ impl Ui {
             tokio::select! {
                 biased;
                 event = next(&mut self.keys) => {
-                    let action = event?.map(|e| self.app.handle_terminal(e)).transpose()?;
+                    let action = event?.map(|e| self.handle(e)).transpose()?;
                     if matches!(action, None | Some(Some(Action::Quit))) {
                         self.leaving = true;
                         cancel.cancel();
@@ -102,6 +104,15 @@ impl Ui {
         };
         self.catch_up(feed);
         Ok(done)
+    }
+
+    fn handle(&mut self, event: event::Event) -> io::Result<Option<Action>> {
+        let before = self.app.unfolded;
+        let action = self.app.handle_terminal(event)?;
+        if self.app.unfolded != before {
+            self.app.unfolded.save();
+        }
+        Ok(action)
     }
 
     /// Leaves the terminal to something else until that is done.

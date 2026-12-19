@@ -3,7 +3,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// The palette is one colour at different strengths. There is no hue: weight and shade carry the meaning.
+/// The palette is one colour at different strengths: weight and shade carry the meaning. Only code has hues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
     #[default]
@@ -13,6 +13,14 @@ pub enum Ink {
     Rule,
     /// Anywhere between the background (0) and the full colour (255).
     Shade(u8),
+    Keyword,
+    /// Strings and numbers.
+    Literal,
+    Added,
+    Removed,
+    /// Behind lines that were added and removed.
+    AddedGround,
+    RemovedGround,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -24,6 +32,8 @@ pub struct Style {
     pub strike: bool,
     /// On a block of the background's neighbour shade.
     pub block: bool,
+    /// What is behind the text, if not the background.
+    pub ground: Option<Ink>,
     /// Background and foreground swapped.
     pub invert: bool,
 }

@@ -192,7 +192,7 @@ impl Assembly {
                 }
                 if block["type"] == "tool_use" {
                     self.input.clear();
-                    on(Delta::Command);
+                    on(Delta::Command(String::new()));
                 }
                 self.blocks.push(block);
             }
@@ -218,7 +218,13 @@ impl Assembly {
                         }
                     }
                     "signature_delta" => drop(append("signature")),
-                    "input_json_delta" => self.input.push_str(delta["partial_json"].as_str().unwrap_or_default()),
+                    "input_json_delta" => {
+                        let piece = delta["partial_json"].as_str().unwrap_or_default();
+                        self.input.push_str(piece);
+                        if !piece.is_empty() {
+                            on(Delta::Command(piece.into()));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -310,7 +316,9 @@ mod tests {
                 json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}),
             ],
         );
-        assert_eq!(seen, [Delta::Update("Checking.".into()), Delta::Command]);
+        let pieces = ["", "{\"command\": \"l", "s\", \"description\": \"list\"}"].map(|p| Delta::Command(p.into()));
+        assert_eq!(seen[0], Delta::Update("Checking.".into()));
+        assert_eq!(seen[1..], pieces);
         assert_eq!(reply.calls[0].input.as_ref().unwrap().command, "ls");
         assert_eq!(reply.usage.context(), 102);
         let m = reply.message.unwrap();

@@ -1,4 +1,4 @@
-//! Greys on near black, and their inverse for a light terminal.
+//! Greys on near black, and their inverse for a light terminal. A few quiet hues for code.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use crate::line::Ink;
 
 type Rgb = (u8, u8, u8);
+/// A colour, and the one of the 256 that takes its place where a terminal has no more.
+type Hue = (Rgb, u8);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -17,6 +19,12 @@ pub struct Theme {
     rule: Rgb,
     /// How strong a filled block is, as a shade.
     pub block: u8,
+    keyword: Hue,
+    literal: Hue,
+    added: Hue,
+    removed: Hue,
+    added_ground: Hue,
+    removed_ground: Hue,
     exact: bool,
 }
 
@@ -29,6 +37,12 @@ impl Theme {
             dim: (0x55, 0x58, 0x5a),
             rule: (0x2e, 0x2f, 0x31),
             block: 32,
+            keyword: ((0x9c, 0xb4, 0xe4), 110),
+            literal: ((0xd4, 0xb6, 0x82), 180),
+            added: ((0x7e, 0xc9, 0x8f), 114),
+            removed: ((0xe6, 0x7f, 0x7f), 174),
+            added_ground: ((0x10, 0x28, 0x19), 22),
+            removed_ground: ((0x33, 0x17, 0x1a), 52),
             exact: true,
         }
     }
@@ -41,6 +55,12 @@ impl Theme {
             dim: (0x98, 0x9b, 0x9d),
             rule: (0xd4, 0xd5, 0xd6),
             block: 20,
+            keyword: ((0x33, 0x56, 0xa8), 25),
+            literal: ((0x8f, 0x5a, 0x0c), 94),
+            added: ((0x1a, 0x7f, 0x37), 28),
+            removed: ((0xc4, 0x2b, 0x32), 160),
+            added_ground: ((0xdd, 0xf7, 0xe3), 194),
+            removed_ground: ((0xfd, 0xe7, 0xe6), 224),
             exact: true,
         }
     }
@@ -58,7 +78,16 @@ impl Theme {
 
     /// The rest of an SGR colour after `38;` or `48;`.
     pub fn code(&self, ink: Ink) -> String {
+        let hue = |((r, g, b), index): Hue| {
+            if self.exact { format!("2;{r};{g};{b}") } else { format!("5;{index}") }
+        };
         let (r, g, b) = match ink {
+            Ink::Keyword => return hue(self.keyword),
+            Ink::Literal => return hue(self.literal),
+            Ink::Added => return hue(self.added),
+            Ink::Removed => return hue(self.removed),
+            Ink::AddedGround => return hue(self.added_ground),
+            Ink::RemovedGround => return hue(self.removed_ground),
             Ink::Full => self.ink,
             Ink::Mute => self.mute,
             Ink::Dim => self.dim,
@@ -129,5 +158,6 @@ mod tests {
         let basic = Theme { exact: false, ..Theme::dark() };
         assert_eq!(basic.code(Ink::Full), "5;255");
         assert_eq!(basic.code(Ink::Shade(0)), "5;232");
+        assert_eq!((basic.code(Ink::Added), Theme::dark().code(Ink::Added)), ("5;114".into(), "2;126;201;143".into()));
     }
 }

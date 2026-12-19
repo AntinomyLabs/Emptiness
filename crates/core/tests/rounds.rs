@@ -107,6 +107,13 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     assert!(seen.contains(&Event::Update("Output".into())));
     // Nothing in the prompt belongs to this session: a new one finds it in the cache.
     assert!(!r.sent(0)["system"].to_string().contains(r.home.to_str().unwrap()));
+    // What the command wrote is reported to the person, the edit of the context is not.
+    let changed: Vec<_> = seen
+        .into_iter()
+        .filter_map(|e| if let Event::Finished { changes, .. } = e { Some(changes) } else { None })
+        .collect();
+    assert_eq!((changed.len(), changed[0].len(), changed[1].len()), (2, 1, 0));
+    assert_eq!((&changed[0][0].before, changed[0][0].after.as_deref()), (&None, Some("hello\n")));
 }
 
 #[tokio::test]

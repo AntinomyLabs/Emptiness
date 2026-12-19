@@ -15,6 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
+use crate::changes::Change;
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
@@ -51,8 +52,8 @@ pub enum Event {
     Update(String),
     /// A piece of what the model thinks.
     Thought(String),
-    /// The model is writing a command.
-    Writing,
+    /// A piece of the command the model is writing: of its input as JSON, see [`bash::unfinished`]. An empty one begins it.
+    Writing(String),
     Started {
         command: String,
         description: String,
@@ -63,6 +64,8 @@ pub enum Event {
         ok: bool,
         took: Duration,
         last: Vec<String>,
+        /// In the files it names.
+        changes: Vec<Change>,
     },
     /// The model changed its context. `by_person` when it was edited between turns.
     Edited {
@@ -365,7 +368,7 @@ impl Agent {
                 }
                 Delta::Update(t) => Event::Update(t),
                 Delta::Thought(t) => Event::Thought(t),
-                Delta::Command => Event::Writing,
+                Delta::Command(t) => Event::Writing(t),
             });
         };
         let request = Request {

@@ -32,8 +32,14 @@ impl<W: Write> App<W> {
     pub fn draw(&mut self) -> io::Result<()> {
         self.move_meter();
         if let Some((stream, _)) = &mut self.stream {
-            self.pending.extend(stream.settle(self.width));
+            let settled = stream.settle(self.width);
+            if !settled.is_empty() {
+                self.put(settled);
+            }
         }
+        let done: Vec<Line> = self.pending.iter().flat_map(|e| e.lines(self.unfolded, self.width)).collect();
+        self.printed_rows += done.len();
+        self.printed.append(&mut self.pending);
         self.update_suggestions();
         let (bottom, (mut row, mut column)) = self.bottom();
         let room = self.height.saturating_sub(bottom.len() + 1);
@@ -43,7 +49,7 @@ impl<W: Write> App<W> {
             (row, column) = (lines.len().saturating_sub(asked.rows_below_choice()), 0);
         }
         lines.extend(bottom);
-        self.screen.draw(&std::mem::take(&mut self.pending), lines, (row, column))?;
+        self.screen.draw(&done, lines, (row, column))?;
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
     }
@@ -176,7 +182,7 @@ impl<W: Write> App<W> {
         if !joined && (self.stream.is_some() || self.last_block != Block::Nothing) {
             lines.push(Line::new());
         }
-        lines.extend(work.lines(self.width));
+        lines.extend(work.lines(self.unfolded, self.width));
         for text in self.inbox.lock().unwrap().iter() {
             let first = text.lines().next().unwrap_or_default();
             let next = Line::of("↳ NEXT  ", Ink::Dim).with(first, Ink::Mute);
