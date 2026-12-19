@@ -1,0 +1,35 @@
+; What a command may do wherever it runs. The folders it may write in, and the network, are added in sandbox.rs.
+;
+; Everything starts closed. Each right below is here because an everyday tool fails without it, and says which one.
+(version 1)
+(deny default)
+
+; Running programs and reading files. What must not be read is closed again in sandbox.rs.
+(allow process-exec* process-fork file-read*)
+
+; Looking after its own processes: `kill`, `wait`, job control. Those outside the sandbox are out of reach.
+(allow signal process-info* (target same-sandbox))
+
+; The number of processors and the like, which Go and Rust need to start. `java_home` passes a value in to ask about it.
+(allow sysctl-read)
+(allow sysctl-write (sysctl-name "kern.grade_cputype"))
+
+; Throwing output away, and `> /dev/stderr`. The latter only reaches what the command has open for writing anyway.
+(allow file-write-data
+  (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
+
+; Locks and shared memory of Python's multiprocessing.
+(allow ipc-posix-sem)
+(allow ipc-posix-shm* (ipc-posix-name-regex #"^/psm_"))
+
+; New terminals for `script` or Python's pty. The extension marks those the command opened: someone else's terminal, where
+; text could be typed for them, stays closed.
+(allow pseudo-tty)
+(allow file-write* file-ioctl (literal "/dev/ptmx") (extension "com.apple.sandbox.pty"))
+
+; Names of users and groups, for `id`, `ls -l` and Node's os.userInfo(). No other service: launchd or the Finder would
+; start programs outside the sandbox.
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+
+; F_MAKECOMPRESSED (80) and F_TRANSFEREXTENTS (110) change files without asking for the right to write.
+(deny system-fcntl (fcntl-command 80) (fcntl-command 110))

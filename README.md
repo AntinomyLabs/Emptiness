@@ -1,0 +1,132 @@
+<p align="center"><strong>Emptiness</strong> is a small coding agent that runs in your terminal.</p>
+
+<p align="center">
+  <img src=".github/screenshot.svg" alt="Emptiness in a terminal" width="80%" />
+</p>
+
+The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
+
+Written in Rust. Works with Claude models. The sandbox is macOS only for now.
+
+## Quickstart
+
+Install with Rust 1.94.1 or newer:
+
+```shell
+cargo install --locked --git https://github.com/AntinomyLabs/Emptiness emptiness
+```
+
+Start it in the directory you want to work in:
+
+```shell
+cd /path/to/project
+emptiness
+```
+
+Run `/login` to connect a Claude Console account or an API key, or set `ANTHROPIC_API_KEY`. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
+
+## Usage
+
+```shell
+emptiness "fix the failing tests"    # start with a task
+emptiness -c                         # resume the last session in this directory
+emptiness -p "explain this repo"     # print the answer and exit
+```
+
+| Option | |
+|---|---|
+| `--model` | `opus` (default), `sonnet`, `fable`, or a full model ID |
+| `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max` |
+| `--sandbox` | `workspace` (default), `read-only`, `off` |
+| `--network` | Let sandboxed commands use the network |
+| `--add-dir DIR` | Make another folder writable; can be repeated |
+
+| Command | |
+|---|---|
+| `/new` | Start a new session |
+| `/context` | Show what fills the context; `/context edit` opens it in your editor |
+| `/workspace` | Show writable folders; `/workspace add DIR` adds one |
+| `/sandbox` | Show or change the mode; `/sandbox network on` opens the network |
+| `/model`, `/effort` | Switch model or effort |
+| `/login`, `/logout` | Sign in, or remove the stored sign-in |
+
+Enter sends, Alt+Enter adds a line, and Esc stops the agent. Messages you send while it works are delivered after the current command.
+
+<details>
+<summary>Environment variables</summary>
+
+| Variable | |
+|---|---|
+| `EMPTINESS_MODEL`, `EMPTINESS_EFFORT`, `EMPTINESS_SANDBOX` | Defaults for the options above |
+| `EMPTINESS_HOME` | Where sessions and sign-ins are kept; `~/.emptiness` by default |
+| `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
+| `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
+| `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240) |
+
+</details>
+
+## Sandbox
+
+The workspace is the git repository you start in, or the current directory if there is none. Your home directory is never used as a workspace.
+
+| In `workspace` mode | |
+|---|---|
+| Read files | Allowed, except stored sign-ins |
+| Write in the workspace and temporary folders | Allowed |
+| Write anywhere else | Asks first |
+| Use the network, including localhost | Asks first |
+| Change git config or hooks | Asks first |
+
+When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. With `-p` there is nobody to ask, so those commands are not run.
+
+Limits are enforced by macOS (Seatbelt) for the command and everything it starts. On other systems, Emptiness only starts with `--sandbox off`, which gives commands all of your permissions.
+
+Good to know:
+
+- Commands can read files outside the workspace. Once the network is open, they can also send what they read.
+- Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
+- Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
+- Docker does not work inside the sandbox.
+
+## Context
+
+The conversation is stored in a JSON file that the model can read and edit with `bash`. It decides what to drop, shorten or rewrite; there is no automatic compaction. After every round it is told the context size, the cost and the time.
+
+- If an edit leaves the file unusable, the previous version is kept and the model is told why.
+- If the API rejects an edited context, the last accepted version is restored.
+- Removed messages are kept in `~/.emptiness/trace`.
+
+Editing history means part of the prompt cache has to be written again. The status line shows the session's cache hit rate, and `/context` has the details. While a long command runs, the cache is refreshed every four minutes, for as long as that is cheaper than writing it again.
+
+Sessions are kept in `~/.emptiness/sessions`. They contain command output, which may include sensitive data.
+
+## Development
+
+```shell
+git clone https://github.com/AntinomyLabs/Emptiness
+cd Emptiness
+cargo test --workspace
+```
+
+To try the interface without an account, start the mock server:
+
+```shell
+cargo run --example mock -- 8123
+```
+
+Then, in another terminal:
+
+```shell
+ANTHROPIC_BASE_URL=http://127.0.0.1:8123 ANTHROPIC_API_KEY=test cargo run
+```
+
+| | |
+|---|---|
+| [`crates/core`](crates/core) | Agent loop, context, sandbox, sign-ins and model providers |
+| [`crates/tui`](crates/tui) | Terminal interface |
+
+To add a model provider, implement the `Provider` trait in [`provider/mod.rs`](crates/core/src/provider/mod.rs) and register it there. API keys and OAuth are both supported. Conversations are stored in the Claude Messages format, so other providers have to convert it.
+
+## License
+
+[MIT](LICENSE)

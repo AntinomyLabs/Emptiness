@@ -1,0 +1,132 @@
+//! Storing, choosing and renewing sign-ins, with a provider made up for it.
+
+use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret};
+use emptiness_core::provider::{Delta, Failure, Later, Provider, Reply, Request, SignIn};
+use emptiness_core::{Accounts, Person, Question};
+use tokio::sync::mpsc::unbounded_channel;
+
+/// Signs in with a code and gives out tokens that can be renewed.
+#[derive(Default)]
+struct Other {
+    renewed: Cell<u32>,
+    variable: bool,
+}
+
+fn token(n: u32, lasts: u64) -> OAuth {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let more = serde_json::from_str(r#"{"account": "a1"}"#).unwrap();
+    OAuth {
+        access: Secret::new(format!("access-{n}")),
+        refresh: Secret::new(format!("refresh-{n}")),
+        expires: now + lasts,
+        more,
+    }
+}
+
+impl Provider for Other {
+    fn id(&self) -> &'static str {
+        "other"
+    }
+    fn name(&self) -> &'static str {
+        "Other"
+    }
+    fn variable(&self) -> &'static str {
+        "OTHER_API_KEY"
+    }
+    fn sign_in<'a>(&'a self, person: &'a Person) -> Later<'a, SignIn> {
+        Box::pin(async {
+            match person.secret("code", "").await.as_deref() {
+                Some("open") => SignIn::Done(Credential::Oauth(token(0, 60))),
+                Some(_) => SignIn::Failed("wrong code".into()),
+                None => SignIn::Cancelled,
+            }
+        })
+    }
+    fn ambient(&self) -> Option<Auth> {
+        self.variable.then(|| Auth { key: Key::Ambient, source: "OTHER_API_KEY".into() })
+    }
+    fn renew<'a>(&'a self, old: &'a OAuth) -> Later<'a, Result<OAuth, Failure>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(old.more["account"], "a1");
+            self.renewed.set(self.renewed.get() + 1);
+            Ok(token(self.renewed.get(), 3600))
+        })
+    }
+    fn send<'a>(
+        &'a self,
+        _: &'a Auth,
+        _: Request<'a>,
+        _: &'a mut dyn FnMut(Delta),
+    ) -> Later<'a, Result<Reply, Failure>> {
+        unimplemented!()
+    }
+}
+
+fn accounts(name: &str) -> (Accounts, PathBuf) {
+    let home = std::env::temp_dir().join(format!("emptiness-auth-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    (Accounts::with(&home, Vec::<Arc<dyn Provider>>::new()), home)
+}
+
+async fn sign_in(accounts: &Accounts, provider: &dyn Provider, code: Option<&str>) -> Option<Result<String, String>> {
+    let (tx, mut questions) = unbounded_channel::<Question>();
+    let person = Person::at(tx);
+    let (outcome, ()) = tokio::join!(accounts.sign_in(provider, &person), async {
+        let question = questions.recv().await.unwrap();
+        assert!(question.choices.is_empty(), "a secret is asked for as one");
+        if let Some(code) = code {
+            question.answer.send(code.into()).unwrap();
+        }
+    });
+    outcome
+}
+
+#[tokio::test]
+async fn a_sign_in_is_stored_renewed_once_and_forgotten() {
+    let (accounts, home) = accounts("renew");
+    let provider = Other::default();
+    assert!(accounts.auth(&provider).await.unwrap_err().text.starts_with("not signed in to Other. Type /login"));
+    assert_eq!(sign_in(&accounts, &provider, None).await, None);
+    assert_eq!(sign_in(&accounts, &provider, Some("no")).await, Some(Err("wrong code".into())));
+    assert!(!home.join("auth.json").exists());
+
+    assert!(sign_in(&accounts, &provider, Some("open")).await.unwrap().is_ok());
+    let file = home.join("auth.json");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // The token has a minute left. Two requests at a time need one that lasts, and only one of them gets it.
+    let (a, b) = tokio::join!(accounts.auth(&provider), accounts.auth(&provider));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.key.clone(), provider.renewed.get()), (Key::Bearer(Secret::new("access-1")), 1));
+    assert_eq!(a, b);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("refresh-1") && kept.contains("\"account\": \"a1\"") && !kept.contains("refresh-0"));
+    assert!(!format!("{a:?}").contains("access-1"), "a token does not show up in a log");
+
+    accounts.sign_out(&provider).await.unwrap();
+    assert!(accounts.auth(&provider).await.is_err());
+}
+
+#[tokio::test]
+async fn a_stored_sign_in_comes_before_the_environment() {
+    let (accounts, home) = accounts("order");
+    let provider = Other { variable: true, ..Other::default() };
+    assert_eq!(accounts.auth(&provider).await.unwrap().key, Key::Ambient);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("auth.json"), r#"{"other": {"type": "api_key", "key": "k"}, "x": {"new": 1}}"#).unwrap();
+    assert_eq!(accounts.auth(&provider).await.unwrap().key, Key::Api(Secret::new("k")));
+    assert!(accounts.sign_out(&provider).await.unwrap().contains("Still signed in through OTHER_API_KEY"));
+    assert!(std::fs::read_to_string(home.join("auth.json")).unwrap().contains("\"new\""), "others are left alone");
+
+    // A file that cannot be read is neither ignored nor overwritten, and not quoted.
+    std::fs::write(home.join("auth.json"), r#"{"other": {"type": "api_key", "kee": "s3cret"}}"#).unwrap();
+    let failure = accounts.auth(&provider).await.unwrap_err();
+    assert!(failure.text.contains("is not valid") && !failure.text.contains("s3cret"));
+}

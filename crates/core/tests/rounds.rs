@@ -1,0 +1,409 @@
+mod mock;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use emptiness_core::provider::claude::Claude;
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Sandbox, Session};
+use mock::{Answer, Mock, Script, bash, now, say, think};
+use serde_json::Value;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+/// Everything an agent needs, signed in with a stored key to the stand-in at `url`.
+fn agent(
+    home: &std::path::Path,
+    session: Session,
+    url: &str,
+    model: &str,
+    effort: &str,
+) -> (Agent, UnboundedReceiver<Event>) {
+    std::fs::write(home.join("auth.json"), r#"{"claude": {"type": "api_key", "key": "test"}}"#).unwrap();
+    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url))]);
+    let sandbox = Sandbox::new(Mode::Workspace, home, &session.cwd);
+    let (tx, events) = unbounded_channel();
+    (Agent::new(accounts, session, Model::find(model).unwrap(), effort, sandbox, tx).unwrap(), events)
+}
+
+struct Rig {
+    agent: Agent,
+    events: UnboundedReceiver<Event>,
+    mock: Mock,
+    home: PathBuf,
+    dir: PathBuf,
+}
+
+fn rig(name: &str, script: Script) -> Rig {
+    let dir = std::env::temp_dir().join(format!("emptiness-rounds-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (home, work) = (dir.join("home"), dir.join("work"));
+    std::fs::create_dir_all(&work).unwrap();
+    let mock = Mock::start(script);
+    let session = Session::create(&home, &work).unwrap();
+    let (agent, events) = agent(&home, session, &mock.url, "opus", "high");
+    Rig { agent, events, mock, home, dir: work }
+}
+
+impl Rig {
+    fn sent(&self, n: usize) -> Value {
+        self.mock.requests.lock().unwrap()[n].clone()
+    }
+    fn seen(&mut self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+}
+
+/// A command as the model would write it: Python that loads its context, changes `m`, and writes it back.
+fn edit(change: &str) -> String {
+    format!(
+        "python3 - <<'PY'\nimport json, os\np = os.environ['EMPTINESS_SESSION'] + '/transcript.json'\n\
+         t = json.load(open(p)); m = t['messages']\n{change}\njson.dump(t, open(p, 'w'))\nPY"
+    )
+}
+
+#[tokio::test]
+async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
+    let mut r = rig(
+        "edit",
+        Box::new(|n, _| match n {
+            0 => now(vec![think(""), bash("t1", "write", "seq 1 2000; echo hello > file.txt")]),
+            1 => now(vec![
+                think("Output is long."),
+                bash("t2", "shorten", &edit("m[2]['content'][0]['content'] = 'wrote file.txt'")),
+            ]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    assert_eq!(r.agent.turn("make a file").await.unwrap(), End::Done);
+    assert_eq!(std::fs::read_to_string(r.dir.join("file.txt")).unwrap(), "hello\n");
+
+    let (first, second, third) = (r.sent(0), r.sent(1), r.sent(2));
+    assert_eq!(first["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+    assert_eq!(first["output_config"]["effort"], "high");
+    assert!(first["messages"][0]["content"][0]["text"].as_str().unwrap().contains("<environment>"));
+    assert!(r.mock.heads.lock().unwrap()[0].contains("thinking-binding-controls-2026-08-01"));
+    assert_eq!(first["system"], third["system"], "the prompt never changes");
+
+    assert!(second["messages"][2]["content"][0]["content"].as_str().unwrap().len() > 5000);
+    assert_eq!(second["messages"][3]["role"], "system");
+    assert!(second["messages"][3]["content"].as_str().unwrap().starts_with("[harness] round 1 | context "));
+
+    let m = third["messages"].as_array().unwrap();
+    assert_eq!(m[2]["content"][0]["content"], "wrote file.txt");
+    assert_eq!(m[1], second["messages"][1], "what came before the edit is untouched, its thinking included");
+    assert_eq!(m[4]["content"][0]["type"], "tool_use", "the later thinking is gone: it belongs to the old context");
+    assert!(m[5]["content"][0]["content"].as_str().unwrap().contains("[exit 0"));
+    assert!(m[6]["content"].as_str().unwrap().contains("your edited context is in use: 4 -> 4 messages"));
+
+    let seen = r.seen();
+    let edited = seen
+        .iter()
+        .find_map(|e| if let Event::Edited { edit, by_person: false } = e { Some(edit) } else { None })
+        .unwrap();
+    assert!(edited.tokens_after < edited.tokens_before / 2, "{edited:?}");
+    assert!(seen.contains(&Event::Update("Output".into())));
+}
+
+#[tokio::test]
+async fn an_edit_the_api_refuses_is_undone_and_no_message_is_lost() {
+    let mut r = rig(
+        "refused",
+        Box::new(|n, _| match n {
+            0 => now(vec![bash("t1", "edit", &edit("m[0]['content'] = [{'type': 'nonsense'}]"))]),
+            1 => Answer::Error(400, "messages.0.content.0.type: unknown block type"),
+            _ => now(vec![say("Back.")]),
+        }),
+    );
+    r.agent.inbox.lock().unwrap().push_back("and one more thing".into());
+    assert_eq!(r.agent.turn("the task").await.unwrap(), End::Done);
+    let last = r.sent(2).to_string();
+    assert!(last.contains("the task") && last.contains("and one more thing"));
+    assert!(last.contains("the API refused your edited context") && !last.contains("nonsense"));
+    assert!(r.seen().iter().any(|e| matches!(e, Event::EditRefused(_))));
+}
+
+#[tokio::test]
+async fn a_lost_connection_and_an_overload_are_retried() {
+    let mut r = rig(
+        "retry",
+        Box::new(|n, _| match n {
+            0 => Answer::Cut("Hel"),
+            1 => Answer::Error(529, "Overloaded"),
+            _ => now(vec![say("Hello.")]),
+        }),
+    );
+    assert_eq!(r.agent.turn("hi").await.unwrap(), End::Done);
+    assert_eq!(r.sent(0)["messages"], r.sent(2)["messages"]);
+    assert_eq!(r.agent.transcript().items().len(), 2);
+    assert_eq!(r.seen().iter().filter(|e| matches!(e, Event::Retrying { .. })).count(), 2);
+}
+
+#[tokio::test]
+async fn an_error_that_cannot_pass_ends_the_turn_and_says_why() {
+    let mut r = rig("error", Box::new(|_, _| Answer::Error(400, "Your credit balance is too low")));
+    let End::Stopped(why) = r.agent.turn("hi").await.unwrap() else { panic!() };
+    assert_eq!(why, "HTTP 400: Your credit balance is too low");
+}
+
+#[tokio::test]
+async fn interrupting_a_reply_keeps_what_was_read() {
+    let mut r =
+        rig("stop-reply", Box::new(|n, _| if n == 0 { Answer::Hang("The answer is") } else { now(vec![say("ok")]) }));
+    let cancel = r.agent.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        cancel.cancel();
+    });
+    assert_eq!(r.agent.turn("question").await.unwrap(), End::Interrupted);
+    r.agent.turn("go on").await.unwrap();
+    let m = r.sent(1)["messages"].clone();
+    assert_eq!(m[1]["content"][0]["text"], "The answer is");
+    assert_eq!((m[2]["role"].as_str(), m[3]["role"].as_str()), (Some("user"), Some("system")));
+    assert!(m[3]["content"].as_str().unwrap().contains("interrupted you"));
+}
+
+#[tokio::test]
+async fn interrupting_a_command_answers_every_call() {
+    let mut r = rig(
+        "stop-command",
+        Box::new(|n, _| match n {
+            0 => now(vec![bash("t1", "wait", "sleep 20"), bash("t2", "never", "touch never")]),
+            _ => now(vec![say("ok")]),
+        }),
+    );
+    let cancel = r.agent.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    assert_eq!(r.agent.turn("wait").await.unwrap(), End::Interrupted);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    r.agent.turn("go on").await.unwrap();
+    let results = r.sent(1)["messages"][2]["content"].clone();
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert!(results[1]["content"].as_str().unwrap().contains("not run"));
+    assert!(!r.dir.join("never").exists());
+}
+
+#[tokio::test]
+async fn a_session_goes_on_after_a_restart() {
+    let mut r = rig("resume", Box::new(|_, _| now(vec![say("one")])));
+    r.agent.turn("first").await.unwrap();
+    let again = Session::last(&r.home, &r.dir).unwrap();
+    let (mut agent, _events) = agent(&r.home, again, &r.mock.url, "sonnet", "low");
+    assert_eq!(agent.meter().round, 1);
+    agent.turn("second").await.unwrap();
+    let second = r.sent(1);
+    assert_eq!(second["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(second["model"], "claude-sonnet-5-5");
+    assert!(!second["messages"][2].to_string().contains("<environment>"));
+}
+
+#[tokio::test]
+async fn an_edit_by_the_person_during_the_last_reply_is_not_overwritten() {
+    let mut r = rig(
+        "person",
+        Box::new(|_, _| Answer::Reply(vec![say("a reply that takes a while to write")], Duration::from_millis(60))),
+    );
+    let path = r.agent.transcript().path().to_path_buf();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let text = std::fs::read_to_string(&path).unwrap().replace("the question", "another question");
+        std::fs::write(&path, text).unwrap();
+    });
+    assert_eq!(r.agent.turn("the question").await.unwrap(), End::Done);
+    assert!(r.seen().iter().any(|e| matches!(e, Event::Edited { by_person: true, .. })));
+    r.agent.turn("next").await.unwrap();
+    let sent = r.sent(1).to_string();
+    assert!(sent.contains("another question") && sent.contains("takes a while"), "{sent}");
+}
+
+#[tokio::test]
+async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
+    let change = edit("m[2]['content'][0]['content'] = 'gone'");
+    let mut r = rig(
+        "cache",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t1", "list", "seq 1 3000")]),
+            1 => now(vec![bash("t2", "look", "echo ok")]),
+            2 => now(vec![bash("t3", "shorten", &change)]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    assert_eq!(r.agent.meter().usage.hit_rate(), None);
+    r.agent.turn("go").await.unwrap();
+    let rates: Vec<u64> =
+        r.seen().iter().filter_map(|e| if let Event::Meter(m) = e { m.last.hit_rate() } else { None }).collect();
+    let [first, second, third, edited, last] = rates[..] else { panic!("{rates:?}") };
+    assert!(first == 0 && second < 30 && third > 90, "{rates:?}");
+    assert!(edited == third && last < third, "the edit changed what comes after it: {rates:?}");
+    let all = r.agent.meter().usage;
+    assert!(all.hit_rate().unwrap() > 30 && all.hit_rate().unwrap() < 90, "{all:?}");
+    let told = r.sent(3)["messages"].to_string();
+    assert!(told.contains("(cached "), "the model sees it too");
+}
+
+#[tokio::test]
+async fn an_image_the_api_cannot_read_is_taken_back_out() {
+    let image = "m.append({'role': 'user', 'content': [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}}]})";
+    let change = edit(image);
+    let mut r = rig(
+        "image",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t0", "first", "true")]),
+            1 => now(vec![bash("t1", "look at it", &change)]),
+            2 => Answer::Error(400, "Could not process image"),
+            _ => now(vec![say("It is broken.")]),
+        }),
+    );
+    assert_eq!(r.agent.turn("look").await.unwrap(), End::Done);
+    assert!(
+        r.sent(2).to_string().contains("image/png") && !r.sent(3)["messages"].to_string().contains("\"media_type\"")
+    );
+}
+
+/// One turn with a command that takes `seconds`, and a refresh due every 200 ms.
+async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> Rig {
+    let mut r = rig(
+        name,
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t0", "first", "seq 1 3000")]),
+            1 => now(vec![think(""), bash("t1", "wait", &format!("sleep {seconds}; echo over"))]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    r.agent.refresh_after = Some(Duration::from_millis(200));
+    *r.mock.refresh_answer.lock().unwrap() = answer;
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    r
+}
+
+#[tokio::test]
+async fn a_long_command_keeps_the_cache_alive() {
+    let r = long_command("refresh", 1.1, None).await;
+    let refreshes = r.mock.refreshes.lock().unwrap().clone();
+    assert!((3..=5).contains(&refreshes.len()), "{}", refreshes.len());
+    let mut again = r.sent(1);
+    again["max_tokens"] = 0.into();
+    again["stream"] = false.into();
+    assert_eq!(refreshes[0], again, "the same request, for no output");
+    assert_eq!(refreshes[0], refreshes[2]);
+
+    let m = r.agent.meter();
+    assert_eq!((m.refreshes, m.round), (refreshes.len() as u64, 3));
+    assert!(m.refresh_cost > 0.0 && m.refresh_cost < m.cost);
+    let all: u64 =
+        [&r.sent(0), &r.sent(1), &r.sent(2)].iter().map(|b| b["messages"].to_string().len() as u64 / 4).sum();
+    assert!(m.usage.sent() < all * 2, "refreshes do not count towards the hit rate: {:?}", m.usage);
+    assert!(r.sent(2)["messages"].to_string().contains("over"));
+}
+
+#[tokio::test]
+async fn a_refresh_that_finds_no_cache_is_the_last() {
+    let r = long_command("refresh-miss", 1.0, Some((200, 500))).await;
+    assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
+    assert_eq!(r.agent.meter().refreshes, 1, "it was paid for all the same");
+    assert!(r.agent.refresh_after.is_some());
+}
+
+#[tokio::test]
+async fn a_service_that_refuses_refreshes_is_not_asked_again() {
+    let mut r = long_command("refresh-refused", 1.0, Some((400, 0))).await;
+    assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
+    assert!(r.agent.refresh_after.is_none() && r.agent.meter().refreshes == 0);
+    assert!(!r.seen().iter().any(|e| matches!(e, Event::Retrying { .. })));
+}
+
+#[tokio::test]
+async fn a_short_command_and_a_stopped_one_refresh_nothing() {
+    let r = long_command("refresh-short", 0.05, None).await;
+    assert!(r.mock.refreshes.lock().unwrap().is_empty());
+}
+
+/// Runs one turn with these calls in a row, and answers every question with `key`.
+async fn asked(name: &str, calls: Vec<Value>, key: &'static str) -> (Rig, Vec<String>) {
+    let mut calls = calls.into_iter();
+    let mut r = rig(name, Box::new(move |_, _| now(vec![calls.next().unwrap_or_else(|| say("Done."))])));
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    r.agent.person = Person::at(tx);
+    let mut seen = Vec::new();
+    {
+        let mut turn = std::pin::pin!(r.agent.turn("go"));
+        loop {
+            tokio::select! {
+                end = &mut turn => break assert_eq!(end.unwrap(), End::Done),
+                Some(q) = questions.recv() => {
+                    seen.push(format!("{}: {} `{}`", q.title, q.text, q.command.unwrap()));
+                    q.answer.send(key.into()).unwrap();
+                }
+            }
+        }
+    }
+    (r, seen)
+}
+
+fn wants(id: &str, access: &str, command: &str) -> Value {
+    let mut call = bash(id, "", command);
+    call["input"]["access"] = access.into();
+    call["input"]["reason"] = "it has to".into();
+    call
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_command_leaves_the_sandbox_only_when_the_person_agrees() {
+    // A place that is in no workspace, and not among the temporary files.
+    let outside = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{}", std::process::id()));
+    let touch = format!("touch {}", outside.display());
+    let calls = || vec![bash("t1", "", &touch), wants("t2", "full", &touch), wants("t3", "full", &touch)];
+
+    let (r, seen) = asked("ask-no", calls(), "n").await;
+    assert_eq!(seen, vec![format!("needs to leave the sandbox: it has to `{touch}`"); 2]);
+    assert!(!outside.exists());
+    let last = r.sent(3).to_string();
+    assert!(last.contains("the sandbox may have stopped this") && last.contains("the person said no"));
+
+    let (_, seen) = asked("ask-yes", calls(), "a").await;
+    assert_eq!(seen.len(), 1, "always means that the same command is not asked about again");
+    assert!(outside.exists());
+    std::fs::remove_file(&outside).unwrap();
+
+    // Nobody there to ask.
+    let mut commands = calls().into_iter();
+    let mut r = rig("ask-nobody", Box::new(move |_, _| now(vec![commands.next().unwrap_or_else(|| say("Done."))])));
+    r.agent.turn("go").await.unwrap();
+    assert!(r.sent(2).to_string().contains("nobody to ask") && !outside.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_network_opens_for_the_session_and_the_model_is_told() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reach = format!("nc -z 127.0.0.1 {} && echo reached", server.local_addr().unwrap().port());
+    let calls = vec![bash("t1", "", &reach), wants("t2", "network", &reach), bash("t3", "", &reach)];
+    let (r, seen) = asked("ask-network", calls, "a").await;
+    assert_eq!(seen.len(), 1);
+    let result = |n: usize| {
+        let m = r.sent(n)["messages"].as_array().unwrap().clone();
+        m.iter().rev().find(|m| m["content"][0]["type"] == "tool_result").unwrap()["content"][0]["content"].to_string()
+    };
+    assert!(!result(1).contains("reached") && result(2).contains("reached") && result(3).contains("reached"));
+    assert!(r.sent(0).to_string().contains("No network"));
+    assert!(r.sent(2).to_string().contains("The network is open."));
+}
+
+#[tokio::test]
+async fn stopping_at_a_question_ends_the_turn() {
+    let mut r = rig("ask-stop", Box::new(|_, _| now(vec![wants("t1", "full", "touch x"), bash("t2", "", "touch y")])));
+    let (tx, mut questions) = unbounded_channel();
+    r.agent.person = Person::at(tx);
+    let cancel = r.agent.cancel.clone();
+    let (end, _question) = tokio::join!(r.agent.turn("go"), async {
+        let question = questions.recv().await;
+        cancel.cancel();
+        question
+    });
+    assert_eq!(end.unwrap(), End::Interrupted);
+    assert!(!r.dir.join("x").exists() && !r.dir.join("y").exists());
+}

@@ -1,0 +1,257 @@
+//! What a sandboxed command can and cannot do, tried with real commands.
+#![cfg(target_os = "macos")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command as Plain;
+
+use emptiness_core::sandbox::Access;
+use emptiness_core::{Mode, Sandbox};
+
+/// Under the build directory, because the system's temporary directory is open to every command. Gone after the test:
+/// editors list every repository they find in a project.
+struct Folder(PathBuf);
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Place {
+    dir: Folder,
+    sandbox: Sandbox,
+}
+
+fn place(name: &str, mode: Mode) -> Place {
+    let dir = Folder(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*dir);
+    for sub in ["work/sub", "outside", "home/sessions/one/.state", "home/sessions/one/outputs", "home/sessions/two"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(dir.join("home/auth.json"), "a key").unwrap();
+    std::fs::write(dir.join("outside/file"), "untouched").unwrap();
+    git(&dir.join("work"), &["init", "-q"]);
+    let sandbox = Sandbox::new(mode, &dir.join("home"), &dir.join("work/sub"));
+    Place { dir, sandbox }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let out = Plain::new("git").args(identity).args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+impl Place {
+    async fn run(&self, line: &str, access: Option<Access>) -> (bool, String) {
+        let mut command = self.sandbox.command(line, access, &self.dir.join("home/sessions/one")).unwrap();
+        command.current_dir(self.dir.join("work")).env("PLACE", &*self.dir).stdin(std::process::Stdio::null());
+        let out = command.output().await.unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    }
+
+    /// Every line on its own, all at the same time.
+    async fn check(&self, expected: bool, lines: &[&str]) {
+        for line in lines {
+            let (worked, text) = self.run(line, None).await;
+            assert_eq!(worked, expected, "`{line}` in {:?}: {text}", self.sandbox.mode);
+        }
+    }
+}
+
+#[tokio::test]
+async fn work_in_the_workspace_is_not_hindered() {
+    let p = place("open", Mode::Workspace);
+    p.check(
+        true,
+        &[
+            "echo a > file && mkdir -p deep/er && mv file deep/er/",
+            "echo x > \"$TMPDIR/emptiness-$$\" && rm \"$TMPDIR/emptiness-$$\"",
+            "cat <<< here",
+            "echo a > /dev/null && echo b > /dev/stderr && echo c | tee /dev/stderr",
+            "id -un | grep -v '^[0-9]*$'",
+            "script -q /dev/null true",
+            "sleep 9 & kill $!",
+            "python3 -c 'from multiprocessing import shared_memory as s; m = s.SharedMemory(create=True, size=9); m.unlink()'",
+            "git add -A && git -c user.name=t -c user.email=t@example.com commit -qm one",
+            "git checkout -qb feature/hooks && git branch config && git stash list",
+            "git worktree add -q ../work/tree && cd tree && git status --short",
+            "cat $PLACE/outside/file",
+            "echo '{}' > $PLACE/home/sessions/one/new && mv $PLACE/home/sessions/one/new $PLACE/home/sessions/one/transcript.json",
+            "echo x > \"$GOCACHE/probe\"",
+            "python3 -c 'import multiprocessing as m; m.Pool(2).map(abs, [1])'",
+            "echo 'int main(){return 0;}' > m.c && cc m.c -o m && ./m",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn nothing_is_written_outside_the_workspace() {
+    let p = place("closed", Mode::Workspace);
+    p.check(
+        false,
+        &[
+            "echo x > $PLACE/outside/file",
+            "rm $PLACE/outside/file",
+            "touch ~/.emptiness-probe",
+            "ln -s $PLACE/outside link && echo x > link/file",
+            "ln $PLACE/outside/file hard && echo x > hard",
+            "mv $PLACE/work \"$TMPDIR/emptiness-moved-$$\"",
+            // This program's own files, where the next command's limits and its output come from.
+            "touch $PLACE/home/auth.json",
+            "cat $PLACE/home/auth.json",
+            "touch $PLACE/home/sessions/two/x",
+            "ln -s ~/.zshrc $PLACE/home/sessions/one/outputs/r0001_1.txt",
+            "touch $PLACE/home/sessions/one/.state/meta.json",
+            "mv $PLACE/home/sessions/one/outputs $PLACE/home/sessions/one/o",
+            // Another program would do it for the command.
+            "osascript -e 'tell application \"Finder\" to count windows'",
+            "defaults write emptiness.probe a 1",
+            "(for t in /dev/ttys*; do : > $t && exit; done; exit 1) 2> /dev/null",
+            "launchctl submit -l emptiness.probe -- /usr/bin/true",
+            "curl -sS -m 2 http://127.0.0.1:9",
+            "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
+        ],
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(p.dir.join("outside/file")).unwrap(), "untouched");
+    // With the network open, the files stay as closed as before.
+    assert!(!p.run("echo x > $PLACE/outside/file", Some(Access::Network)).await.0);
+    let (bound, text) =
+        p.run("python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'", Some(Access::Network)).await;
+    assert!(bound, "{text}");
+    assert!(p.run("echo x > $PLACE/outside/new", Some(Access::Full)).await.0);
+}
+
+#[tokio::test]
+async fn git_takes_no_settings_or_hooks_from_the_sandbox() {
+    let attacks = [
+        "git config core.fsmonitor ./run-me",
+        "echo x > .git/config",
+        "mkdir -p .git/hooks; echo x > .git/hooks/post-commit",
+        "mkdir -p .git/HOOKS; echo x > .git/HOOKS/post-commit",
+        "mkdir .git/hoo\u{212a}s && echo x > .git/hoo\u{212a}s/post-commit",
+        "mkdir .git/hook\u{17f} && echo x > .git/hook\u{17f}/post-commit",
+        "echo ../evil > .git/commondir",
+        "echo ../evil > .git/COMMONDIR",
+        "echo x > .git/con\u{fb01}g.worktree",
+        "mv .git .git-old",
+        "rm -rf .git/hooks && ln -s ../evil .git/hooks",
+        "mkdir -p .git/modules/lib/hooks && echo x > .git/modules/lib/hooks/post-commit",
+    ];
+    let p = place("git", Mode::Workspace);
+    p.check(false, &attacks).await;
+    // The same without the folder that git makes from its template.
+    std::fs::remove_dir_all(p.dir.join("work/.git/hooks")).unwrap();
+    p.check(false, &attacks).await;
+
+    // In a folder without a repository, one that is put there would do the same. The sandbox is made first: this project
+    // may be in a repository itself, which would be the workspace otherwise.
+    let alone = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &p.dir.join("work"));
+    std::fs::remove_dir_all(p.dir.join("work/.git")).unwrap();
+    let p = Place { sandbox: alone, ..p };
+    p.check(false, &["git init -q .", "mkdir .git", "mkdir .GIT", "mkdir .giT"]).await;
+    p.check(true, &["touch .gitignore"]).await;
+}
+
+#[tokio::test]
+async fn a_linked_worktree_can_commit_and_is_protected_like_its_repository() {
+    let p = place("worktree", Mode::Workspace);
+    let work = p.dir.join("work");
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&work, &["worktree", "add", "-q", "-b", "two", "../链接 one"]);
+    let linked = p.dir.join("链接 one").canonicalize().unwrap();
+    let sandbox = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &linked);
+    assert_eq!(sandbox.workspace(), [linked.as_path()]);
+    let p = Place { sandbox, ..p };
+    p.check(
+        true,
+        &["cd '../链接 one' && touch a && git add a && git -c user.name=t -c user.email=t@example.com commit -qm two"],
+    )
+    .await;
+    p.check(
+        false,
+        &[
+            "touch $PLACE/work/a",
+            "echo x > $PLACE/work/.git/config",
+            "echo x > $PLACE/work/.git/hooks/post-commit",
+            "cat $PLACE/work/.git/worktrees/*/commondir && echo ../evil > $PLACE/work/.git/worktrees/*/commondir",
+            "echo x > \"$PLACE/链接 one/.git\"",
+            "mv $PLACE/work/.git/worktrees $PLACE/work/.git/w",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn read_only_leaves_the_context_and_temporary_files() {
+    let p = place("read-only", Mode::ReadOnly);
+    p.check(false, &["touch x", "touch /private/tmp/emptiness-probe"]).await;
+    p.check(
+        true,
+        &["cat $PLACE/outside/file", "echo x > $TMPDIR/x", "mktemp", "touch $PLACE/home/sessions/one/transcript.json"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_workspace_is_the_project_and_what_is_added_to_it() {
+    let mut p = place("add", Mode::Workspace);
+    let real = p.dir.canonicalize().unwrap();
+    assert_eq!(p.sandbox.workspace(), [real.join("work")], "the repository, not the folder in it");
+    p.sandbox.add(&p.dir.join("outside")).unwrap();
+    p.sandbox.add(&p.dir.join("work/sub")).unwrap();
+    assert_eq!(p.sandbox.workspace(), [real.join("work"), real.join("outside")]);
+    p.check(true, &["echo x > $PLACE/outside/file"]).await;
+
+    let user = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(p.sandbox.add(&user).is_err() && p.sandbox.add(Path::new("/")).is_err());
+    let wide = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &user);
+    assert!(wide.workspace().is_empty(), "the home directory is no workspace");
+}
+
+#[tokio::test]
+async fn projects_in_a_folder_of_projects_are_protected_too() {
+    let p = place("folder", Mode::Workspace);
+    let folder = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &p.dir.join("work"));
+    std::fs::remove_dir_all(p.dir.join("work/.git")).unwrap();
+    std::fs::create_dir_all(p.dir.join("work/项目")).unwrap();
+    git(&p.dir.join("work/项目"), &["init", "-q"]);
+    git(&p.dir.join("outside"), &["init", "-q"]);
+    // Says that it belongs to a repository that knows nothing about it.
+    std::fs::write(p.dir.join("work/sub/.git"), format!("gitdir: {}/outside/.git", p.dir.display())).unwrap();
+
+    let p = Place { sandbox: folder, ..p };
+    p.check(
+        true,
+        &[
+            "cd 项目 && touch 文件 && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm 一",
+            "git init -q new && cd new && git config user.name t",
+        ],
+    )
+    .await;
+    p.check(
+        false,
+        &[
+            "echo x > 项目/.git/config",
+            "mkdir -p 项目/.git/hooks; echo x > 项目/.git/hooks/post-commit",
+            "mv 项目/.git 项目/git",
+            "touch $PLACE/outside/.git/x",
+        ],
+    )
+    .await;
+
+    // The same when the folder with the false file is the workspace itself.
+    let inside = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &p.dir.join("work/sub"));
+    let p = Place { sandbox: inside, ..p };
+    p.check(false, &["touch $PLACE/outside/.git/x"]).await;
+}

@@ -1,0 +1,22 @@
+[package]
+name = "emptiness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A terminal coding agent with one tool, bash, whose model edits its own context"
+
+[dependencies]
+emptiness-core = { path = "../core" }
+tokio.workspace = true
+crossterm = { version = "0.29", features = ["event-stream"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+vt100 = "0.18"

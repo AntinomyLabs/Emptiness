@@ -1,0 +1,133 @@
+//! Greys on near black, and their inverse for a light terminal.
+
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use crate::line::Ink;
+
+type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    paper: Rgb,
+    ink: Rgb,
+    mute: Rgb,
+    dim: Rgb,
+    rule: Rgb,
+    /// How strong a filled block is, as a shade.
+    pub block: u8,
+    exact: bool,
+}
+
+impl Theme {
+    pub fn dark() -> Self {
+        Self {
+            paper: (0x08, 0x09, 0x0a),
+            ink: (0xeb, 0xec, 0xec),
+            mute: (0x8f, 0x92, 0x94),
+            dim: (0x55, 0x58, 0x5a),
+            rule: (0x2e, 0x2f, 0x31),
+            block: 32,
+            exact: true,
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            paper: (0xff, 0xff, 0xff),
+            ink: (0x08, 0x09, 0x0a),
+            mute: (0x66, 0x69, 0x6b),
+            dim: (0x98, 0x9b, 0x9d),
+            rule: (0xd4, 0xd5, 0xd6),
+            block: 20,
+            exact: true,
+        }
+    }
+
+    /// `EMPTINESS_THEME=light|dark`, or else what the terminal says its background is.
+    pub fn detect() -> Self {
+        let light = match std::env::var("EMPTINESS_THEME").as_deref() {
+            Ok("light") => true,
+            Ok("dark") => false,
+            _ => background().is_some_and(|(r, g, b)| r as u32 * 3 + g as u32 * 6 + b as u32 > 1280),
+        };
+        let exact = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
+        Self { exact, ..if light { Self::light() } else { Self::dark() } }
+    }
+
+    /// The rest of an SGR colour after `38;` or `48;`.
+    pub fn code(&self, ink: Ink) -> String {
+        let (r, g, b) = match ink {
+            Ink::Full => self.ink,
+            Ink::Mute => self.mute,
+            Ink::Dim => self.dim,
+            Ink::Rule => self.rule,
+            Ink::Shade(s) => {
+                let mix = |p: u8, i: u8| (p as i32 + (i as i32 - p as i32) * s as i32 / 255) as u8;
+                (mix(self.paper.0, self.ink.0), mix(self.paper.1, self.ink.1), mix(self.paper.2, self.ink.2))
+            }
+        };
+        if self.exact {
+            return format!("2;{r};{g};{b}");
+        }
+        // The grey ramp of the 256 colours runs from 8 to 238 in steps of 10.
+        match g {
+            0..=3 => "5;16".into(),
+            247.. => "5;231".into(),
+            _ => format!("5;{}", 232 + (g as u32).saturating_sub(3).min(235) / 10),
+        }
+    }
+}
+
+/// Asks the terminal (OSC 11). Every terminal answers the second question, so the wait ends early when it does not
+/// know the first. Needs raw mode.
+fn background() -> Option<Rgb> {
+    let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty").ok()?;
+    tty.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
+    let (mut answer, until) = (Vec::new(), Instant::now() + Duration::from_millis(200));
+    while !(answer.ends_with(b"c") && answer.windows(3).any(|w| w == b"\x1b[?")) {
+        let left = until.checked_duration_since(Instant::now())?.as_millis() as i32;
+        let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd, which outlives the call.
+        if unsafe { libc::poll(&mut fd, 1, left) } <= 0 {
+            break;
+        }
+        let mut buf = [0; 128];
+        match tty.read(&mut buf) {
+            Ok(n) if n > 0 => answer.extend(&buf[..n]),
+            _ => break,
+        }
+    }
+    parse(&String::from_utf8_lossy(&answer))
+}
+
+fn parse(answer: &str) -> Option<Rgb> {
+    let (_, rest) = answer.split_once("rgb:")?;
+    let mut parts = rest.split('/').map(|p| {
+        let hex: String = p.chars().take_while(char::is_ascii_hexdigit).take(2).collect();
+        u8::from_str_radix(&hex, 16).ok()
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_background_is_read_from_the_answer() {
+        assert_eq!(parse("\x1b]11;rgb:0808/0909/0a0a\x1b\\\x1b[?62c"), Some((8, 9, 10)));
+        assert_eq!(parse("\x1b]11;rgb:ff/ff/fe\x07"), Some((255, 255, 254)));
+        assert_eq!(parse("\x1b[?62c"), None);
+    }
+
+    #[test]
+    fn colours() {
+        assert_eq!(Theme::dark().code(Ink::Full), "2;235;236;236");
+        assert_eq!(Theme::dark().code(Ink::Shade(0)), "2;8;9;10");
+        let basic = Theme { exact: false, ..Theme::dark() };
+        assert_eq!(basic.code(Ink::Full), "5;255");
+        assert_eq!(basic.code(Ink::Shade(0)), "5;232");
+    }
+}

@@ -1,0 +1,601 @@
+//! The context as a file the model can edit.
+//!
+//! `transcript.json` always holds exactly the messages of the next request. The model rewrites it with bash; after
+//! every command [`Transcript::adopt_edit`] notices the change and takes the model's version. Messages stay the raw
+//! JSON text they arrived as: it is compact, keeps fields this program does not know, and keeps the prompt cache warm.
+
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub type Raw = Box<RawValue>;
+type Sha = [u8; 32];
+
+/// What one image is worth in the estimate after an edit. Its base64 says nothing about its tokens.
+const IMAGE_TOKENS: usize = 1500;
+
+pub struct Transcript {
+    path: PathBuf,
+    good: PathBuf,
+    removed: PathBuf,
+    items: Vec<Raw>,
+    /// How many of `items` are in the file. Later ones belong to the round under way.
+    saved_len: usize,
+    saved_sha: Sha,
+    /// An edited context that the API has not accepted yet.
+    pending: bool,
+    /// The person's messages since the last accepted context, so that a rollback cannot lose them.
+    since_good: Vec<Raw>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// Thinking blocks that the edit made invalid and that were taken out.
+    pub thinking_dropped: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Adopted {
+    Unchanged,
+    Edited(Edit),
+    /// The file could not be used. The context in memory stays.
+    Ignored(String),
+}
+
+impl Transcript {
+    /// `dir` is the session's directory. `trace` is outside it: it records what an edit removed, where the model does
+    /// not come across it again.
+    pub fn open(dir: &Path, trace: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir.join(".state"))?;
+        fs::create_dir_all(trace)?;
+        let mut t = Self {
+            path: dir.join("transcript.json"),
+            good: dir.join(".state/last_good.json"),
+            removed: trace.join("removed.jsonl"),
+            items: Vec::new(),
+            saved_len: 0,
+            saved_sha: [0; 32],
+            pending: false,
+            since_good: Vec::new(),
+        };
+        if t.path.exists() {
+            let raw = fs::read(&t.path)?;
+            t.items = match parse(&raw) {
+                Ok(items) => {
+                    // Not the accepted context: an edit that was still waiting for its first request.
+                    t.pending = fs::read(&t.good).is_ok_and(|good| good != raw);
+                    items
+                }
+                Err(_) => parse(&fs::read(&t.good)?).map_err(io::Error::other)?,
+            };
+            t.close_open_calls("[harness] no result: the agent stopped before this command returned");
+            t.save()?;
+        }
+        Ok(t)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn items(&self) -> &[Raw] {
+        &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn edit_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn push(&mut self, item: Raw) {
+        self.items.push(item);
+    }
+
+    pub fn push_user(&mut self, text: &str) {
+        let item = message("user", json!([{"type": "text", "text": text}]));
+        self.since_good.push(item.clone());
+        self.items.push(item);
+    }
+
+    /// Something the harness says. Where the model takes system messages inside a conversation it is one, which must
+    /// follow a user message; anywhere else it is user text.
+    pub fn push_note(&mut self, text: &str, system_notes: bool) {
+        let last = self.items.last().map(|m| role(m));
+        match last.as_deref() {
+            Some("system") if system_notes => {
+                let mut v: Value = serde_json::from_str(self.items.last().unwrap().get()).unwrap_or_default();
+                if let Some(old) = v["content"].as_str() {
+                    v["content"] = format!("{old}\n{text}").into();
+                    *self.items.last_mut().unwrap() = raw(&v);
+                    return;
+                }
+                self.items.push(message("user", json!([{"type": "text", "text": text}])));
+            }
+            Some("user") if system_notes => self.items.push(message("system", text.into())),
+            _ => self.items.push(message("user", json!([{"type": "text", "text": text}]))),
+        }
+    }
+
+    /// Gives every call that has no result one, so that the next request is valid.
+    pub fn close_open_calls(&mut self, text: &str) {
+        let Some(last) = self.items.iter().rposition(|m| role(m) == "assistant") else { return };
+        let calls = block_ids(&self.items[last], "tool_use", "id");
+        let done: Vec<String> =
+            self.items[last + 1..].iter().flat_map(|m| block_ids(m, "tool_result", "tool_use_id")).collect();
+        let missing: Vec<Value> = calls
+            .iter()
+            .filter(|id| !done.contains(id))
+            .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": true}))
+            .collect();
+        if !missing.is_empty() {
+            self.items.insert(last + 1, message("user", Value::Array(missing)));
+        }
+    }
+
+    /// Writes the file, one message per line, through a temporary file so that a crash leaves a whole one.
+    pub fn save(&mut self) -> io::Result<()> {
+        // Beside the file a command could have left a link of that name, leading out of the sandbox.
+        let tmp = self.good.with_file_name("transcript.json.tmp");
+        let mut out = Hashing { file: BufWriter::new(File::create(&tmp)?), sha: Sha256::new() };
+        out.write_all(b"{\"messages\": [")?;
+        for (i, item) in self.items.iter().enumerate() {
+            out.write_all(if i == 0 { b"\n" } else { b",\n" })?;
+            out.write_all(item.get().as_bytes())?;
+        }
+        out.write_all(b"\n]}\n")?;
+        out.flush()?;
+        self.saved_sha = out.sha.finalize().into();
+        fs::rename(&tmp, &self.path)?;
+        self.saved_len = self.items.len();
+        if !self.pending {
+            self.mark_good()?;
+        }
+        Ok(())
+    }
+
+    /// The API accepted the request: what is in the file now is a context to fall back on.
+    pub fn accepted(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.pending) {
+            self.mark_good()?;
+        }
+        Ok(())
+    }
+
+    fn mark_good(&mut self) -> io::Result<()> {
+        fs::copy(&self.path, &self.good)?;
+        self.since_good.clear();
+        Ok(())
+    }
+
+    /// Goes back to the last accepted context, keeping what the person has said since.
+    pub fn rollback(&mut self) -> io::Result<bool> {
+        if !self.pending || !self.good.exists() {
+            return Ok(false);
+        }
+        self.items = parse(&fs::read(&self.good)?).map_err(io::Error::other)?;
+        self.items.append(&mut self.since_good);
+        self.pending = false;
+        Ok(true)
+    }
+
+    /// Takes the file if someone changed it since it was written. The round under way is not in the file yet; it is
+    /// kept after the edited messages. `tokens` is the size of the context as last measured.
+    pub fn adopt_edit(&mut self, tokens: usize) -> io::Result<Adopted> {
+        let sha = match hash_file(&self.path) {
+            Ok(sha) => sha,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Adopted::Unchanged),
+            Err(e) => return Err(e),
+        };
+        if sha == self.saved_sha {
+            return Ok(Adopted::Unchanged);
+        }
+        self.saved_sha = sha; // a file that cannot be used is reported once
+        let mut items = match parse(&fs::read(&self.path)?) {
+            Ok(items) => items,
+            Err(why) => return Ok(Adopted::Ignored(why)),
+        };
+        let tail = &self.items[self.saved_len..];
+        if let Err(why) = check(&items, tail) {
+            return Ok(Adopted::Ignored(why));
+        }
+
+        // Unchanged messages keep their exact bytes, however the editor formatted them.
+        let old = &self.items[..self.saved_len];
+        let mut first = 0;
+        while first < old.len() && first < items.len() && same(&old[first], &items[first]) {
+            items[first] = old[first].clone();
+            first += 1;
+        }
+        if first == old.len() && first == items.len() {
+            return Ok(Adopted::Unchanged);
+        }
+        let before = old.len();
+        let (old_text, old_images) = weigh(old);
+        let (new_text, new_images) = weigh(&items);
+        self.record(&old[first..], &items[first..])?;
+
+        let after = items.len();
+        self.saved_len = after;
+        items.extend(tail.iter().cloned());
+        self.items = items;
+        let thinking_dropped = self.strip_thinking(first);
+        self.pending = true;
+
+        let text_tokens = tokens.saturating_sub(old_images * IMAGE_TOKENS);
+        let tokens_after = (text_tokens as f64 * new_text as f64 / old_text.max(1) as f64) as usize;
+        Ok(Adopted::Edited(Edit {
+            messages_before: before,
+            messages_after: after,
+            tokens_before: tokens,
+            tokens_after: tokens_after + new_images * IMAGE_TOKENS,
+            thinking_dropped,
+        }))
+    }
+
+    /// Takes the thinking blocks out of every message from `first` on.
+    ///
+    /// Claude ties a thinking block to the conversation before it. After an edit the later ones no longer verify, and
+    /// as long as one of them is sent the API also drops every block that follows, the new and valid ones included.
+    pub fn strip_thinking(&mut self, first: usize) -> usize {
+        let mut dropped = 0;
+        let mut index = 0;
+        let (saved, mut emptied) = (self.saved_len, 0);
+        self.items.retain_mut(|item| {
+            index += 1;
+            if index <= first || !item.get().contains("thinking") || role(item) != "assistant" {
+                return true;
+            }
+            let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
+            let Some(blocks) = v["content"].as_array_mut() else { return true };
+            let had = blocks.len();
+            blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+            if blocks.len() == had {
+                return true;
+            }
+            dropped += had - blocks.len();
+            let keep = !blocks.is_empty();
+            emptied += usize::from(!keep && index <= saved);
+            *item = raw(&v);
+            keep
+        });
+        self.saved_len -= emptied;
+        dropped
+    }
+
+    fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<()> {
+        let gone: Vec<&Raw> = old.iter().filter(|o| !new.iter().any(|n| same(o, n))).collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&self.removed)?;
+        serde_json::to_writer(&mut file, &gone)?;
+        file.write_all(b"\n")
+    }
+}
+
+pub fn raw(v: &Value) -> Raw {
+    serde_json::value::to_raw_value(v).expect("a JSON value always serializes")
+}
+
+pub fn message(role: &str, content: Value) -> Raw {
+    raw(&json!({"role": role, "content": content}))
+}
+
+/// A reply the person stopped, kept as far as they could read it.
+pub fn said(text: &str) -> Raw {
+    raw(&json!({"role": "assistant", "content": [{"type": "text", "text": text}]}))
+}
+
+pub fn role(m: &RawValue) -> String {
+    #[derive(serde::Deserialize)]
+    struct Role {
+        #[serde(default)]
+        role: String,
+    }
+    serde_json::from_str::<Role>(m.get()).map(|r| r.role).unwrap_or_default()
+}
+
+/// The text a person would read in a message: its text blocks.
+pub fn text_of(m: &RawValue) -> String {
+    let v: Value = serde_json::from_str(m.get()).unwrap_or_default();
+    match &v["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn parse(bytes: &[u8]) -> Result<Vec<Raw>, String> {
+    #[derive(serde::Deserialize)]
+    struct Wrapped {
+        messages: Vec<Raw>,
+    }
+    let list = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
+    let items = if list {
+        serde_json::from_slice::<Vec<Raw>>(bytes)
+    } else {
+        serde_json::from_slice::<Wrapped>(bytes).map(|w| w.messages)
+    };
+    items.map_err(|e| format!("not {{\"messages\": [...]}}: {e}"))
+}
+
+/// What the API would refuse, found before it is asked. `tail` is the round under way, which follows `items`.
+fn check(items: &[Raw], tail: &[Raw]) -> Result<(), String> {
+    let mut open: Vec<String> = Vec::new();
+    for (i, m) in items.iter().chain(tail).enumerate() {
+        let role = role(m);
+        if !matches!(role.as_str(), "user" | "assistant" | "system") {
+            return Err(format!("messages[{i}] has no valid role"));
+        }
+        if i == 0 && role != "user" {
+            return Err("the first message must be a user message".into());
+        }
+        let results = block_ids(m, "tool_result", "tool_use_id");
+        if let Some(id) = results.iter().find(|id| !open.contains(id)) {
+            return Err(format!("messages[{i}] has a tool_result for {id}, whose tool_use is not right before it"));
+        }
+        open.retain(|id| !results.contains(id));
+        if (role != "user" || results.is_empty())
+            && let Some(id) = open.first()
+        {
+            return Err(format!("the tool_use {id} before messages[{i}] has no tool_result"));
+        }
+        if role == "assistant" {
+            open = block_ids(m, "tool_use", "id");
+        }
+    }
+    match open.first() {
+        Some(id) => Err(format!("the tool_use {id} at the end has no tool_result")),
+        None => Ok(()),
+    }
+}
+
+fn block_ids(m: &RawValue, kind: &str, key: &str) -> Vec<String> {
+    if !m.get().contains(kind) {
+        return Vec::new();
+    }
+    let v: Value = serde_json::from_str(m.get()).unwrap_or_default();
+    let blocks = v["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+    blocks.iter().filter(|b| b["type"] == kind).filter_map(|b| b[key].as_str().map(String::from)).collect()
+}
+
+fn same(a: &RawValue, b: &RawValue) -> bool {
+    let value = |m: &RawValue| serde_json::from_str::<Value>(m.get()).ok();
+    a.get() == b.get() || value(a) == value(b)
+}
+
+/// (characters without image data, images) of some messages.
+fn weigh(items: &[Raw]) -> (usize, usize) {
+    fn walk(v: &Value, sum: &mut (usize, usize)) {
+        match v {
+            Value::Object(_) if v["type"] == "image" => sum.1 += 1,
+            Value::Object(m) => m.iter().for_each(|(k, v)| {
+                sum.0 += k.len();
+                walk(v, sum);
+            }),
+            Value::Array(a) => a.iter().for_each(|v| walk(v, sum)),
+            Value::String(s) => sum.0 += s.chars().count(),
+            _ => sum.0 += 4,
+        }
+    }
+    let mut sum = (0, 0);
+    for item in items {
+        walk(&serde_json::from_str(item.get()).unwrap_or_default(), &mut sum);
+    }
+    sum
+}
+
+fn hash_file(path: &Path) -> io::Result<Sha> {
+    let mut file = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut buf = [0; 16 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(sha.finalize().into()),
+            n => sha.update(&buf[..n]),
+        }
+    }
+}
+
+struct Hashing {
+    file: BufWriter<File>,
+    sha: Sha256,
+}
+
+impl Write for Hashing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.sha.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("emptiness-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    fn open(name: &str) -> Transcript {
+        let d = dir(name);
+        Transcript::open(&d.join("s"), &d.join("trace")).unwrap()
+    }
+
+    fn assistant(id: &str) -> Raw {
+        message(
+            "assistant",
+            json!([{"type": "thinking", "thinking": "", "signature": "s"},
+                   {"type": "tool_use", "id": id, "name": "bash", "input": {"command": "ls"}}]),
+        )
+    }
+
+    fn result(id: &str, text: &str) -> Raw {
+        message("user", json!([{"type": "tool_result", "tool_use_id": id, "content": text}]))
+    }
+
+    /// Two finished rounds in the file and a third one, the edit itself, under way.
+    fn three_rounds(name: &str) -> Transcript {
+        let mut t = open(name);
+        t.push_user("task");
+        for id in ["a", "b"] {
+            t.push(assistant(id));
+            t.push(result(id, &"output ".repeat(400)));
+        }
+        t.save().unwrap();
+        t.push(assistant("c"));
+        t.push(result("c", "edited"));
+        t
+    }
+
+    fn edit(t: &Transcript, f: impl FnOnce(&mut Vec<Value>)) {
+        let mut v: Value = serde_json::from_slice(&fs::read(t.path()).unwrap()).unwrap();
+        f(v["messages"].as_array_mut().unwrap());
+        fs::write(t.path(), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_edit_is_taken_and_the_round_under_way_is_kept() {
+        let mut t = three_rounds("edit");
+        let first = t.items()[1].get().to_string();
+        edit(&t, |m| m[4]["content"][0]["content"] = "shorter".into());
+        let Adopted::Edited(e) = t.adopt_edit(1000).unwrap() else { panic!() };
+        assert_eq!((e.messages_before, e.messages_after), (5, 5));
+        assert!(e.tokens_after > 400 && e.tokens_after < 600, "{e:?}");
+        assert_eq!(t.items().len(), 7);
+        assert_eq!(t.items()[1].get(), first, "an unchanged message keeps its bytes");
+        assert!(t.items()[4].get().contains("shorter"));
+        assert!(t.items()[6].get().contains("edited"));
+    }
+
+    #[test]
+    fn only_thinking_after_the_edit_is_stripped() {
+        let mut t = three_rounds("thinking");
+        edit(&t, |m| m[2]["content"][0]["content"] = "shorter".into());
+        let Adopted::Edited(e) = t.adopt_edit(1000).unwrap() else { panic!() };
+        assert_eq!(e.thinking_dropped, 2);
+        assert!(t.items()[1].get().contains("signature"), "before the edit: still valid");
+        assert!(!t.items()[3].get().contains("signature"));
+        assert!(!t.items()[5].get().contains("signature"), "the round under way saw the old context");
+    }
+
+    #[test]
+    fn reformatting_alone_is_not_an_edit() {
+        let mut t = three_rounds("format");
+        edit(&t, |_| {});
+        assert_eq!(t.adopt_edit(1000).unwrap(), Adopted::Unchanged);
+        assert!(!t.edit_pending());
+    }
+
+    #[test]
+    fn a_broken_file_or_an_orphaned_result_is_refused_once() {
+        let mut t = three_rounds("broken");
+        fs::write(t.path(), "not json").unwrap();
+        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Ignored(_)));
+        assert_eq!(t.adopt_edit(1000).unwrap(), Adopted::Unchanged);
+        t.save().unwrap();
+        edit(&t, |m| drop(m.remove(1)));
+        let Adopted::Ignored(why) = t.adopt_edit(1000).unwrap() else { panic!() };
+        assert!(why.contains("tool_result for a"), "{why}");
+        assert_eq!(t.items().len(), 7);
+    }
+
+    #[test]
+    fn two_edits_in_one_round_keep_the_round() {
+        let mut t = three_rounds("twice");
+        edit(&t, |m| m.truncate(3));
+        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Edited(_)));
+        edit(&t, |m| m.truncate(1));
+        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Edited(_)));
+        assert_eq!(t.items().len(), 3);
+        assert!(t.items()[2].get().contains("edited"));
+    }
+
+    #[test]
+    fn a_rollback_keeps_what_the_person_said() {
+        let mut t = three_rounds("rollback");
+        edit(&t, |m| m.truncate(1));
+        t.adopt_edit(1000).unwrap();
+        t.push_user("one more thing");
+        t.save().unwrap();
+        assert!(t.rollback().unwrap());
+        assert_eq!(t.items().len(), 6);
+        assert!(t.items()[5].get().contains("one more thing"));
+        assert!(!t.rollback().unwrap());
+    }
+
+    #[test]
+    fn an_accepted_edit_becomes_the_one_to_fall_back_on() {
+        let mut t = three_rounds("accepted");
+        edit(&t, |m| m.truncate(1));
+        t.adopt_edit(1000).unwrap();
+        t.save().unwrap();
+        t.accepted().unwrap();
+        edit(&t, |m| m.truncate(1));
+        t.adopt_edit(100).unwrap();
+        assert!(t.rollback().unwrap());
+        assert_eq!(t.items().len(), 3);
+    }
+
+    #[test]
+    fn an_edit_that_was_not_accepted_before_a_restart_can_still_be_undone() {
+        let d = dir("restart");
+        let mut t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
+        t.push_user("task");
+        t.push(assistant("a"));
+        t.push(result("a", "long"));
+        t.save().unwrap();
+        edit(&t, |m| m.truncate(1));
+        t.adopt_edit(1000).unwrap();
+        t.save().unwrap();
+        let mut t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
+        assert_eq!(t.items().len(), 1);
+        assert!(t.rollback().unwrap());
+        assert_eq!(t.items().len(), 3);
+        t.save().unwrap();
+        assert!(!Transcript::open(&d.join("s"), &d.join("trace")).unwrap().edit_pending());
+    }
+
+    #[test]
+    fn what_an_edit_removed_is_recorded_outside_the_session() {
+        let mut t = three_rounds("removed");
+        edit(&t, |m| m.truncate(3));
+        t.adopt_edit(1000).unwrap();
+        let log = fs::read_to_string(&t.removed).unwrap();
+        assert!(log.contains("\"b\"") && !log.contains("\"a\""));
+    }
+
+    #[test]
+    fn a_session_that_stopped_mid_call_opens_valid() {
+        let d = dir("crash");
+        let mut t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
+        t.push_user("task");
+        t.push(assistant("a"));
+        t.save().unwrap();
+        let t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
+        assert!(check(t.items(), &[]).is_ok());
+        assert!(t.items()[2].get().contains("no result"));
+    }
+}
