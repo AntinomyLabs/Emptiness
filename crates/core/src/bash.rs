@@ -156,7 +156,7 @@ pub async fn run(
     }
     let code = status.code();
     text += &match (timed_out, code) {
-        (true, _) => format!("[killed after {}s]", timeout.as_secs()),
+        (true, _) => format!("[killed after {}s, with everything it started]", timeout.as_secs()),
         (_, Some(code)) => format!("[exit {code}, {:.1}s]", took.as_secs_f64()),
         (_, None) => format!("[ended by a signal, {:.1}s]", took.as_secs_f64()),
     };
@@ -277,7 +277,20 @@ mod tests {
         let started = Instant::now();
         let out = sh("b", "(sleep 30; echo late) & sleep 30", Some(1), &Cancel::new()).await.unwrap();
         assert!(out.timed_out && started.elapsed() < Duration::from_secs(5));
-        assert!(out.text.ends_with("[killed after 1s]"));
+        assert!(out.text.ends_with("[killed after 1s, with everything it started]"));
+    }
+
+    /// Detached from the call, but not from its time limit: that is why the model is told what a timeout took along.
+    #[tokio::test]
+    async fn a_job_outlives_its_call_unless_the_call_runs_out_of_time() {
+        let late = |name: &str| std::env::temp_dir().join(format!("emptiness-bash-{}/{name}", std::process::id()));
+        let job = |name: &str| format!("nohup sh -c 'sleep 1.5; echo > {name}' > /dev/null 2>&1 &");
+        let (ended, out) = (job("ended"), job("out") + " sleep 30");
+        let never = Cancel::new();
+        tokio::join!(sh("e", &ended, None, &never), sh("f", &out, Some(1), &never));
+        assert!(!late("ended").exists(), "the call did not wait for its job");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(late("ended").exists() && !late("out").exists());
     }
 
     #[tokio::test]
