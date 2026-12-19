@@ -88,7 +88,9 @@ pub struct Undo {
 
 impl Undo {
     pub fn new(home: &Path, trace: &Path, cwd: &Path) -> Self {
-        let (store, index) = (home.join("files.git"), trace.join("files.index"));
+        let store = home.join("files.git");
+        // In there, so that both are gone when someone deletes it.
+        let index = store.join(format!("index-{}", trace.file_name().unwrap_or_default().to_string_lossy()));
         Self { git: "git".into(), store, index, cwd: real(cwd), ..Self::default() }
     }
 
@@ -714,7 +716,7 @@ mod tests {
             p.undo = Undo::new(top.parent().unwrap(), &top.with_file_name("trace"), &p.cwd);
             let turn = p.turn(&["echo 2 | tee a .env > /dev/null"]).unwrap();
             assert_eq!(Place::names(&p.undo.restore(&turn, false).unwrap().files), files, "{folder}");
-            fs::remove_file(top.with_file_name("trace").join("files.index")).unwrap();
+            fs::remove_file(&p.undo.index).unwrap();
         }
     }
 
@@ -752,12 +754,24 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_can_be_deleted_at_any_time() {
+        let mut p = Place::new("deleted");
+        p.write("a", "1");
+        let before = p.turn(&["echo 2 > a"]).unwrap();
+        fs::remove_dir_all(&p.undo.store).unwrap();
+        assert!(p.undo.restore(&before, false).is_err() && p.read("a").as_deref() == Some("2\n"));
+        let turn = p.turn(&["echo 3 > a"]).unwrap();
+        p.undo.restore(&turn, false).unwrap();
+        assert_eq!(p.read("a").as_deref(), Some("2\n"));
+    }
+
+    #[test]
     fn a_turn_whose_files_are_not_known_is_not_passed_over() {
         let mut p = Place::new("unkept");
         p.write("a", "1");
         p.undo.begin(b"");
         p.undo.cover("make");
-        fs::write(p.undo.index.with_extension("index.lock"), "").unwrap();
+        fs::write(p.undo.index.with_extension("lock"), "").unwrap();
         p.write("a", "2");
         let records = p.undo.finish();
         assert!(matches!(records[..], [Record::Unkept { .. }]), "{records:?}");

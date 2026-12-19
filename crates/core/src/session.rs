@@ -2,7 +2,7 @@
 //!
 //! ~/.emptiness/sessions/<id>/   transcript.json, outputs/, .state/
 //! ~/.emptiness/trace/<id>/      the journal, and what context edits removed; the model is not told about it
-//! ~/.emptiness/files.git        the files of the projects before and after each turn, see [`crate::undo`]
+//! ~/.emptiness/files.git        the context before each turn, and the files around it, see [`crate::undo`]
 
 use std::fs::{self, File, TryLockError};
 use std::io;

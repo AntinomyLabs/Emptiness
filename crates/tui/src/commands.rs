@@ -242,10 +242,14 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
         Ok(Some(done)) => done,
         Ok(None) if again => return ui.app.notice(label, "Nothing was taken back."),
         Ok(None) => return ui.app.notice(label, "There is nothing to take back."),
-        Err(e) => return ui.app.notice(label, &e.to_string()),
+        Err(e) => return ui.app.notice(label, &format!("What was kept for this is no longer there. {e}")),
     };
     ui.app.sync(&host.agent);
     let said: String = turn.message.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+    if turn.context.is_none() && turn.files.is_none() {
+        let why = turn.unkept.unwrap_or_default();
+        return ui.app.notice(label, &format!("“{said}” stays: nothing was kept from before it. {why}"));
+    }
     let mut text = format!("“{said}” is {}.", if again { "back" } else { "taken back" });
     if turn.context.is_none() {
         text += " What was said stays in the context, because the one before was not kept.";
