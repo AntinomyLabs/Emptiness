@@ -4,12 +4,12 @@ use std::io::Write;
 use std::time::Duration;
 
 use emptiness_core::transcript::Edit;
-use emptiness_core::{Finished, Record};
+use emptiness_core::{Finished, Miss, Record};
 
 use super::entry::{Entry, Unfolded};
 use super::{App, Block};
 use crate::diff::Diff;
-use crate::format::{indented, names, short};
+use crate::format::{dollars, indented, names, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 
@@ -146,6 +146,14 @@ impl<W: Write> App<W> {
         ));
     }
 
+    /// Part of the context had to be paid in full, which nothing else on the screen explains.
+    pub(super) fn print_miss(&mut self, miss: &Miss) {
+        let paid = format!("{} TOKENS PAID IN FULL AGAIN, {}", short(miss.tokens), dollars(miss.cost));
+        let mut lines = vec![Line::of("○ CACHE MISSED  ", Ink::Full).with(paid, Ink::Mute).cut(self.width)];
+        lines.extend(indented(&miss.why, Ink::Dim, self.width));
+        self.print(lines);
+    }
+
     pub(super) fn print_refused_edit(&mut self, why: &str) {
         let mut lines = vec![Line::of("○ CONTEXT KEPT", Ink::Full).with("  the edit could not be used", Ink::Mute)];
         lines.extend(indented(why, Ink::Dim, self.width));
@@ -191,6 +199,7 @@ impl<W: Write> App<W> {
                     self.end_stream();
                     self.pending.push(Entry::Details(vec![Line::of(text, Ink::Dim).cut(self.width)]));
                 }
+                Record::Missed(miss) => self.print_miss(miss),
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
                 Record::Stopped { why } => self.print_stopped(why),
                 Record::Undone { files } => self.notice("undo", &names(files)),

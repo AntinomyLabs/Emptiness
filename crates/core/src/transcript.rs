@@ -45,6 +45,9 @@ pub struct Edit {
     pub messages_after: usize,
     pub tokens_before: usize,
     pub tokens_after: usize,
+    /// Those from the first change on. They are not in the cache any more.
+    #[serde(default)]
+    pub tokens_resent: usize,
     /// Thinking blocks that the edit made invalid and that were taken out.
     pub thinking_dropped: usize,
     /// What is gone or was rewritten, each in a few words.
@@ -243,6 +246,7 @@ impl Transcript {
         let before = old.len();
         let (old_text, old_images) = weigh(old);
         let (new_text, new_images) = weigh(&items);
+        let (mut resent_text, mut resent_images) = weigh(&items[first..]);
         let removed = self.record(&old[first..], &items[first..])?;
 
         let after = items.len();
@@ -255,6 +259,7 @@ impl Transcript {
         let thinking_dropped = if only_added {
             self.items.extend(items.drain(first..));
             self.save()?; // the order in the file is another one now
+            (resent_text, resent_images) = (0, 0);
             0
         } else {
             self.saved_len = after;
@@ -267,12 +272,15 @@ impl Transcript {
         };
 
         let text_tokens = tokens.saturating_sub(old_images * IMAGE_TOKENS);
-        let tokens_after = (text_tokens as f64 * new_text as f64 / old_text.max(1) as f64) as usize;
+        let worth = |text: usize, images: usize| {
+            (text_tokens as f64 * text as f64 / old_text.max(1) as f64) as usize + images * IMAGE_TOKENS
+        };
         Ok(Adopted::Edited(Edit {
             messages_before: before,
             messages_after: after,
             tokens_before: tokens,
-            tokens_after: tokens_after + new_images * IMAGE_TOKENS,
+            tokens_after: worth(new_text, new_images),
+            tokens_resent: worth(resent_text, resent_images),
             thinking_dropped,
             removed,
         }))

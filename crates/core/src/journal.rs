@@ -48,6 +48,8 @@ pub enum Record {
         usage: Usage,
         cost: f64,
     },
+    /// The cache did not have what the request before had sent.
+    Missed(Miss),
     Interrupted,
     Stopped {
         why: String,
@@ -65,6 +67,15 @@ pub enum Record {
     Redone {
         files: Vec<PathBuf>,
     },
+}
+
+/// What was sent before and had to be paid in full once more.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Miss {
+    pub tokens: u64,
+    /// In dollars, beyond what reading it from the cache would have cost.
+    pub cost: f64,
+    pub why: String,
 }
 
 /// A command that is over.

@@ -1,6 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers};
 use emptiness_core::changes::{Change, Kind};
-use emptiness_core::{Access, Finished, Question, Record};
+use emptiness_core::{Access, Finished, Miss, Question, Record};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -92,6 +92,7 @@ fn a_turn_from_start_to_end() {
         messages_after: 8,
         tokens_before: 48_200,
         tokens_after: 12_100,
+        tokens_resent: 0,
         thinking_dropped: 2,
         removed: vec!["output: 1 2 3".into()],
     };
@@ -354,8 +355,8 @@ fn an_idle_screen_is_not_drawn() {
         context: 500_000,
         window: 1_000_000,
         cost: 1.0,
-        usage: Usage { input: 1_000, cache_read: 460_000, cache_write: 39_000, output: 100 },
-        last: Usage::default(),
+        usage: Usage::default(),
+        last: Usage { input: 1_000, cache_read: 460_000, cache_write: 39_000, output: 100 },
         refreshes: 0,
         refresh_cost: 0.0,
     }));
@@ -598,13 +599,19 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
         messages_after: 2,
         tokens_before: 9000,
         tokens_after: 1000,
+        tokens_resent: 0,
         thinking_dropped: 0,
         removed: vec!["output: a long one".into()],
     };
     live.app.begin_turn("go on");
     live.command(false, &["it failed"]);
     live.app.handle_event(Event::Edited { edit: edit.clone(), by_person: false });
+    let miss = Miss { tokens: 99_323, cost: 0.0146, why: "nothing was sent for 39 min".into() };
+    live.app.handle_event(Event::Missed(miss.clone()));
     live.app.end_turn(End::Stopped("no balance".into()));
+    let shown = live.shown();
+    let at = shown.iter().position(|l| l == "○ CACHE MISSED  99.3K TOKENS PAID IN FULL AGAIN, $0.015").unwrap();
+    assert_eq!(shown[at + 1], "  nothing was sent for 39 min");
 
     let message = |text: &str| Record::Message { text: text.into() };
     let thought = |text: &str| Record::Thought { text: text.into(), seconds: 0.1 };
@@ -622,6 +629,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
         message("go on"),
         Record::Command(Finished { last: vec!["it failed".into()], ..finished(false) }),
         Record::Edited { edit, by_person: false },
+        Record::Missed(miss),
         Record::Stopped { why: "no balance".into() },
     ];
     let mut again = rig("again", 60, 60);
@@ -678,7 +686,7 @@ fn a_command_that_was_allowed_more_says_so() {
 fn what_commands_may_do_is_not_cut_off_in_a_narrow_window() {
     let mut r = rig("narrow", 30, 65);
     (r.app.model, r.app.meter.context, r.app.meter.cost) = ("deepseek-flash".into(), 120_200, 0.1);
-    r.app.meter.usage = Usage { input: 5, cache_read: 95, ..Usage::default() };
+    r.app.meter.last = Usage { input: 5, cache_read: 95, ..Usage::default() };
     let dir = std::env::temp_dir();
     let mut sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
     let mut last = |sandbox: &Sandbox| {

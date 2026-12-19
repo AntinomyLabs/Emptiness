@@ -282,6 +282,7 @@ impl<W: Write> App<W> {
             Event::Allowed(sandbox) => self.reach = reach(&sandbox),
             Event::Edited { edit, by_person } => self.print_edit(&edit, by_person),
             Event::EditRefused(why) => self.print_refused_edit(&why),
+            Event::Missed(miss) => self.print_miss(&miss),
             Event::Retrying { why, wait } => {
                 let again = self.stream.is_some();
                 let text = format!("↳ Retrying in {}", seconds(wait).to_lowercase());

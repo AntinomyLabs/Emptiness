@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
-use crate::journal::{self, Finished, Journal, Record};
+use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
@@ -26,7 +26,7 @@ use cache::CacheEntry;
 
 pub use cache::REFRESH_AFTER;
 
-/// The same in every session, so that a new one finds it in the cache.
+/// The same in every new session, so that it is in the cache already.
 const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
 /// How often a request is tried.
 const ATTEMPTS: u32 = 6;
@@ -77,6 +77,7 @@ pub enum Event {
     /// A message typed while the model worked has reached it.
     Delivered(String),
     Meter(Meter),
+    Missed(Miss),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +113,8 @@ pub struct Agent {
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
+    /// The context was edited since the last request.
+    edited: bool,
     events: UnboundedSender<Event>,
 }
 
@@ -126,7 +129,10 @@ impl Agent {
     ) -> io::Result<Self> {
         let transcript = Transcript::open(&session.dir, &session.trace)?;
         let undo = Undo::new(session.home(), &session.trace, &session.cwd);
-        let meta = session.load();
+        let mut meta = session.load();
+        if meta.prompt.is_empty() {
+            (meta.prompt, meta.instructions) = (PROMPT.into(), PROMPT.into());
+        }
         let wrote = models().into_iter().find(|m| m.provider == meta.provider).unwrap_or(model);
         let journal = Journal::open(&session.trace, transcript.items(), wrote.thinking)?;
         Ok(Self {
@@ -137,6 +143,7 @@ impl Agent {
             cancel: Cancel::new(),
             inbox: Inbox::default(),
             refresh_after: Some(REFRESH_AFTER),
+            edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
             allowed: HashSet::new(),
@@ -191,6 +198,8 @@ impl Agent {
         if self.meta.provider != self.model.provider {
             self.transcript.hand_over();
             self.meta.provider = self.model.provider.into();
+            // Nothing of it is in the cache there.
+            (self.meta.prompt, self.meta.instructions) = (PROMPT.into(), PROMPT.into());
         }
         self.log(Record::Message { text: text.into() });
         self.undo.begin();
@@ -203,6 +212,7 @@ impl Agent {
             self.meta.limits = limits;
         } else {
             self.transcript.push_user(text);
+            self.note_instructions();
             self.note_limits();
         }
         self.flush_notes();
@@ -282,6 +292,16 @@ impl Agent {
         &self.session.cwd
     }
 
+    /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
+    fn note_instructions(&mut self) {
+        if self.meta.instructions != PROMPT {
+            let note =
+                format!("[harness] this program is newer now. In place of what it said at the beginning:\n{PROMPT}");
+            self.meta.notes.push(note);
+            self.meta.instructions = PROMPT.into();
+        }
+    }
+
     /// Tells the model about the sandbox again after something about it changed.
     fn note_limits(&mut self) {
         let limits = self.sandbox.describe();
@@ -326,11 +346,13 @@ impl Agent {
             }
             Adopted::Edited(edit) => {
                 self.meta.context = edit.tokens_after as u64;
+                self.edited = true;
                 self.meta.notes.push(format!(
-                    "[harness] your edited context is in use: {} -> {} messages, about {} tokens.",
+                    "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{}",
                     edit.messages_before,
                     edit.messages_after,
-                    grouped(self.meta.context)
+                    grouped(self.meta.context),
+                    self.price_of(&edit)
                 ));
                 self.log(Record::Edited { edit: edit.clone(), by_person });
                 self.emit(Event::Edited { edit, by_person });
@@ -341,6 +363,7 @@ impl Agent {
     }
 
     fn count_usage(&mut self, reply: &Reply) {
+        let miss = self.missed(&reply.usage);
         let (m, u) = (&mut self.meta, &reply.usage);
         m.round += 1;
         m.context = u.context();
@@ -351,6 +374,10 @@ impl Agent {
         let round = m.round;
         self.log(Record::Round { round, usage: *u, cost });
         self.emit(Event::Meter(self.meter()));
+        if let Some(miss) = miss {
+            self.log(Record::Missed(miss.clone()));
+            self.emit(Event::Missed(miss));
+        }
     }
 
     /// One reply, through retries and through an edit that the API does not accept.
@@ -409,7 +436,7 @@ impl Agent {
         let request = Request {
             model: self.model,
             effort: self.model.effort(&self.effort),
-            prompt: PROMPT,
+            prompt: &self.meta.prompt,
             items: self.transcript.items(),
             ends: &self.ends,
         };

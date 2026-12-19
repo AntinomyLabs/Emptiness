@@ -29,8 +29,16 @@ pub struct Meta {
     pub cwd: PathBuf,
     /// The beginning of the first message, to tell sessions apart.
     pub title: String,
+    /// What every request begins with: the program's instructions when the session began. Everything after them is in
+    /// the cache only as long as they stay the same, so a newer version of the program does not replace them.
+    pub prompt: String,
+    /// The program's instructions as the model last heard them.
+    pub instructions: String,
     /// Who wrote the last replies.
     pub provider: String,
+    /// The model and effort of the last request, and when it was answered, in seconds since 1970.
+    pub asked: String,
+    pub answered_at: u64,
     pub round: u64,
     pub context: u64,
     /// The whole session, and its last round.

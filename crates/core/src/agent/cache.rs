@@ -1,12 +1,18 @@
-//! Keeps the prompt cache alive while a command runs or a question waits.
+//! Keeps the prompt cache alive while a command runs or a question waits, and notices when it was lost all the same.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Agent, Event, PROMPT};
-use crate::provider::Request;
+use super::{Agent, Event, grouped};
+use crate::journal::Miss;
+use crate::provider::{Request, Usage};
+use crate::transcript::Edit;
 
 /// When an entry is refreshed, counted from the last time it was read.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
+/// Fewer tokens than this are not worth a word when the cache did not have them.
+const WORTH_A_WORD: u64 = 4_000;
+/// After a pause of so many minutes, the pause is the likely reason.
+const PAUSE: u64 = 5;
 
 /// The last request, as far as its cache entry can still be kept alive.
 pub(super) struct CacheEntry {
@@ -60,7 +66,7 @@ impl Agent {
         let request = Request {
             model: self.model,
             effort: self.model.effort(&self.effort),
-            prompt: PROMPT,
+            prompt: &self.meta.prompt,
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
         };
@@ -89,6 +95,51 @@ impl Agent {
             Err(_) => {}
         }
     }
+
+    /// What the last request had sent and this one did not find in the cache. Called once for every reply.
+    pub(super) fn missed(&mut self, usage: &Usage) -> Option<Miss> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let asked = format!("{} {}", self.model.id, self.model.effort(&self.effort));
+        let edited = std::mem::take(&mut self.edited);
+        let before = std::mem::replace(&mut self.meta.asked, asked);
+        let answered_at = std::mem::replace(&mut self.meta.answered_at, now);
+
+        let tokens = self.meta.last.sent().min(usage.sent()).saturating_sub(usage.cache_read);
+        if tokens < WORTH_A_WORD {
+            return None;
+        }
+        let minutes = if answered_at > 0 { now.saturating_sub(answered_at) / 60 } else { 0 };
+        let why = if edited {
+            "the context was edited".into()
+        } else if !before.is_empty() && before != self.meta.asked {
+            "the model or its effort was changed".into()
+        } else if minutes >= 120 {
+            format!("nothing was sent for {} h", minutes / 60)
+        } else if minutes >= PAUSE {
+            format!("nothing was sent for {minutes} min")
+        } else {
+            "the provider did not have it any more".into()
+        };
+        let (read, write) = self.model.cache_cost(tokens);
+        Some(Miss { tokens, cost: write - read, why })
+    }
+
+    /// What an edit of the context costs, so that the model can tell whether the next one is worth it.
+    pub(super) fn price_of(&self, edit: &Edit) -> String {
+        if edit.tokens_resent == 0 {
+            return String::new();
+        }
+        let (read, write) = self.model.cache_cost(edit.tokens_resent as u64);
+        let (saved, _) = self.model.cache_cost(edit.tokens_before.saturating_sub(edit.tokens_after) as u64);
+        let resent = grouped(edit.tokens_resent as u64);
+        let paid = format!(" About {resent} of them come after the first change and are paid in full once more");
+        if saved > 0.0 {
+            let rounds = ((write - read) / saved).ceil();
+            format!("{paid}; what you removed makes up for that after {rounds:.0} rounds.")
+        } else {
+            format!("{paid}.")
+        }
+    }
 }
 
 async fn sleep(time: Option<Duration>) {
@@ -103,21 +154,63 @@ mod tests {
     use super::*;
     use crate::{Accounts, Model, Sandbox, Session};
 
-    #[test]
-    fn the_cache_is_kept_only_while_that_is_worth_it() {
-        let dir = std::env::temp_dir().join(format!("emptiness-agent-{}", std::process::id()));
+    fn agent(name: &str, model: &str) -> Agent {
+        let dir = std::env::temp_dir().join(format!("emptiness-agent-{name}-{}", std::process::id()));
         let session = Session::create(&dir, &dir).unwrap();
         let sandbox = Sandbox::new(crate::Mode::Workspace, &dir, &dir);
         let events = tokio::sync::mpsc::unbounded_channel().0;
-        let mut agent = Agent::new(
-            Accounts::with(&dir, crate::provider::all()),
-            session,
-            Model::find("opus").unwrap(),
-            "high",
-            sandbox,
-            events,
-        )
-        .unwrap();
+        let accounts = Accounts::with(&dir, crate::provider::all());
+        Agent::new(accounts, session, Model::find(model).unwrap(), "high", sandbox, events).unwrap()
+    }
+
+    #[test]
+    fn a_lost_cache_is_noticed_with_the_reason() {
+        let mut agent = agent("missed", "deepseek");
+        let found = Usage { input: 200, cache_read: 99_800, ..Usage::default() };
+        let lost = Usage { input: 100_000, ..Usage::default() };
+        let mut why = |change: &dyn Fn(&mut Agent)| {
+            agent.missed(&found);
+            agent.meta.last = found;
+            change(&mut agent);
+            agent.missed(&lost).map(|m| (m.tokens, m.why)).unwrap_or_default()
+        };
+        assert_eq!(why(&|a| a.edited = true), (100_000, "the context was edited".into()));
+        assert_eq!(why(&|a| a.effort = "low".into()).1, "the model or its effort was changed");
+        assert_eq!(why(&|a| a.meta.answered_at -= 39 * 60).1, "nothing was sent for 39 min");
+        assert_eq!(why(&|a| a.meta.answered_at -= 5 * 3600).1, "nothing was sent for 5 h");
+        assert_eq!(why(&|_| {}).1, "the provider did not have it any more");
+        assert_eq!(
+            why(&|a| a.meta.last = Usage::default()),
+            (0, String::new()),
+            "the first request has nothing to find"
+        );
+        assert!(agent.missed(&found).is_none());
+    }
+
+    #[test]
+    fn an_edit_that_does_not_pay_says_so() {
+        let agent = agent("price", "deepseek");
+        let mut edit = Edit {
+            messages_before: 40,
+            messages_after: 36,
+            tokens_before: 100_000,
+            tokens_after: 94_000,
+            tokens_resent: 12_000,
+            thinking_dropped: 0,
+            removed: Vec::new(),
+        };
+        // A token costs 50 times as much as one from the cache.
+        let said = agent.price_of(&edit);
+        assert!(said.contains("12,000 of them") && said.ends_with("makes up for that after 98 rounds."), "{said}");
+        edit.tokens_after = 101_000;
+        assert!(agent.price_of(&edit).ends_with("are paid in full once more."));
+        edit.tokens_resent = 0;
+        assert_eq!(agent.price_of(&edit), "");
+    }
+
+    #[test]
+    fn the_cache_is_kept_only_while_that_is_worth_it() {
+        let mut agent = agent("kept", "opus");
         assert!(agent.time_to_refresh().is_none(), "nothing was sent yet");
 
         let cache_entry = |age: u64, spent: f64| {

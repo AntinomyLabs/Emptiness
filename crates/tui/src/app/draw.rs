@@ -180,14 +180,14 @@ impl<W: Write> App<W> {
         vec![left.and_right(right, self.width)]
     }
 
-    /// The size of the context, how much of what was sent came from the cache, and the cost.
+    /// The size of the context, how much of the last request came from the cache, and the cost.
     fn usage(&self, with_window: bool) -> Line {
         let m = &self.meter;
         let mut line = Line::of(short(m.context), Ink::Mute);
         if with_window {
             line = line.with(format!(" / {}", short(m.window)), Ink::Dim);
         }
-        if let Some(rate) = m.usage.hit_rate() {
+        if let Some(rate) = m.last.hit_rate() {
             line = line.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
         }
         line.with(format!("   {}", dollars(m.cost)), Ink::Mute)

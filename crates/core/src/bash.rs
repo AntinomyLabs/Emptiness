@@ -73,6 +73,7 @@ pub fn unfinished(json: &str) -> String {
     }
 }
 
+/// The tool as the model sees it. Every request begins with it: a change here costs each session its cache once.
 pub fn spec() -> Value {
     json!({
         "name": "bash",

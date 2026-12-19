@@ -19,7 +19,7 @@ pub use agent::{Agent, End, Event, Inbox, Meter};
 pub use ask::{Person, Question};
 pub use auth::Accounts;
 pub use changes::Change;
-pub use journal::{Finished, Record};
+pub use journal::{Finished, Miss, Record};
 pub use provider::{EFFORTS, Model, models};
 pub use sandbox::{Access, Mode, Sandbox};
 pub use session::Session;

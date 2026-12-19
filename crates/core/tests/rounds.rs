@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
+use emptiness_core::session::Meta;
 use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Record, Sandbox, Session};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
@@ -262,6 +263,55 @@ async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
     assert!(all.hit_rate().unwrap() > 30 && all.hit_rate().unwrap() < 90, "{all:?}");
     let told = r.sent(3)["messages"].to_string();
     assert!(told.contains("(cached "), "the model sees it too");
+}
+
+/// The sessions of an older version go on with what that one said at the beginning, and hear what is new at the end.
+#[tokio::test]
+async fn a_newer_program_leaves_the_cache_as_it_is() {
+    let r = rig("newer", Box::new(|n, _| now(vec![if n == 0 { bash("t1", "", "seq 1 6000") } else { say("ok") }])));
+    let old = Session::create(&r.home, &r.dir).unwrap();
+    let said = || "Old words.".to_string();
+    old.save(&Meta { provider: "claude".into(), prompt: said(), instructions: said(), ..old.load() }).unwrap();
+    let (mut before, _events) = agent(&r.home, old.clone(), &r.mock.url, "opus", "high");
+    before.turn("one").await.unwrap();
+    drop(before);
+
+    let (mut after, mut events) = agent(&r.home, old, &r.mock.url, "opus", "high");
+    after.turn("two").await.unwrap();
+    after.turn("three").await.unwrap();
+    assert!(r.sent(2)["system"].to_string().contains("Old words.") && r.sent(3)["system"] == r.sent(0)["system"]);
+    let told = |n: usize| r.sent(n)["messages"].to_string().matches("this program is newer now").count();
+    assert_eq!((told(1), told(2), told(3)), (0, 1, 1), "once, and at the end");
+    assert!(after.meter().last.hit_rate().unwrap() > 80, "{:?}", after.meter());
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Missed(_))));
+
+    // With another provider nothing is lost by beginning anew.
+    after.model = Model::find("deepseek").unwrap();
+    after.turn("four").await.unwrap();
+    assert!(!r.sent(4)["system"].to_string().contains("Old words."));
+}
+
+#[tokio::test]
+async fn an_edit_that_costs_the_cache_is_accounted_for() {
+    let change = edit("m[2]['content'][0]['content'] = 'gone'");
+    let mut r = rig(
+        "missed",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t1", "list", "seq 1 500")]),
+            1 => now(vec![bash("t2", "list more", "seq 1 6000")]),
+            2 => now(vec![bash("t3", "look", "echo ok")]),
+            3 => now(vec![bash("t4", "shorten", &change)]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    r.agent.turn("go").await.unwrap();
+    let missed: Vec<_> =
+        r.seen().into_iter().filter_map(|e| if let Event::Missed(m) = e { Some(m) } else { None }).collect();
+    let [miss] = &missed[..] else { panic!("{missed:?}") };
+    assert!(miss.tokens > 4_000 && miss.cost > 0.0 && miss.why == "the context was edited", "{miss:?}");
+    assert!(r.agent.history().contains(&Record::Missed(miss.clone())));
+    let told = r.sent(4)["messages"].to_string();
+    assert!(told.contains("are paid in full once more; what you removed makes up for that after "), "{told}");
 }
 
 #[tokio::test]
