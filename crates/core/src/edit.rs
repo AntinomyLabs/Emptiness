@@ -57,21 +57,30 @@ fn parse(input: &str) -> Result<Vec<Block<'_>>, String> {
         if line.trim().is_empty() {
             continue;
         }
-        if !line.starts_with("<<<<<<<") {
+        let length = line.bytes().take_while(|b| *b == b'<').count();
+        if length < 7 {
             return Err(format!("{line:?} is outside of a block\n{USAGE}"));
         }
         let number = blocks.len() + 1;
+        let (middle, end) = ("=".repeat(length), ">".repeat(length));
         let mut until = |mark: &str| {
             let mut part = Vec::new();
             for line in lines.by_ref() {
-                if line.starts_with(mark) {
+                if line.trim_end() == mark || mark == end && line.starts_with(mark) {
                     return Ok(part);
                 }
                 part.push(line);
             }
             Err(format!("block {number} has no {mark}\n{USAGE}"))
         };
-        blocks.push(Block { old: until("=======")?, new: until(">>>>>>>")? });
+        let (old, new) = (until(&middle)?, until(&end)?);
+        // One of the two is text, and there is no telling which.
+        if new.iter().any(|line| line.trim_end() == middle) {
+            return Err(format!(
+                "block {number} has more than one line {middle}. Write its three marks with one more sign"
+            ));
+        }
+        blocks.push(Block { old, new });
     }
     if blocks.is_empty() { Err(format!("there is no block\n{USAGE}")) } else { Ok(blocks) }
 }
@@ -152,6 +161,16 @@ mod tests {
         assert_eq!(edit("a\nb\nc\nd\ne", blocks).unwrap(), "a\nB\nB2\nc\ne");
         assert_eq!(edit("a\r\nb\r\nd\r\n", blocks).unwrap(), "a\r\nB\r\nB2\r\n");
         assert_eq!(edit("a\nb", "<<<<<<<\nb\n=======\nc\n>>>>>>>").unwrap(), "a\nc", "no line end was there before");
+    }
+
+    #[test]
+    fn a_line_of_equal_signs_can_be_text() {
+        let text = "Usage\n=======\nold\n";
+        let block = "<<<<<<<\nUsage\n=======\nold\n=======\nUsage\n=======\nnew\n>>>>>>>\n";
+        assert!(edit(text, block).unwrap_err().contains("more than one line ======="));
+        let longer = "<<<<<<<<\nUsage\n=======\nold\n========\nUsage\n=======\nnew\n>>>>>>>>\n";
+        assert_eq!(edit(text, longer).unwrap(), "Usage\n=======\nnew\n");
+        assert_eq!(edit("=========\n", "<<<<<<<\n=========\n=======\nnew\n>>>>>>>").unwrap(), "new\n");
     }
 
     #[test]
