@@ -168,15 +168,21 @@ impl<W: Write> App<W> {
         }
         let model =
             Line::of(self.model.to_uppercase(), Ink::Mute).with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim);
+        let mut reach = self.reach.clone();
+        match self.jobs.iter().filter(|job| job.is_running()).count() {
+            0 => {}
+            1 => reach = reach.with("   1 JOB", Ink::Mute),
+            n => reach = reach.with(format!("   {n} JOBS"), Ink::Mute),
+        }
         // In a narrow window the rest gives way: what commands may do is always there to read.
-        let room = |right: &Line| self.width.saturating_sub(INDENT + self.reach.width() + right.width() + 5);
+        let room = |right: &Line| self.width.saturating_sub(INDENT + reach.width() + right.width() + 5);
         let full = self.usage(true);
         let right = if model.width() <= room(&full) { full } else { self.usage(false) };
         let mut left = indent();
         if room(&right) > 5 {
             left.append(model.cut(room(&right)).with("   ", Ink::Dim));
         }
-        left.append(self.reach.clone());
+        left.append(reach);
         vec![left.and_right(right, self.width)]
     }
 

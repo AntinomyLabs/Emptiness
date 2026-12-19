@@ -42,13 +42,15 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
         commands::run(&mut ui, host, "/resume", "").await?;
     }
     let mut message = Some(options.message).filter(|m| !m.trim().is_empty());
-    while !ui.leaving {
-        let action = match message.take() {
+    loop {
+        let action = match message.take_if(|_| !ui.leaving) {
+            _ if ui.leaving => Action::Quit,
             Some(text) => Action::Send(text),
             None => ui.next_action().await?,
         };
         match action {
-            Action::Quit => break,
+            Action::Quit if commands::leave_jobs(&mut ui, host).await? => break,
+            Action::Quit => {}
             Action::Send(text) => {
                 run_turn(&mut ui, host, &text).await?;
                 // A message can arrive while the last reply is being written.

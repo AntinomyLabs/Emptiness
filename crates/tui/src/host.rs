@@ -70,6 +70,7 @@ impl Host {
         sandbox.outside.clear();
         let mut new = Agent::new(self.accounts.clone(), session, old.model, &old.effort, sandbox, self.sender.clone())?;
         (new.refresh_after, new.person) = (old.refresh_after, self.person.clone());
+        new.take_jobs(&mut self.agent);
         self.agent = new;
         Ok(())
     }

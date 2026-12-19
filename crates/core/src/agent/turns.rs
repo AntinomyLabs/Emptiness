@@ -106,6 +106,7 @@ impl Agent {
             let what = if after { "brought your changes back in" } else { "took back what you changed in" };
             self.note(&format!("the person {what}: {}", listed(names(&restored.files))));
         }
+        self.note_jobs();
         self.session.save(&self.meta)?;
         Ok(restored)
     }

@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode, Sandbox};
+use emptiness_core::{Agent, Cancel, End, Event, Inbox, Job, Meter, Mode, Sandbox};
 
 use crate::files::Files;
 use crate::format::{indented, program_name, seconds};
@@ -35,7 +35,7 @@ pub use keys::KEYS;
 pub use picker::OnPick;
 
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 16;
+const MAX_LIST_ROWS: usize = 17;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -106,6 +106,8 @@ pub struct App<W: Write> {
     pub model: String,
     pub effort: String,
     reach: Line,
+    /// What commands have left running.
+    pub jobs: Vec<Job>,
     turns: usize,
     hint: Option<String>,
     inbox: Inbox,
@@ -148,6 +150,7 @@ impl<W: Write> App<W> {
             model: agent.model.id.to_string(),
             effort: agent.model.effort(&agent.effort).to_string(),
             reach: reach(&agent.sandbox),
+            jobs: agent.jobs_seen().to_vec(),
             turns: 0,
             hint: None,
             inbox: agent.inbox.clone(),
@@ -164,6 +167,7 @@ impl<W: Write> App<W> {
         (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
         (self.reach, self.dirty) = (reach(&agent.sandbox), true);
         self.files.git = agent.sandbox.program("git");
+        self.jobs = agent.jobs_seen().to_vec();
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.
@@ -300,6 +304,7 @@ impl<W: Write> App<W> {
                 self.print_user_message(&text);
             }
             Event::Meter(meter) => self.meter = meter,
+            Event::Jobs(jobs) => self.jobs = jobs,
         }
     }
 }

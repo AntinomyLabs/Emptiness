@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::Cancel;
+use crate::jobs::alive_in;
 use crate::sandbox::Access;
 
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -33,6 +34,9 @@ pub struct Input {
     pub access: Option<Access>,
     #[serde(default)]
     pub reason: String,
+    /// Processes that earlier commands left running, to be ended before this one begins.
+    #[serde(default)]
+    pub stop: Vec<i32>,
 }
 
 impl Input {
@@ -81,7 +85,7 @@ pub fn spec() -> Value {
             "Run a command with bash -lc in the working directory. Returns stdout and stderr together, and the exit \
              code. The command and everything it started is killed after timeout_s seconds (default \
              {DEFAULT_TIMEOUT_S}). Start a job that should outlive the call detached, logging to a file: \
-             nohup CMD > LOG 2>&1 &"
+             nohup CMD > LOG 2>&1 &. What is left running is reported with its number."
         ),
         "input_schema": {
             "type": "object",
@@ -91,6 +95,12 @@ pub fn spec() -> Value {
                 "description": {
                     "type": "string",
                     "description": "what the command does, in a few plain words, in the person's language"
+                },
+                "stop": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "the numbers of jobs that earlier calls left running, to end them and all they \
+                                    started before the command runs. The sandbox lets no command do that itself."
                 },
                 "access": {
                     "type": "string",
@@ -116,6 +126,8 @@ pub struct Output {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub took: Duration,
+    /// The number of its session, in which jobs may still be running.
+    pub session: i32,
 }
 
 /// Runs a command that is ready except for where its output goes. `None` when it was cancelled.
@@ -160,7 +172,7 @@ pub async fn run(
         (_, Some(code)) => format!("[exit {code}, {:.1}s]", took.as_secs_f64()),
         (_, None) => format!("[ended by a signal, {:.1}s]", took.as_secs_f64()),
     };
-    Ok(Some(Output { text, code, timed_out, took }))
+    Ok(Some(Output { text, code, timed_out, took, session: group.0 }))
 }
 
 /// A command and everything it started, registered for as long as it runs. The number is that of its session, and of
@@ -200,30 +212,9 @@ fn kill(session: i32) {
         if alive.is_empty() {
             return;
         }
-        alive.iter().for_each(|process| unsafe { _ = libc::kill(*process, libc::SIGKILL) });
+        alive.iter().for_each(|process| unsafe { _ = libc::kill(process.id, libc::SIGKILL) });
         std::thread::sleep(Duration::from_millis(1));
     }
-}
-
-/// The processes of a session, without those that have ended and were not waited for.
-#[cfg(target_os = "linux")]
-fn alive_in(session: i32) -> Vec<i32> {
-    let number = |entry: std::fs::DirEntry| entry.file_name().to_str()?.parse::<i32>().ok();
-    let here = |process: &i32| {
-        // `7 (name) S 1 7 7 …`: how it is, its parent, its group and its session.
-        let about = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
-        let fields: Vec<&str> = about.rsplit(')').next().unwrap_or_default().split_whitespace().take(4).collect();
-        matches!(fields[..], [state, _, _, of] if state != "Z" && of == session.to_string())
-    };
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(number).filter(here).collect()
-}
-
-/// The processes of a session. The system has no list to ask for, but says of every number whether it is one; it does
-/// not count those that have ended.
-#[cfg(not(target_os = "linux"))]
-fn alive_in(session: i32) -> Vec<i32> {
-    // SAFETY: a plain system call.
-    (1..100_000).filter(|process| unsafe { libc::getsid(*process) } == session).collect()
 }
 
 /// Ends every running command. Each has a session of its own, so none ends with this process: whoever ends the

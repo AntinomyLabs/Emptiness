@@ -135,6 +135,33 @@ async fn nothing_is_written_outside_the_workspace() {
 }
 
 #[tokio::test]
+async fn commands_reach_their_own_servers_and_no_others() {
+    let mut p = place("localhost", Mode::Workspace);
+    let hosts = ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0"];
+    let others: Vec<_> = (0..60).map(|n| std::net::TcpListener::bind(hosts[n % 3]).unwrap()).collect();
+    let ports: Vec<String> = others.iter().map(|l| l.local_addr().unwrap().port().to_string()).collect();
+    p.sandbox.ports = emptiness_core::ports::for_command(&ports.join(" "), &[]);
+    let python =
+        |lines: &[&str], rest: &str| format!("python3 - {rest} <<'PY'\nimport socket, sys\n{}\nPY", lines.join("\n"));
+    let reach = [
+        "for port in sys.argv[1:]:",
+        "  for host in '127.0.0.1', '::1', 'localhost', '0.0.0.0':",
+        "    try: socket.create_connection((host, port), 2); print(host, port)",
+        "    except OSError: pass",
+    ];
+    assert_eq!(p.run(&python(&reach, &ports.join(" ")), None).await, (true, String::new()));
+    let serve = [
+        "for n in range(60):",
+        "  s = socket.create_server(('', 0)); s.settimeout(2)",
+        "  socket.create_connection(('localhost', s.getsockname()[1]), 2); s.accept()",
+        "print('all')",
+    ];
+    assert_eq!(p.run(&python(&serve, ""), None).await, (true, "all\n".into()));
+    let send = python(&["socket.socket(2, 2).sendto(b'x', ('127.0.0.1', 3000))"], "");
+    p.check(false, &["curl -sS -m 2 http://1.1.1.1", &send]).await;
+}
+
+#[tokio::test]
 async fn git_takes_no_settings_or_hooks_from_the_sandbox() {
     let attacks = [
         "git config core.fsmonitor ./run-me",

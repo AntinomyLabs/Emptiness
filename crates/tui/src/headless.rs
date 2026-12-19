@@ -31,6 +31,10 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
             println!("{}", answer.unwrap_or_default());
             let m = host.agent.meter();
             eprintln!("[{} rounds, {} tokens of context, {}]", m.round, short(m.context), dollars(m.cost));
+            let running = host.agent.running();
+            if !running.is_empty() {
+                eprintln!("[still running: {running}]");
+            }
             Ok(())
         }
         End::Interrupted => Err("interrupted".into()),

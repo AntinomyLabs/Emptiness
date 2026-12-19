@@ -65,6 +65,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
 | `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
+| `/jobs` | Show what commands left running, such as a server, and end it |
 | `/workspace` | Show, add or remove writable folders |
 | `/sandbox` | Choose what commands may do, and open or close the network |
 | `/yolo` | Turn the sandbox and all questions off, or back on |
@@ -115,10 +116,13 @@ The workspace is the git repository you start in, or the current directory if th
 | Read files | Allowed, except stored sign-ins |
 | Write in the workspace and temporary folders | Allowed |
 | Write anywhere else | Asks first |
-| Use the network, including localhost | Asks first |
+| Start servers and connect to them on this computer | Allowed |
+| Use the network, or connect to what other programs run on this computer | Asks first |
 | Change git config or hooks | Asks first |
 
 When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. With `-p` there is nobody to ask, so those commands are not run.
+
+A command can leave something running, such as a development server: later commands can use it, and the agent can end it when it is no longer needed. The status line counts these jobs, `/jobs` lists and ends them, and when you quit you are asked whether they should go on.
 
 In `yolo` mode there is no sandbox and nothing is asked. Use it only where nothing can be lost, such as in a virtual machine. It ends when you type `/yolo` again or leave the program.
 
@@ -133,6 +137,8 @@ Good to know:
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
+- On this computer, commands reach the servers that commands started, on the ports usual for development, on ports named in the command, and on those the system picks. Ports that other programs use when a command begins, such as a proxy or a database, are closed to it.
+- A server that listens on every address can also be reached by others in your local network, as when you start it yourself.
 - Docker does not work inside the sandbox.
 
 ## Editing files
@@ -195,6 +201,8 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`jobs.rs`](crates/core/src/jobs.rs) | What commands leave running, and how it ends |
+| [`ports.rs`](crates/core/src/ports.rs) | Which ports belong to other programs |
 | [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |

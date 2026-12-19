@@ -92,6 +92,7 @@ fn command_lines(done: &Finished, diffs: &[Diff], whole: bool, width: usize) -> 
     }
     let head = if whole { whole_command } else { command_head };
     let mut lines = head(&done.command, &done.description, right, width);
+    lines.extend(done.stopped.iter().map(|l| Line::of(format!("  {l}"), Ink::Dim).cut(width)));
     lines.extend(done.last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
     let mut changes: Vec<Line> = diffs.iter().flat_map(|d| d.lines(width)).collect();
     if !whole && changes.len() > CHANGED_ROWS + 1 {

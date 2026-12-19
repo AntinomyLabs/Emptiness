@@ -112,6 +112,9 @@ pub struct Finished {
     /// The file with everything it printed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
+    /// What became of the jobs it was to end before it ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<String>,
 }
 
 pub struct Journal {

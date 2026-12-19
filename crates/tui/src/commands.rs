@@ -10,7 +10,7 @@ use emptiness_core::provider::Provider;
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
 use emptiness_core::transcript::{self, Part, role, text_of};
-use emptiness_core::{EFFORTS, Mode, Model, Session, models};
+use emptiness_core::{EFFORTS, Job, Mode, Model, Session, models};
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
 use crate::format::{ago, dollars, names, program_name, short, tilde};
@@ -22,7 +22,7 @@ use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
 
-pub const COMMANDS: [(&str, &str); 16] = [
+pub const COMMANDS: [(&str, &str); 17] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -32,6 +32,7 @@ pub const COMMANDS: [(&str, &str); 16] = [
     ("/copy", "copy the last answer"),
     ("/undo", "take back the last turn, files too"),
     ("/redo", "bring it back"),
+    ("/jobs", "see and end what commands left running"),
     ("/workspace", "choose which folders can be changed"),
     ("/sandbox", "choose what commands may do"),
     ("/yolo", "no sandbox, no questions; again to end it"),
@@ -63,6 +64,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
         "/undo" | "/redo" => take_back(ui, host, name == "/redo"),
+        "/jobs" => end_job(ui, host, rest).await,
         "/workspace" => change_workspace(ui, host, rest),
         "/sandbox" => change_sandbox(ui, host, rest),
         "/yolo" => {
@@ -279,6 +281,59 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
         ui.app.set_draft(&turn.message);
     }
     ui.app.notice(label, &text);
+}
+
+/// Shows what commands have left running, or ends one of them.
+async fn end_job(ui: &mut Ui, host: &mut Host, id: &str) {
+    if let Ok(id) = id.parse() {
+        let said = host.agent.stop_jobs(&[id]).await.join("\n");
+        host.agent.note(&format!("the person ended a job: {said}"));
+        ui.app.sync(&host.agent);
+        return ui.app.notice("jobs", &said);
+    }
+    let running = describe_jobs(host);
+    let items: Vec<Item> = running.into_iter().map(|(id, name, command)| Item::new(name, command, id)).collect();
+    if items.is_empty() {
+        return ui.app.notice("jobs", "No command has left anything running.");
+    }
+    ui.app.show_picker("jobs: enter ends one", items, false, OnPick::RunCommand("/jobs"));
+}
+
+/// The number of each running job, with its name, and the command that left it.
+fn describe_jobs(host: &mut Host) -> Vec<(String, String, String)> {
+    let line = |job: &Job| job.command.trim().lines().next().unwrap_or_default().to_string();
+    let heads = |job| Job::heads(job).map(move |p| (p.id.to_string(), p.to_string(), line(job)));
+    host.agent.jobs().iter().flat_map(heads).collect()
+}
+
+/// Before the program is left: what becomes of the jobs. Returns whether to leave.
+pub async fn leave_jobs(ui: &mut Ui, host: &mut Host) -> io::Result<bool> {
+    let running: Vec<String> =
+        describe_jobs(host).into_iter().map(|(_, name, line)| format!("{name}   {line}")).collect();
+    if running.is_empty() {
+        return Ok(true);
+    }
+    let choices = match running.len() {
+        1 => [('e', "end it"), ('l', "leave it running")],
+        _ => [('e', "end them"), ('l', "leave them running")],
+    };
+    ui.leaving = false;
+    host.agent.cancel.reset();
+    let (person, cancel) = (host.person.clone(), host.agent.cancel.clone());
+    let running = running.join("\n");
+    let question = async {
+        tokio::select! {
+            answer = person.choose("still running", &running, None, &choices) => answer,
+            _ = cancel.cancelled() => None,
+        }
+    };
+    let answer = ui.drive(&mut host.feed, &cancel, question).await?;
+    if answer == Some('e') {
+        let ids: Vec<i32> = host.agent.jobs().iter().flat_map(Job::heads).map(|p| p.id).collect();
+        host.agent.stop_jobs(&ids).await;
+    }
+    // Someone who wants to leave once more, or whose terminal is gone, is not asked again.
+    Ok(answer.is_some() || ui.leaving)
 }
 
 /// The last answer as it was written, without the line breaks of the screen.

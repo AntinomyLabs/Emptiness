@@ -834,6 +834,62 @@ async fn what_went_unsaid_after_one_undo_is_said_after_the_next() {
 }
 
 #[tokio::test]
+async fn a_job_can_be_ended_by_a_later_call() {
+    let serve = "nohup python3 -m http.server 0 --bind 127.0.0.1 > log 2>&1 & echo $! > pid; sleep 0.8";
+    let script = |n, body: &Value| {
+        // `[still running: 4711 Python. …]`
+        let text = body["messages"].to_string();
+        let job = || text.split("still running: ").nth(1).unwrap().split(' ').next().unwrap().parse::<i32>().unwrap();
+        let port = "port=$(grep -o 'port [0-9]*' log | cut -d' ' -f2)";
+        let mut kill = bash("t4", "", "echo ended");
+        now(vec![match n {
+            0 => bash("t0", "", &serve.replace("python3 -m", "python3 -u -m")),
+            1 => bash(
+                "t1",
+                "",
+                &format!(
+                    "{port}; python3 -c \"import urllib.request as u; print('got', u.urlopen('http://localhost:$port').status)\""
+                ),
+            ),
+            2 => bash("t2", "", "kill $(cat pid)"),
+            4 => {
+                kill["input"]["stop"] = vec![job()].into();
+                kill
+            }
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("job", Box::new(script));
+    r.agent.turn("one").await.unwrap();
+    assert!(r.sent(2)["messages"].to_string().contains("got 200"), "{}", r.sent(2)["messages"]);
+    if Sandbox::supported() {
+        assert!(r.sent(3)["messages"].to_string().contains("only `stop` ends what an earlier command left running"));
+        assert!(r.seen().iter().any(|e| matches!(e, Event::Jobs(jobs) if jobs.len() == 1)));
+        let mut r = r.restarted("opus", "high");
+        assert_eq!(r.agent.jobs().len(), 1, "it outlives the program, which still knows it");
+        r.agent.turn("two").await.unwrap();
+        assert!(r.agent.jobs().is_empty());
+        let last = r.sent(5)["messages"].to_string();
+        assert!(last.contains("[stopped ") && last.contains("ended"), "{last}");
+    }
+}
+
+#[tokio::test]
+async fn the_model_hears_of_a_job_it_has_forgotten() {
+    let script =
+        |n, _: &Value| now(vec![if n == 0 { bash("t", "", "sleep 35 > /dev/null 2>&1 &") } else { say("ok") }]);
+    let mut r = rig("job-undo", Box::new(script));
+    r.agent.turn("one").await.unwrap();
+    r.agent.undo().unwrap().unwrap();
+    let running = r.agent.running();
+    r.agent.turn("again").await.unwrap();
+    let sent = r.sent(2)["messages"].to_string();
+    assert!(running.ends_with(" sleep") && sent.contains(&format!("have left this running: {running}")), "{sent}");
+    let id = r.agent.jobs()[0].processes()[0].id;
+    assert_eq!(r.agent.stop_jobs(&[id, 1]).await, [format!("stopped {running}"), "1 is not running as a job".into()]);
+}
+
+#[tokio::test]
 async fn an_undo_does_not_end_in_a_context_the_api_refuses() {
     let script = |_, body: &Value| match body["messages"].to_string().contains("REFUSED") {
         true => Answer::Error(400, "messages.2: not like this"),

@@ -10,6 +10,7 @@ use super::{Agent, Event};
 use crate::bash;
 use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
+use crate::ports;
 use crate::provider::Call;
 use crate::sandbox::Access;
 
@@ -66,7 +67,9 @@ impl Agent {
                 return outcome;
             }
         };
+        let stopped = self.stop_jobs(&input.stop).await;
         self.keep_files(&input.command).await;
+        self.look_at_ports(&input.command).await;
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
         self.emit(Event::Started {
             command: input.command.clone(),
@@ -95,6 +98,7 @@ impl Agent {
                 last: if ok { Vec::new() } else { bash::last_lines(&path, 3) },
                 changes: before.changes(),
                 output: Some(path.clone()),
+                stopped: stopped.clone(),
             };
             self.log(Record::Command(done.clone()));
             self.emit(Event::Finished(done));
@@ -107,13 +111,17 @@ impl Agent {
                     (_, None) => "signal".into(),
                 };
                 finish(label, out.code == Some(0) && !out.timed_out, out.took);
+                if !stopped.is_empty() {
+                    out.text = format!("[{}]\n{}", stopped.join("; "), out.text);
+                }
                 let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
                 if input.access == Some(Access::Full) && access.is_none() && out.code != Some(0) {
                     out.text += ONLY_PROGRAMS;
-                } else if sandboxed && out.code != Some(0) && looks_blocked(&out.text) {
-                    out.text += "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
+                } else if sandboxed && out.code != Some(0) {
+                    out.text += &self.why_blocked(&input.command, &out.text);
                 }
-                Outcome::Ran(out.text)
+                let left = self.remember_job(&input.command, out.session).await;
+                Outcome::Ran(out.text + &left.unwrap_or_default())
             }
             Ok(None) => {
                 finish("stopped".into(), false, started.elapsed());
@@ -124,6 +132,29 @@ impl Agent {
                 Outcome::NotRun(format!("bash could not be started: {e}"))
             }
         }
+    }
+
+    /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.
+    fn why_blocked(&mut self, command: &str, output: &str) -> String {
+        let blocked = looks_blocked(output);
+        if blocked && command.contains("kill") {
+            let running = self.running();
+            if !running.is_empty() {
+                return format!("\n[only `stop` ends what an earlier command left running: {running}]");
+            }
+        }
+        let sandbox = &self.sandbox;
+        let closed = |port: &u16| *port >= 1024 && !sandbox.network && !sandbox.ports.contains(port);
+        if output.contains("onnect")
+            && let Some(port) = ports::numbers(&format!("{command} {output}")).find(closed)
+        {
+            return format!(
+                "\n[commands reach only their own servers, and port {port} is none they are expected at, or in use by \
+                 another program; if the command needs it, ask with access network]"
+            );
+        }
+        let hint = "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
+        if blocked { hint.into() } else { String::new() }
     }
 
     /// Where changes to files are nothing the person has to see: temporary files, and the context, whose edits are

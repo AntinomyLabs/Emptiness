@@ -1,8 +1,9 @@
 //! Where commands may write, and what keeps them there.
 //!
 //! The model's commands run without a question as long as they stay in the workspace: the project the program was
-//! started in, folders the person added, and temporary files. Everything can be read. Writing elsewhere and the network
-//! are closed until the person allows them for a command or for the session.
+//! started in, folders the person added, and temporary files. Everything can be read, and servers that commands start
+//! can be reached on this computer. Writing elsewhere and the network are closed until the person allows them for a
+//! command or for the session.
 //!
 //! The limits are enforced by the system (Seatbelt on macOS) for a command and everything it starts, not by looking at
 //! the command. What the program itself relies on stays closed inside the workspace too: a git hook or setting written
@@ -26,6 +27,12 @@ const NETWORK: &str = r#"
 (allow network* (local ip) (remote ip))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (allow mach-lookup (global-name "com.apple.trustd.agent"))
+"#;
+
+/// Servers on this computer. They can listen on every address, as many do unasked.
+const LOCALHOST: &str = r#"
+(allow network-bind (local tcp "*:*"))
+(allow network-inbound (local tcp "localhost:*"))
 "#;
 
 /// Caches that tools keep in the home directory. Inside the sandbox they get one of their own, which no command outside
@@ -72,6 +79,8 @@ pub enum Access {
 pub struct Sandbox {
     pub mode: Mode,
     pub network: bool,
+    /// Where commands can connect to on this computer, see [`crate::ports`]. Without any, they cannot listen either.
+    pub ports: Vec<u16>,
     /// The project. `None` where the whole home directory would be one.
     root: Option<PathBuf>,
     added: Vec<PathBuf>,
@@ -88,6 +97,7 @@ impl Sandbox {
         Self {
             mode,
             network: false,
+            ports: Vec::new(),
             root: Some(root).filter(|r| !too_wide(r)),
             added: Vec::new(),
             outside: Vec::new(),
@@ -164,7 +174,11 @@ impl Sandbox {
     }
 
     fn limits(&self) -> String {
-        let network = if self.network { "The network is open." } else { "No network, localhost included." };
+        let network = if self.network {
+            "The network is open."
+        } else {
+            "No network, except that commands reach the servers they start, on localhost."
+        };
         let list = |dirs: &[&Path]| dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
         match self.mode {
             Mode::Yolo => "none, commands have all the rights of the person".into(),
@@ -231,6 +245,10 @@ impl Sandbox {
         let mut r = Rules { text: POLICY.to_string(), paths: Vec::new() };
         if network {
             r.text += NETWORK;
+        } else if !self.ports.is_empty() {
+            let each = |port: &u16| format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
+            r.text += LOCALHOST;
+            r.text.extend(self.ports.iter().map(each));
         }
         let mut open: Vec<PathBuf> = Vec::new();
         let mut repositories = Vec::new();

@@ -3,6 +3,7 @@
 
 mod cache;
 mod commands;
+mod jobs;
 mod turns;
 
 use std::collections::{HashSet, VecDeque};
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
+use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
@@ -81,6 +83,8 @@ pub enum Event {
     Delivered(String),
     Meter(Meter),
     Missed(Miss),
+    /// What commands have left running, whenever that changes.
+    Jobs(Vec<Job>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

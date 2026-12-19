@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::Job;
 use crate::provider::Usage;
 use crate::sandbox::Sandbox;
 
@@ -44,6 +45,8 @@ pub struct Meta {
     pub refresh_cost: f64,
     /// Seconds spent working.
     pub seconds: f64,
+    /// What commands left running.
+    pub jobs: Vec<Job>,
 }
 
 /// What is true of the context as it is now. When the person goes back to an earlier one, this goes back with it.
