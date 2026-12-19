@@ -1,23 +1,27 @@
 //! Keeps what a turn changes, so that the person can take it back: the context, and the files of the project.
 
 use std::io;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::Agent;
+use super::{Agent, listed};
 use crate::journal::Record;
 use crate::session::Told;
 use crate::transcript::Raw;
 use crate::undo::{Restored, Turn, Undo, turns};
 
-/// How many files the model is told about by name.
-const NAMED: usize = 20;
+/// Stands for files that a turn may have changed, and that nobody knows.
+const UNKNOWN: &str = "some that cannot be named";
 
 /// The context at some point, and what was true of it.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     told: Told,
     messages: Vec<Raw>,
+    /// The API had not accepted it yet.
+    #[serde(default)]
+    pending: bool,
 }
 
 impl Agent {
@@ -86,43 +90,41 @@ impl Agent {
             Some(files) => self.undo.restore(files, after)?,
             None => Restored::default(),
         };
-        let files = |files: &[std::path::PathBuf]| {
-            let mut names: Vec<String> = files.iter().take(NAMED).map(|f| f.display().to_string()).collect();
-            if files.len() > NAMED {
-                names.push(format!("{} more", files.len() - NAMED));
-            }
-            names.join(", ")
-        };
-        let note = if let Some(kept) = kept {
+        let names = |files: &[PathBuf]| -> Vec<String> { files.iter().map(|f| f.display().to_string()).collect() };
+        if let Some(kept) = kept {
+            // The model does not know of the turn any more, or knows of it again. These files do not fit to that.
+            let mut stale = if after { Vec::new() } else { std::mem::take(&mut self.meta.told.stale) };
             self.set_context(&kept)?;
-            // It does not know of the turn any more. Only these files still do.
-            match (&restored.kept[..], &turn.unkept) {
-                ([], None) => None,
-                ([], Some(_)) => Some("some files may no longer be as you know them".into()),
-                (names, _) => Some(format!("these files are no longer as you know them: {}", files(names))),
-            }
-        } else {
+            stale.extend(self.meta.told.stale.drain(..).chain(names(&restored.kept)));
+            stale.extend(turn.unkept.iter().filter(|_| !after).map(|_| UNKNOWN.to_string()));
+            let fits = names(&restored.files);
+            stale.retain(|file| !fits.contains(file));
+            stale.sort();
+            stale.dedup();
+            self.meta.told.stale = stale;
+        } else if !restored.files.is_empty() {
             let what = if after { "brought your changes back in" } else { "took back what you changed in" };
-            (!restored.files.is_empty()).then(|| format!("the person {what}: {}", files(&restored.files)))
-        };
-        if let Some(note) = note {
-            self.note(&note);
+            self.note(&format!("the person {what}: {}", listed(names(&restored.files))));
         }
         self.session.save(&self.meta)?;
         Ok(restored)
     }
 
     fn context(&self) -> io::Result<Vec<u8>> {
-        let kept = Kept { told: self.meta.told.clone(), messages: self.transcript.items().to_vec() };
+        let kept = Kept {
+            told: self.meta.told.clone(),
+            messages: self.transcript.items().to_vec(),
+            pending: self.transcript.edit_pending(),
+        };
         Ok(serde_json::to_vec(&kept)?)
     }
 
     /// Goes on with another context. What it begins with is in the cache still, as far as the two are the same.
     fn set_context(&mut self, kept: &[u8]) -> io::Result<()> {
-        let Kept { told, messages } = serde_json::from_slice(kept)?;
+        let Kept { told, messages, pending } = serde_json::from_slice(kept)?;
         self.ends.retain(|end| *end <= messages.len());
-        (self.edited, self.cache_entry) = (false, None);
+        (self.edited, self.cache_entry) = (pending, None);
         self.meta.told = told;
-        self.transcript.replace(messages)
+        self.transcript.replace(messages, pending)
     }
 }

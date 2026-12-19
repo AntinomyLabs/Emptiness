@@ -809,5 +809,66 @@ async fn the_model_hears_of_files_that_are_not_as_it_knows_them() {
     let restored = r.agent.undo().unwrap().unwrap().1;
     assert_eq!((restored.files, restored.kept), (vec!["b".into()], vec![PathBuf::from("a")]));
     r.agent.turn("next").await.unwrap();
-    assert!(r.sent(2)["messages"].to_string().contains("these files are no longer as you know them: a"));
+    assert!(r.sent(2)["messages"].to_string().contains("no longer be as you know them: a"));
+}
+
+#[tokio::test]
+async fn what_went_unsaid_after_one_undo_is_said_after_the_next() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            0 => bash("t0", "", "echo 2 > a"),
+            2 => bash("t2", "", "echo 2 > b"),
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("undo-unsaid", Box::new(script));
+    r.agent.turn("one").await.unwrap();
+    r.agent.turn("two").await.unwrap();
+    std::fs::write(r.dir.join("b"), "mine").unwrap();
+    assert_eq!(r.agent.undo().unwrap().unwrap().1.kept, [PathBuf::from("b")]);
+    assert_eq!(r.agent.undo().unwrap().unwrap().1.files, [PathBuf::from("a")]);
+    r.agent.turn("next").await.unwrap();
+    assert!(r.sent(4)["messages"].to_string().contains("no longer be as you know them: b"));
+    r.agent.turn("after").await.unwrap();
+    assert_eq!(r.sent(5)["messages"].to_string().matches("as you know them").count(), 1, "once is enough");
+}
+
+#[tokio::test]
+async fn an_undo_does_not_end_in_a_context_the_api_refuses() {
+    let script = |_, body: &Value| match body["messages"].to_string().contains("REFUSED") {
+        true => Answer::Error(400, "messages.2: not like this"),
+        false => now(vec![say("ok")]),
+    };
+    let mut r = rig("undo-refused", Box::new(script));
+    r.agent.turn("one").await.unwrap();
+    let path = r.agent.transcript().path().to_path_buf();
+    let mut context: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    context["messages"].as_array_mut().unwrap().push(serde_json::json!({"role": "user", "content": "REFUSED"}));
+    std::fs::write(&path, context.to_string()).unwrap();
+    assert_eq!(r.agent.turn("two").await.unwrap(), End::Done, "the edit is taken back");
+    r.agent.undo().unwrap().unwrap();
+    assert_eq!(r.agent.turn("three").await.unwrap(), End::Done);
+    assert!(r.mock.requests.lock().unwrap().last().unwrap()["messages"].to_string().contains("three"));
+}
+
+#[tokio::test]
+async fn the_effort_stays_when_the_model_takes_it_out_of_its_context() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            1 => bash("t1", "", &edit("m[:] = [{'role': 'user', 'content': 'a summary'}]")),
+            2 => bash("t2", "", "true"),
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("effort-edit", Box::new(script));
+    r.agent.turn("one").await.unwrap();
+    r.agent.effort = "low".into();
+    r.agent.turn("two").await.unwrap();
+    for n in [2, 3] {
+        let sent = r.sent(n)["messages"].as_array().unwrap().clone();
+        let at = sent.iter().position(|m| m["output_config"]["effort"] == "low").expect("it is still there");
+        assert!(sent[at - 1].to_string().contains("a summary"), "where it counts for this turn: {sent:?}");
+    }
+    r.agent.turn("three").await.unwrap();
+    assert_eq!(r.sent(4)["messages"].to_string().matches("output_config").count(), 1);
 }

@@ -32,6 +32,8 @@ const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
 /// How often a request is tried.
 const ATTEMPTS: u32 = 6;
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
+/// How many files the model is told about by name at once.
+const NAMED: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Meter {
@@ -222,6 +224,7 @@ impl Agent {
             self.note_instructions();
             self.note_limits();
         }
+        self.note_stale();
         self.flush_notes();
         self.transcript.save()?;
         let before = self.meta.seconds;
@@ -327,6 +330,14 @@ impl Agent {
         self.model.effort(if self.model.effort_inside { &self.meta.told.effort } else { &self.effort })
     }
 
+    /// Tells the model which files are not as its context says, after the person took turns back.
+    fn note_stale(&mut self) {
+        let files = std::mem::take(&mut self.meta.told.stale);
+        if !files.is_empty() {
+            self.note(&format!("files that may no longer be as you know them: {}", listed(files)));
+        }
+    }
+
     /// Tells the model something along with the person's next message.
     pub fn note(&mut self, text: &str) {
         self.meta.told.notes.push(format!("[harness] {text}"));
@@ -365,6 +376,7 @@ impl Agent {
     }
 
     fn adopt_edit(&mut self, by_person: bool) -> io::Result<()> {
+        let effort = self.transcript.effort();
         match self.transcript.adopt_edit(self.meta.told.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
@@ -381,6 +393,10 @@ impl Agent {
                 // What comes before the change is in the cache still, and a mark there finds it.
                 self.ends.retain(|end| *end < edit.first_changed);
                 self.ends.push(edit.first_changed);
+                // What the person chose is not for the model to change. After one of their edits it is said anew anyway.
+                if let Some(effort) = effort.filter(|e| !by_person && self.transcript.effort().as_ref() != Some(e)) {
+                    self.transcript.restore_effort(&effort, edit.first_changed);
+                }
                 self.meta.told.notes.push(format!(
                     "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{}",
                     edit.messages_before,
@@ -533,6 +549,16 @@ fn explain(failure: &Failure) -> String {
         status if status > 200 => format!("HTTP {status}: {}", failure.text),
         _ => failure.text.clone(),
     }
+}
+
+/// Names of files for the model, the first of them if there are many.
+fn listed(mut names: Vec<String>) -> String {
+    if names.len() > NAMED {
+        let more = format!("{} more", names.len() - NAMED);
+        names.truncate(NAMED);
+        names.push(more);
+    }
+    names.join(", ")
 }
 
 pub fn grouped(n: u64) -> String {

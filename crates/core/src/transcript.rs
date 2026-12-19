@@ -160,9 +160,20 @@ impl Transcript {
 
     /// From the next message of the person on, the model puts this much effort into its replies.
     pub fn push_effort(&mut self, effort: &str) {
-        let item = raw(&json!({"role": "system", "content": [], "output_config": {"effort": effort}}));
+        let item = effort_message(effort);
         self.since_good.push(item.clone());
         self.items.push(item);
+    }
+
+    /// Puts the effort back that an edit took out. It counts from the next input of the person on, or for the replies
+    /// to the one it follows: so it goes after the last, unless that is before `first`, where nothing may change.
+    pub fn restore_effort(&mut self, effort: &str, first: usize) {
+        let at = self.items.iter().rposition(has_input).map_or(0, |i| i + 1);
+        let at = if at >= first { at } else { self.items.len() };
+        self.items.insert(at, effort_message(effort));
+        if at < self.saved_len {
+            self.saved_len += 1;
+        }
     }
 
     /// The effort that was asked for last inside the conversation.
@@ -241,10 +252,11 @@ impl Transcript {
         Ok(())
     }
 
-    /// Goes on with other messages.
-    pub fn replace(&mut self, items: Vec<Raw>) -> io::Result<()> {
-        self.items = items;
-        self.pending = false;
+    /// Goes on with other messages. `pending` when the API has not accepted them yet: should it refuse them, the ones
+    /// there are now come back.
+    pub fn replace(&mut self, items: Vec<Raw>, pending: bool) -> io::Result<()> {
+        self.since_good.retain(|said| items.iter().any(|m| m.get() == said.get()));
+        (self.items, self.pending) = (items, pending);
         self.save()
     }
 
@@ -423,6 +435,17 @@ pub fn role(m: &RawValue) -> String {
         role: String,
     }
     serde_json::from_str::<Role>(m.get()).map(|r| r.role).unwrap_or_default()
+}
+
+fn effort_message(effort: &str) -> Raw {
+    raw(&json!({"role": "system", "content": [], "output_config": {"effort": effort}}))
+}
+
+/// Whether the person says something in a message, or a note does: more than what commands returned.
+fn has_input(m: &Raw) -> bool {
+    let v: Value = serde_json::from_str(m.get()).unwrap_or_default();
+    let more = |blocks: &Vec<Value>| blocks.iter().any(|b| b["type"] != "tool_result");
+    v["role"] == "user" && (v["content"].is_string() || v["content"].as_array().is_some_and(more))
 }
 
 /// The effort a message asks for, if that is all it does.

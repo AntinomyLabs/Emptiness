@@ -68,6 +68,8 @@ pub struct Told {
     pub limits: String,
     /// What the model is told with the next message.
     pub notes: Vec<String>,
+    /// Files that are not as this context says. The model is told with the next message.
+    pub stale: Vec<String>,
 }
 
 /// A session that can be taken up again.
