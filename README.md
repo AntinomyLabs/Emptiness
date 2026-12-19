@@ -48,7 +48,8 @@ emptiness -p "explain this repo"     # print the answer and exit
 |---|---|
 | `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, or a full model ID |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
-| `--sandbox` | `workspace` (default), `read-only`, `off` |
+| `--sandbox` | `read-only`, `workspace` (default), `yolo` |
+| `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
 | `--network` | Let sandboxed commands use the network |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
 
@@ -61,8 +62,10 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
+| `/undo`, `/redo` | Take back what the last turn changed in files, or bring it back |
 | `/workspace` | Show, add or remove writable folders |
 | `/sandbox` | Choose what commands may do, and open or close the network |
+| `/yolo` | Turn the sandbox and all questions off, or back on |
 | `/login`, `/logout` | Sign in, or remove the stored sign-in |
 
 | Key | |
@@ -80,6 +83,8 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `?` | Show all keys |
 
 Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
+
+`/undo` takes back everything a turn did to the files of your project, named or not, and can be repeated for earlier turns, also after a restart. A file that changed since then is left alone. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
 
 When the agent finishes or has a question while you are in another window, the terminal notifies you.
 
@@ -109,17 +114,25 @@ The workspace is the git repository you start in, or the current directory if th
 | Use the network, including localhost | Asks first |
 | Change git config or hooks | Asks first |
 
-When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. With `-p` there is nobody to ask, so those commands are not run.
+When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. With `-p` there is nobody to ask, so those commands are not run.
 
-Limits are enforced by macOS (Seatbelt) for the command and everything it starts. On other systems, Emptiness only starts with `--sandbox off`, which gives commands all of your permissions.
+In `yolo` mode there is no sandbox and nothing is asked. Use it only where nothing can be lost, such as in a virtual machine. It ends when you type `/yolo` again or leave the program.
+
+The status line always shows how far commands reach: grey for `read-only` and `workspace`, yellow for an open network or a program that was let out, red for `yolo`. Commands that were allowed more are marked in yellow.
+
+Limits are enforced by macOS (Seatbelt) for the command and everything it starts. On other systems, Emptiness only starts with `--yolo`, which gives commands all of your permissions.
 
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- A command you allow to leave the sandbox can do what you can, which includes reading your sign-ins.
+- A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
 - Docker does not work inside the sandbox.
+
+## Editing files
+
+There is no tool for it: the model writes files with `bash`. For changes to a part of a file its commands find a small program, `edit`, that replaces lines only if they are in the file exactly once. Otherwise it changes nothing, says what is there instead, and fails, so that a mistake does not go unnoticed.
 
 ## Context
 
@@ -131,7 +144,9 @@ The conversation is stored in a JSON file that the model can read and edit with 
 
 Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, and the tokens and cost of every round. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox cannot write to it.
 
-What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; messages that are only added, such as an image, leave the cache as it is. The status line shows the session's cache hit rate, and `/context` has the details. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
+What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; the model is told how many rounds it takes until that pays off. Messages that are only added, such as an image, leave the cache as it is, and so does updating Emptiness in the middle of a session.
+
+The status line shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
 
 The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
@@ -165,7 +180,10 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
+| [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |
+| [`edit.rs`](crates/core/src/edit.rs) | The program commands edit files with |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
