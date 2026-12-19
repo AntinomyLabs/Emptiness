@@ -375,7 +375,6 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "serde_json",
- "similar",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
@@ -391,6 +390,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "similar",
  "tokio",
 ]
 

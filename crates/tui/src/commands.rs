@@ -7,25 +7,26 @@ use std::sync::Arc;
 use crossterm::terminal;
 use emptiness_core::provider::Provider;
 use emptiness_core::session::{Past, home};
-use emptiness_core::transcript::{role, text_of};
+use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Mode, Model, Session, models};
-use serde_json::Value;
 
-use crate::app::{KEYS, OnPick};
+use crate::app::{App, KEYS, OnPick, Unfolded};
 use crate::format::{ago, dollars, short, tilde};
 use crate::host::Host;
 use crate::line::{Ink, Line};
 use crate::menu::Item;
 use crate::options::{pick_effort, pick_mode, pick_model};
+use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
 
-pub const COMMANDS: [(&str, &str); 12] = [
+pub const COMMANDS: [(&str, &str); 13] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
     ("/effort", "choose how much the model thinks"),
     ("/context", "see what fills the context; edit opens it"),
+    ("/history", "read everything that happened in the session"),
     ("/copy", "copy the last answer"),
     ("/workspace", "choose which folders can be changed"),
     ("/sandbox", "choose what commands may do"),
@@ -34,6 +35,9 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "show commands and keys"),
     ("/quit", "leave; emptiness -c comes back"),
 ];
+
+/// How many messages are printed again when a session is taken up.
+pub const REPLAYED: usize = 50;
 
 /// What people type out of habit.
 pub const ALIASES: [(&str, &str); 3] = [("/exit", "/quit"), ("/clear", "/new"), ("/permissions", "/sandbox")];
@@ -51,6 +55,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/effort" => change_effort(ui, host, rest),
         "/context" if rest == "edit" => edit_context(ui, host)?,
         "/context" => show_context(ui, host),
+        "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
         "/workspace" => change_workspace(ui, host, rest),
         "/sandbox" => change_sandbox(ui, host, rest),
@@ -169,7 +174,7 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
     if let Some(chosen) = past.iter().find(|p| name(&p.session) == id) {
         host.open_session(chosen.session.clone())?;
         ui.app.sync(&host.agent);
-        ui.app.replay(host.agent.transcript().items());
+        ui.app.replay(&host.agent.history(), REPLAYED);
         return Ok(());
     }
     if past.is_empty() || !id.is_empty() {
@@ -297,33 +302,37 @@ fn describe_sandbox(host: &Host) -> String {
     }
 }
 
-/// What takes the space: the largest messages, and the file they are in.
+/// What takes the space: how much of each kind, the largest pieces, and how much of it came from the cache.
 fn show_context(ui: &mut Ui, host: &Host) {
     let transcript = host.agent.transcript();
-    let items = transcript.items();
-    let total: usize = items.iter().map(|m| m.get().len()).sum();
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(items[i].get().len()));
-    let mut lines = vec![
-        Line::of("■ CONTEXT", Ink::Full).with(format!("  {} MESSAGES", items.len()), Ink::Dim),
-        Line::of(format!("  {}", transcript.path().display()), Ink::Dim),
-    ];
-    for i in order.into_iter().take(8) {
-        let share = items[i].get().len() * 100 / total.max(1);
-        let v: Value = serde_json::from_str(items[i].get()).unwrap_or_default();
-        let blocks = v["content"].as_array().cloned().unwrap_or_default();
-        let block = blocks.iter().find(|b| b["type"] != "thinking").cloned().unwrap_or_default();
-        let preview = [&block["text"], &block["content"], &block["input"]["command"], &v["content"]];
-        let preview = preview.iter().find_map(|p| p.as_str()).unwrap_or_default();
-        let preview: String = preview.split_whitespace().take(30).collect::<Vec<_>>().join(" ");
-        let kind = if block["type"] == "tool_result" { "output".into() } else { role(&items[i]) };
-        lines.push(
-            Line::of(format!("  {share:>3}%  "), Ink::Full)
-                .with(format!("{:<11}", kind.to_uppercase()), Ink::Mute)
-                .with(preview, Ink::Dim),
-        );
-    }
     let m = host.agent.meter();
+    let mut parts: Vec<Part> = transcript.items().iter().flat_map(|item| transcript::parts(item)).collect();
+    let total = parts.iter().map(|p| p.size).sum::<usize>().max(1);
+    let row = |size: usize, kind: &str, text: &str| {
+        let share = Line::of(format!("  {:>3}%  ", size * 100 / total), Ink::Full);
+        share.with(format!("{:<11}", kind.to_uppercase()), Ink::Mute).with(text, Ink::Dim)
+    };
+    let size = format!("  {} / {} TOKENS, {} MESSAGES", short(m.context), short(m.window), transcript.items().len());
+    let mut lines = vec![
+        Line::of("■ CONTEXT", Ink::Full).with(size, Ink::Dim),
+        Line::of(format!("  {}", tilde(transcript.path())), Ink::Dim),
+    ];
+    let mut kinds: Vec<(&str, usize, usize)> = Vec::new();
+    for part in &parts {
+        match kinds.iter_mut().find(|k| k.0 == part.kind) {
+            Some(kind) => (kind.1, kind.2) = (kind.1 + part.size, kind.2 + 1),
+            None => kinds.push((part.kind, part.size, 1)),
+        }
+    }
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+    for (kind, size, count) in kinds {
+        let tokens = m.context as usize * size / total;
+        lines.push(row(size, kind, &format!("{count} of them, about {} tokens", short(tokens as u64))));
+    }
+    parts.sort_by_key(|p| std::cmp::Reverse(p.size));
+    lines.extend([Line::new(), Line::of("  THE LARGEST", Ink::Mute)]);
+    lines.extend(parts.iter().take(6).map(|p| row(p.size, p.kind, &p.text)));
+    lines.push(Line::new());
     for (label, usage) in [("LAST ROUND", m.last), ("SESSION", m.usage)] {
         if let Some(rate) = usage.hit_rate() {
             let parts = [(usage.cache_read, "read"), (usage.cache_write, "written"), (usage.input, "not cached")];
@@ -338,6 +347,25 @@ fn show_context(ui: &mut Ui, host: &Host) {
     }
     let width = terminal::size().map_or(80, |s| s.0 as usize);
     ui.app.print(lines.into_iter().map(|l| l.cut(width)));
+}
+
+/// The whole session in the person's pager, with nothing folded.
+fn show_history(ui: &mut Ui, host: &Host) -> io::Result<()> {
+    let records = host.agent.history();
+    if records.is_empty() {
+        ui.app.notice("history", "Nothing has been said yet.");
+        return Ok(());
+    }
+    let width = terminal::size()?.0 as usize;
+    let screen = Screen::new(Vec::new(), ui.app.screen.theme, width);
+    let mut app = App::new(screen, (width, 0), &host.agent);
+    app.unfolded = Unfolded { thoughts: true, commands: true };
+    app.replay(&records, usize::MAX);
+    let text = app.into_text();
+    if let Err(e) = ui.release(|| editor::page(&host.agent, &text))? {
+        ui.app.notice("history", &e.to_string());
+    }
+    Ok(())
 }
 
 fn edit_context(ui: &mut Ui, host: &Host) -> io::Result<()> {

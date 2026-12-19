@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use super::entry::Entry;
 use super::keys::KEYS;
 use super::suggest::Suggest;
 use super::{App, Block, MAX_LIST_ROWS, Opening};
@@ -37,9 +38,17 @@ impl<W: Write> App<W> {
                 self.put(settled);
             }
         }
-        let done: Vec<Line> = self.pending.iter().flat_map(|e| e.lines(self.unfolded, self.width)).collect();
-        self.printed_rows += done.len();
-        self.printed.append(&mut self.pending);
+        let mut done = Vec::new();
+        for entry in self.pending.drain(..) {
+            if matches!(entry, Entry::Turn) {
+                self.printed.clear();
+                self.printed_rows = 0;
+            }
+            let lines = entry.lines(self.unfolded, self.width);
+            self.printed_rows += lines.len();
+            done.extend(lines);
+            self.printed.push(entry);
+        }
         self.update_suggestions();
         let (bottom, (mut row, mut column)) = self.bottom();
         let room = self.height.saturating_sub(bottom.len() + 1);

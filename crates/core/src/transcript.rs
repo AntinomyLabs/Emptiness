@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,10 @@ type Sha = [u8; 32];
 
 /// What one image is worth in the estimate after an edit. Its base64 says nothing about its tokens.
 const IMAGE_TOKENS: usize = 1500;
+/// About as many characters as there are in a token.
+const TOKEN_CHARS: usize = 3;
+/// An edit that takes out more than this many blocks is not described in full.
+const MAX_REMOVED: usize = 50;
 
 pub struct Transcript {
     path: PathBuf,
@@ -34,7 +39,7 @@ pub struct Transcript {
     since_good: Vec<Raw>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edit {
     pub messages_before: usize,
     pub messages_after: usize,
@@ -42,6 +47,18 @@ pub struct Edit {
     pub tokens_after: usize,
     /// Thinking blocks that the edit made invalid and that were taken out.
     pub thinking_dropped: usize,
+    /// What is gone or was rewritten, each in a few words.
+    #[serde(default)]
+    pub removed: Vec<String>,
+}
+
+/// A block of a message: what it is, how it begins, and how much room it takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub kind: &'static str,
+    pub text: String,
+    /// In characters, with an image at what its tokens are worth.
+    pub size: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -226,7 +243,7 @@ impl Transcript {
         let before = old.len();
         let (old_text, old_images) = weigh(old);
         let (new_text, new_images) = weigh(&items);
-        self.record(&old[first..], &items[first..])?;
+        let removed = self.record(&old[first..], &items[first..])?;
 
         let after = items.len();
         self.pending = true;
@@ -257,6 +274,7 @@ impl Transcript {
             tokens_before: tokens,
             tokens_after: tokens_after + new_images * IMAGE_TOKENS,
             thinking_dropped,
+            removed,
         }))
     }
 
@@ -303,14 +321,18 @@ impl Transcript {
         }
     }
 
-    fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<()> {
+    /// Keeps what an edit removed, and says what it was.
+    fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<Vec<String>> {
         let gone: Vec<&Raw> = old.iter().filter(|o| !new.iter().any(|n| same(o, n))).collect();
         if gone.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let described = gone.iter().flat_map(|m| parts(m)).filter(|p| p.kind != "thinking");
+        let described = described.take(MAX_REMOVED).map(|p| format!("{}: {}", p.kind, p.text)).collect();
         let mut file = fs::OpenOptions::new().create(true).append(true).open(&self.removed)?;
         serde_json::to_writer(&mut file, &gone)?;
-        file.write_all(b"\n")
+        file.write_all(b"\n")?;
+        Ok(described)
     }
 }
 
@@ -349,6 +371,38 @@ pub fn text_of(m: &RawValue) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// What a message consists of.
+pub fn parts(m: &RawValue) -> Vec<Part> {
+    let v: Value = serde_json::from_str(m.get()).unwrap_or_default();
+    let role = role(m);
+    let blocks = match &v["content"] {
+        Value::Array(blocks) => blocks.clone(),
+        text => vec![json!({"type": "text", "text": text})],
+    };
+    let part = |b: &Value| {
+        let field = |name: &str| b[name].as_str().unwrap_or_default();
+        let (kind, text) = match field("type") {
+            "thinking" | "redacted_thinking" => ("thinking", field("thinking").to_string()),
+            "tool_use" => {
+                let input = |name: &str| b["input"][name].as_str().filter(|t| !t.trim().is_empty());
+                ("command", input("description").or(input("command")).unwrap_or_default().to_string())
+            }
+            "tool_result" => ("output", field("content").to_string()),
+            "image" => ("image", String::new()),
+            // What the model wrote beside an image.
+            _ if blocks.iter().any(|b| b["type"] == "image") => ("image", field("text").to_string()),
+            _ if role == "assistant" => ("answer", field("text").to_string()),
+            _ if role == "system" || field("text").starts_with("[harness]") => ("harness", field("text").to_string()),
+            _ => ("message", field("text").rsplit("</environment>").next().unwrap_or_default().to_string()),
+        };
+        let (mut size, mut images) = (0, 0);
+        weigh_value(b, &mut size, &mut images);
+        let text: String = text.split_whitespace().take(40).collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        Part { kind, text, size: size + images * IMAGE_TOKENS * TOKEN_CHARS }
+    };
+    blocks.iter().map(part).collect()
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<Raw>, String> {
@@ -412,23 +466,24 @@ fn same(a: &RawValue, b: &RawValue) -> bool {
 
 /// (characters without image data, images) of some messages.
 fn weigh(items: &[Raw]) -> (usize, usize) {
-    fn walk(v: &Value, sum: &mut (usize, usize)) {
-        match v {
-            Value::Object(_) if v["type"] == "image" => sum.1 += 1,
-            Value::Object(m) => m.iter().for_each(|(k, v)| {
-                sum.0 += k.len();
-                walk(v, sum);
-            }),
-            Value::Array(a) => a.iter().for_each(|v| walk(v, sum)),
-            Value::String(s) => sum.0 += s.chars().count(),
-            _ => sum.0 += 4,
-        }
-    }
-    let mut sum = (0, 0);
+    let (mut size, mut images) = (0, 0);
     for item in items {
-        walk(&serde_json::from_str(item.get()).unwrap_or_default(), &mut sum);
+        weigh_value(&serde_json::from_str(item.get()).unwrap_or_default(), &mut size, &mut images);
     }
-    sum
+    (size, images)
+}
+
+fn weigh_value(v: &Value, size: &mut usize, images: &mut usize) {
+    match v {
+        Value::Object(_) if v["type"] == "image" => *images += 1,
+        Value::Object(m) => m.iter().for_each(|(k, v)| {
+            *size += k.len();
+            weigh_value(v, size, images);
+        }),
+        Value::Array(a) => a.iter().for_each(|v| weigh_value(v, size, images)),
+        Value::String(s) => *size += s.chars().count(),
+        _ => *size += 4,
+    }
 }
 
 fn hash_file(path: &Path) -> io::Result<Sha> {
@@ -638,7 +693,9 @@ mod tests {
     fn what_an_edit_removed_is_recorded_outside_the_session() {
         let mut t = three_rounds("removed");
         edit(&t, |m| m.truncate(3));
-        t.adopt_edit(1000, Thinking::Signed).unwrap();
+        let Adopted::Edited(e) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
+        assert_eq!((e.removed.len(), e.removed[0].as_str()), (2, "command: ls"));
+        assert!(e.removed[1].starts_with("output: output output") && e.removed[1].len() < 250);
         let log = fs::read_to_string(&t.removed).unwrap();
         assert!(log.contains("\"b\"") && !log.contains("\"a\""));
     }

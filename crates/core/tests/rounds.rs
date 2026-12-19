@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Sandbox, Session};
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Record, Sandbox, Session};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -110,10 +110,18 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     // What the command wrote is reported to the person, the edit of the context is not.
     let changed: Vec<_> = seen
         .into_iter()
-        .filter_map(|e| if let Event::Finished { changes, .. } = e { Some(changes) } else { None })
+        .filter_map(|e| if let Event::Finished(done) = e { Some(done.changes) } else { None })
         .collect();
     assert_eq!((changed.len(), changed[0].len(), changed[1].len()), (2, 1, 0));
-    assert_eq!((&changed[0][0].before, changed[0][0].after.as_deref()), (&None, Some("hello\n")));
+    assert_eq!(changed[0][0].patch, "@@ -0,0 +1 @@\n+hello\n");
+    // The journal has all of it, in order, and says what the model took out of its context.
+    let history = r.agent.history();
+    let kinds: Vec<_> = history.iter().map(|r| serde_json::to_value(r).unwrap()["kind"].clone()).collect();
+    let round = ["round", "command"];
+    let expected = [&["message"][..], &round, &["update"], &round, &["edited", "answer", "round"]].concat();
+    assert_eq!(kinds, expected);
+    let Record::Edited { edit, .. } = &history[6] else { panic!("{history:#?}") };
+    assert!(edit.removed[0].starts_with("output: 1 2 3"), "{edit:?}");
 }
 
 #[tokio::test]

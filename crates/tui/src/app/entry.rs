@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+use emptiness_core::Finished;
+
 use crate::diff::Diff;
-use crate::format::{indented, seconds};
+use crate::format::{indented, seconds, tenths};
 use crate::highlight;
-use crate::line::{Ink, Line};
+use crate::line::{Ink, Line, Style};
 use crate::settings;
 
 /// How many rows of changes are shown under a command that is folded.
@@ -33,7 +35,11 @@ impl Unfolded {
 }
 
 pub(super) enum Entry {
+    /// The person said something new. What was printed before stays as it is from here on.
+    Turn,
     Lines(Vec<Line>),
+    /// Lines that are only seen when commands are shown whole.
+    Details(Vec<Line>),
     /// Seen only unfolded.
     Thought {
         text: String,
@@ -42,17 +48,7 @@ pub(super) enum Entry {
     },
     /// Stands for the thoughts before an answer while they are folded.
     FoldedThoughts(Duration),
-    Command(Command),
-}
-
-pub(super) struct Command {
-    pub(super) text: String,
-    pub(super) description: String,
-    /// How it ended.
-    pub(super) right: Line,
-    /// The end of its output, when it failed.
-    pub(super) last: Vec<String>,
-    pub(super) diffs: Vec<Diff>,
+    Command(Finished, Vec<Diff>),
 }
 
 impl Entry {
@@ -69,8 +65,9 @@ impl Entry {
             Self::FoldedThoughts(took) if !unfolded.thoughts => {
                 vec![Line::new(), thought_head(*took).and_right(Line::of("(CTRL+T) SHOW", Ink::Dim), width)]
             }
-            Self::Thought { .. } | Self::FoldedThoughts(_) => Vec::new(),
-            Self::Command(command) => command.lines(unfolded.commands, width),
+            Self::Details(lines) if unfolded.commands => lines.clone(),
+            Self::Turn | Self::Details(_) | Self::Thought { .. } | Self::FoldedThoughts(_) => Vec::new(),
+            Self::Command(done, diffs) => command_lines(done, diffs, unfolded.commands, width),
         }
     }
 }
@@ -81,23 +78,24 @@ fn thought_head(took: Duration) -> Line {
     Line::of("○ THOUGHT", Ink::Mute).with(time, Ink::Dim)
 }
 
-impl Command {
-    fn lines(&self, whole: bool, width: usize) -> Vec<Line> {
-        let mut lines = if whole {
-            whole_command(&self.text, &self.description, self.right.clone(), width)
-        } else {
-            command_head(&self.text, &self.description, self.right.clone(), width)
-        };
-        lines.extend(self.last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
-        let mut changes: Vec<Line> = self.diffs.iter().flat_map(|d| d.lines(width)).collect();
-        if !whole && changes.len() > CHANGED_ROWS + 1 {
-            let more = format!("  +{} LINES", changes.len() - CHANGED_ROWS);
-            changes.truncate(CHANGED_ROWS);
-            changes.push(Line::of(more, Ink::Dim).and_right(Line::of("(CTRL+O) SHOW", Ink::Dim), width));
-        }
-        lines.extend(changes);
-        lines
+fn command_lines(done: &Finished, diffs: &[Diff], whole: bool, width: usize) -> Vec<Line> {
+    let mut right = Line::new();
+    if !done.result.is_empty() {
+        let style = if done.ok { Ink::Dim.into() } else { Style { bold: true, ..Style::default() } };
+        let took = tenths(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
+        right = Line::of(done.result.to_uppercase(), style).with(format!("  {took}"), Ink::Dim);
     }
+    let head = if whole { whole_command } else { command_head };
+    let mut lines = head(&done.command, &done.description, right, width);
+    lines.extend(done.last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
+    let mut changes: Vec<Line> = diffs.iter().flat_map(|d| d.lines(width)).collect();
+    if !whole && changes.len() > CHANGED_ROWS + 1 {
+        let more = format!("  +{} LINES", changes.len() - CHANGED_ROWS);
+        changes.truncate(CHANGED_ROWS);
+        changes.push(Line::of(more, Ink::Dim).and_right(Line::of("(CTRL+O) SHOW", Ink::Dim), width));
+    }
+    lines.extend(changes);
+    lines
 }
 
 /// What a command is for, then the beginning of the command itself: it runs without asking, so it is always there to

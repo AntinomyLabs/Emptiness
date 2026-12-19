@@ -1,7 +1,7 @@
 //! Where a session lives, and what its first message says about the place it runs in.
 //!
 //! ~/.emptiness/sessions/<id>/   transcript.json, outputs/, .state/
-//! ~/.emptiness/trace/<id>/      what context edits removed; the model is not told about it
+//! ~/.emptiness/trace/<id>/      the journal, and what context edits removed; the model is not told about it
 
 use std::fs;
 use std::io;

@@ -15,8 +15,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
-use crate::changes::Change;
-use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage};
+use crate::journal::{self, Finished, Journal, Record};
+use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, Transcript, message, said};
@@ -59,14 +59,7 @@ pub enum Event {
         description: String,
         output: PathBuf,
     },
-    Finished {
-        label: String,
-        ok: bool,
-        took: Duration,
-        last: Vec<String>,
-        /// In the files it names.
-        changes: Vec<Change>,
-    },
+    Finished(Finished),
     /// The model changed its context. `by_person` when it was edited between turns.
     Edited {
         edit: Edit,
@@ -108,6 +101,7 @@ pub struct Agent {
     allowed: HashSet<String>,
     accounts: Accounts,
     transcript: Transcript,
+    journal: Journal,
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
@@ -125,10 +119,13 @@ impl Agent {
         events: UnboundedSender<Event>,
     ) -> io::Result<Self> {
         let transcript = Transcript::open(&session.dir, &session.trace)?;
+        let meta = session.load();
+        let wrote = models().into_iter().find(|m| m.provider == meta.provider).unwrap_or(model);
+        let journal = Journal::open(&session.trace, transcript.items(), wrote.thinking)?;
         Ok(Self {
             model,
             effort: effort.to_string(),
-            meta: session.load(),
+            meta,
             session,
             cancel: Cancel::new(),
             inbox: Inbox::default(),
@@ -138,6 +135,7 @@ impl Agent {
             allowed: HashSet::new(),
             accounts,
             transcript,
+            journal,
             ends: Vec::new(),
             cache_entry: None,
             notes: Vec::new(),
@@ -163,8 +161,18 @@ impl Agent {
         }
     }
 
+    /// Everything that has happened, what the model has removed from its context included.
+    pub fn history(&self) -> Vec<Record> {
+        self.journal.read()
+    }
+
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    /// A journal that cannot be written is no reason to stop.
+    fn log(&self, record: Record) {
+        let _ = self.journal.add(&record);
     }
 
     /// One turn: the person's message, then rounds until the model replies without a command.
@@ -176,6 +184,7 @@ impl Agent {
             self.transcript.hand_over();
             self.meta.provider = self.model.provider.into();
         }
+        self.log(Record::Message { text: text.into() });
         let limits = self.sandbox.describe();
         if self.meta.title.is_empty() {
             self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
@@ -195,6 +204,11 @@ impl Agent {
         self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
         self.session.save(&self.meta)?;
+        match &end {
+            Ok(End::Interrupted) => self.log(Record::Interrupted),
+            Ok(End::Stopped(why)) => self.log(Record::Stopped { why: why.clone() }),
+            _ => {}
+        }
         end
     }
 
@@ -243,6 +257,7 @@ impl Agent {
             let waiting: Vec<String> = self.inbox.lock().unwrap().drain(..).collect();
             for text in waiting {
                 self.transcript.push_user(&text);
+                self.log(Record::Message { text: text.clone() });
                 self.emit(Event::Delivered(text));
             }
             let seconds = before + started.elapsed().as_secs_f64();
@@ -294,6 +309,7 @@ impl Agent {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
                 self.notes.push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
+                self.log(Record::EditRefused { why: why.clone() });
                 self.emit(Event::EditRefused(why));
             }
             Adopted::Edited(edit) => {
@@ -304,6 +320,7 @@ impl Agent {
                     edit.messages_after,
                     grouped(self.meta.context)
                 ));
+                self.log(Record::Edited { edit: edit.clone(), by_person });
                 self.emit(Event::Edited { edit, by_person });
                 self.emit(Event::Meter(self.meter()));
             }
@@ -317,7 +334,10 @@ impl Agent {
         m.context = u.context();
         m.usage.add(u);
         m.last = *u;
-        m.cost += self.model.cost(u);
+        let cost = self.model.cost(u);
+        m.cost += cost;
+        let round = m.round;
+        self.log(Record::Round { round, usage: *u, cost });
         self.emit(Event::Meter(self.meter()));
     }
 
@@ -358,8 +378,8 @@ impl Agent {
 
     /// Sends the context once. `None` when the person stopped it; what they could read until then is kept.
     async fn send(&mut self) -> Option<Result<Reply, Failure>> {
-        let (sent, read_at) = (self.transcript.items().len(), SystemTime::now());
-        let mut heard = String::new();
+        let (sent, read_at, started) = (self.transcript.items().len(), SystemTime::now(), Instant::now());
+        let (mut heard, mut thought_for) = (String::new(), Duration::ZERO);
         let mut on = |delta: Delta| {
             let _ = self.events.send(match delta {
                 Delta::Text(t) => {
@@ -367,7 +387,10 @@ impl Agent {
                     Event::Text(t)
                 }
                 Delta::Update(t) => Event::Update(t),
-                Delta::Thought(t) => Event::Thought(t),
+                Delta::Thought(t) => {
+                    thought_for = started.elapsed();
+                    Event::Thought(t)
+                }
                 Delta::Command(t) => Event::Writing(t),
             });
         };
@@ -396,11 +419,15 @@ impl Agent {
                 if self.ends.len() > 3 {
                     self.ends.remove(0);
                 }
+                let (thinking, seconds) = (self.model.thinking, thought_for.as_secs_f64());
+                let records = reply.message.iter().flat_map(|m| journal::of_reply(m, thinking, seconds));
+                records.for_each(|record| self.log(record));
             }
             Some(Err(_)) => {}
             None => {
                 if !heard.trim().is_empty() {
                     self.transcript.push(said(heard.trim_end()));
+                    self.log(Record::Answer { text: heard });
                 }
                 self.notes.push("[harness] the person interrupted you.".into());
             }
@@ -419,6 +446,7 @@ impl Agent {
         ));
         self.flush_notes();
         self.transcript.save()?;
+        self.log(Record::EditRefused { why: failure.text.clone() });
         self.emit(Event::EditRefused(failure.text.clone()));
         Ok(true)
     }

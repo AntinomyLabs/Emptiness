@@ -8,7 +8,7 @@ use crate::theme::Theme;
 
 pub struct Screen<W: Write> {
     pub out: W,
-    theme: Theme,
+    pub theme: Theme,
     width: usize,
     live: Vec<Line>,
     /// The row of `live` the terminal's cursor is in.
@@ -87,6 +87,16 @@ impl<W: Write> Screen<W> {
             (self.live, self.row, self.width) = (Vec::new(), 0, width);
         }
         Ok(())
+    }
+
+    /// Lines as they would be printed.
+    pub fn text(&mut self, lines: &[Line]) -> Vec<u8> {
+        self.buf.clear();
+        for line in lines {
+            self.paint(line);
+            self.buf.push(b'\n');
+        }
+        std::mem::take(&mut self.buf)
     }
 
     /// Empties the window. What has been printed stays above it, where the terminal keeps such things.

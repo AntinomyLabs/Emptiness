@@ -1,0 +1,215 @@
+//! What happened in a session, in order: one JSON object per line, only ever added to.
+//!
+//! The context cannot tell. It belongs to the model, which takes out what it no longer needs. The journal lies where
+//! commands cannot write, and the model is not told about it.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::changes::Change;
+use crate::provider::{Thinking, Usage};
+use crate::transcript::{Edit, Raw, role};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Record {
+    /// What the person said.
+    Message {
+        text: String,
+    },
+    Thought {
+        text: String,
+        seconds: f64,
+    },
+    /// What the model said between commands.
+    Update {
+        text: String,
+    },
+    Answer {
+        text: String,
+    },
+    Command(Finished),
+    Edited {
+        edit: Edit,
+        by_person: bool,
+    },
+    EditRefused {
+        why: String,
+    },
+    /// A request was answered.
+    Round {
+        round: u64,
+        usage: Usage,
+        cost: f64,
+    },
+    Interrupted,
+    Stopped {
+        why: String,
+    },
+}
+
+/// A command that is over.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Finished {
+    pub command: String,
+    pub description: String,
+    /// How it ended, such as `exit 0`. Empty when that is not known.
+    pub result: String,
+    pub ok: bool,
+    pub seconds: f64,
+    /// The end of its output, when it failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last: Vec<String>,
+    /// In the files it names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
+    /// The file with everything it printed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<PathBuf>,
+}
+
+pub struct Journal {
+    file: PathBuf,
+}
+
+impl Journal {
+    /// A session from before there were journals gets one from what is left in its context, where its thinking is of
+    /// this kind.
+    pub fn open(trace: &Path, items: &[Raw], thinking: Thinking) -> io::Result<Self> {
+        let journal = Self { file: trace.join("journal.jsonl") };
+        if !journal.file.exists() {
+            from_context(items, thinking).iter().try_for_each(|record| journal.add(record))?;
+        }
+        Ok(journal)
+    }
+
+    pub fn add(&self, record: &Record) -> io::Result<()> {
+        let mut line = serde_json::to_value(record)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        line["at"] = now.into();
+        File::options().create(true).append(true).open(&self.file)?.write_all(format!("{line}\n").as_bytes())
+    }
+
+    /// Everything that can be read. A line that was cut off by a crash is left out.
+    pub fn read(&self) -> Vec<Record> {
+        let text = fs::read(&self.file).unwrap_or_default();
+        text.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+    }
+}
+
+/// The thoughts and the words of one reply.
+pub fn of_reply(message: &Raw, thinking: Thinking, seconds: f64) -> Vec<Record> {
+    let v: Value = serde_json::from_str(message.get()).unwrap_or_default();
+    let record = |block: &Value| {
+        let text = |field: &str| block[field].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string);
+        match block["type"].as_str()? {
+            "thinking" => Some(match (text("thinking")?, thinking) {
+                (text, Thinking::Plain) => Record::Thought { text, seconds },
+                (text, Thinking::Signed) => Record::Update { text },
+            }),
+            "text" => Some(Record::Answer { text: text("text")? }),
+            _ => None,
+        }
+    };
+    v["content"].as_array().into_iter().flatten().filter_map(record).collect()
+}
+
+fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
+    let values: Vec<Value> = items.iter().map(|m| serde_json::from_str(m.get()).unwrap_or_default()).collect();
+    let blocks = |v: &Value| v["content"].as_array().cloned().unwrap_or_default();
+    let mut records = Vec::new();
+    for (i, (item, v)) in items.iter().zip(&values).enumerate() {
+        if role(item) == "assistant" {
+            records.extend(of_reply(item, thinking, 0.0));
+            let results = values.get(i + 1).map(blocks).unwrap_or_default();
+            for call in blocks(v).iter().filter(|b| b["type"] == "tool_use") {
+                let result = results.iter().find(|r| r["tool_use_id"] == call["id"]);
+                let text = result.and_then(|r| r["content"].as_str()).unwrap_or_default();
+                records.push(Record::Command(command_from(&call["input"], text)));
+            }
+        } else if role(item) == "user" {
+            let blocks = blocks(v);
+            let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str());
+            let text = text.collect::<Vec<_>>().join("\n");
+            let text = text.rsplit_once("</environment>").map_or(text.as_str(), |t| t.1).trim();
+            // An image is something the model put there to look at.
+            let by_person = !text.starts_with("[harness]") && blocks.iter().all(|b| b["type"] == "text");
+            if by_person && !text.is_empty() {
+                records.push(Record::Message { text: text.into() });
+            }
+        }
+    }
+    records
+}
+
+fn command_from(input: &Value, output: &str) -> Finished {
+    let field = |name: &str| input[name].as_str().unwrap_or_default().to_string();
+    let mut done = Finished { command: field("command"), description: field("description"), ..Finished::default() };
+    // The output says it, as `[exit 0, 1.2s]`.
+    let end = output.rsplit('[').next().and_then(|e| e.trim_end().strip_suffix("s]")).and_then(|e| e.split_once(", "));
+    if let Some((result, seconds)) = end.filter(|(result, _)| result.starts_with("exit ")) {
+        (done.ok, done.result, done.seconds) = (result == "exit 0", result.into(), seconds.parse().unwrap_or_default());
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::changes::Kind;
+    use crate::transcript::message;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("emptiness-journal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn what_is_written_can_be_read_again() {
+        let dir = dir("read");
+        let change = Change { path: "a.rs".into(), kind: Kind::Created, patch: "@@ -0,0 +1 @@\n+x\n".into() };
+        let records = [
+            Record::Message { text: "two\nlines".into() },
+            Record::Command(Finished { command: "ls".into(), changes: vec![change], ..Finished::default() }),
+            Record::Round { round: 1, usage: Usage::default(), cost: 0.1 },
+            Record::Interrupted,
+        ];
+        let journal = Journal::open(&dir, &[], Thinking::Plain).unwrap();
+        records.iter().for_each(|r| journal.add(r).unwrap());
+        // A crash in the middle of a line, and a kind a later version may add.
+        let mut file = File::options().append(true).open(dir.join("journal.jsonl")).unwrap();
+        file.write_all(b"{\"kind\": \"unheard of\"}\n{\"kind\": \"mess").unwrap();
+        assert_eq!(Journal::open(&dir, &[], Thinking::Plain).unwrap().read(), records);
+    }
+
+    #[test]
+    fn an_older_session_gets_a_journal_from_its_context() {
+        let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": "ls"}});
+        let items = [
+            message("user", json!([{"type": "text", "text": "<environment>\n</environment>\n\nfix it"}])),
+            message("assistant", json!([{"type": "thinking", "thinking": "Hm.", "signature": "s"}, call("a")])),
+            message("user", json!([{"type": "tool_result", "tool_use_id": "a", "content": "x\n[exit 1, 2.5s]"}])),
+            message("user", json!([{"type": "text", "text": "[harness] round 1"}])),
+            message("user", json!([{"type": "text", "text": "the page"}, {"type": "image"}])),
+            message("assistant", json!([{"type": "text", "text": "Done."}])),
+        ];
+        let command = Finished { command: "ls".into(), result: "exit 1".into(), seconds: 2.5, ..Finished::default() };
+        let expected = [
+            Record::Message { text: "fix it".into() },
+            Record::Thought { text: "Hm.".into(), seconds: 0.0 },
+            Record::Command(command),
+            Record::Answer { text: "Done.".into() },
+        ];
+        assert_eq!(Journal::open(&dir("old"), &items, Thinking::Plain).unwrap().read(), expected);
+    }
+}

@@ -1,5 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers};
-use emptiness_core::Question;
+use emptiness_core::changes::{Change, Kind};
+use emptiness_core::{Finished, Question, Record};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -47,15 +48,19 @@ impl Rig {
     fn command(&mut self, ok: bool, last: &[&str]) {
         let (command, description) = ("cargo test\necho done".to_string(), "Run the tests".to_string());
         self.app.handle_event(Event::Started { command, description, output: "/nonexistent".into() });
-        let label = if ok { "exit 0" } else { "exit 101" }.to_string();
         let last = last.iter().map(|l| l.to_string()).collect();
-        self.app.handle_event(Event::Finished {
-            label,
-            ok,
-            took: Duration::from_millis(1234),
-            last,
-            changes: Vec::new(),
-        });
+        self.app.handle_event(Event::Finished(Finished { last, ..finished(ok) }));
+    }
+}
+
+fn finished(ok: bool) -> Finished {
+    Finished {
+        command: "cargo test\necho done".into(),
+        description: "Run the tests".into(),
+        result: if ok { "exit 0" } else { "exit 101" }.into(),
+        ok,
+        seconds: 1.234,
+        ..Finished::default()
     }
 }
 
@@ -88,6 +93,7 @@ fn a_turn_from_start_to_end() {
         tokens_before: 48_200,
         tokens_after: 12_100,
         thinking_dropped: 2,
+        removed: vec!["output: 1 2 3".into()],
     };
     r.app.handle_event(Event::Edited { edit, by_person: false });
     r.app.handle_event(Event::Text("All **green**.\n\nSecond".into()));
@@ -207,7 +213,7 @@ fn commands_are_chosen_with_the_arrow_keys() {
 fn a_long_menu_scrolls_on_a_small_screen() {
     let mut r = rig("small", 12, 40);
     r.write("/");
-    for _ in 0..11 {
+    for _ in 1..COMMANDS.len() {
         r.press(KeyCode::Down);
         assert!(r.shown().len() <= 12);
     }
@@ -563,10 +569,10 @@ fn a_command_is_shown_while_it_is_written_and_then_what_it_changed() {
     assert_eq!(shown[at + 1..at + 9], ["5", "6", "7", "8", "9", "10", "11", "12"].map(|n| format!("  {n}")));
 
     let (description, output) = ("Write it".to_string(), "/nonexistent".into());
-    r.app.handle_event(Event::Started { command, description, output });
-    let change = emptiness_core::Change { path: "n.txt".into(), before: None, after: Some(text) };
-    let (label, took, last, changes) = ("exit 0".into(), Duration::ZERO, Vec::new(), vec![change]);
-    r.app.handle_event(Event::Finished { label, ok: true, took, last, changes });
+    r.app.handle_event(Event::Started { command: command.clone(), description, output });
+    let patch = format!("@@ -0,0 +1,20 @@\n{}", text.lines().map(|l| format!("+{l}\n")).collect::<String>());
+    let changes = vec![Change { path: "n.txt".into(), kind: Kind::Created, patch }];
+    r.app.handle_event(Event::Finished(Finished { command, changes, ..finished(true) }));
     r.app.end_turn(End::Done);
     let shown = r.shown();
     let at = shown.iter().position(|l| l.starts_with("  cat > n.txt")).unwrap();
@@ -577,4 +583,59 @@ fn a_command_is_shown_while_it_is_written_and_then_what_it_changed() {
     let shown = r.shown();
     assert!(shown.contains(&"  EOF".into()) && shown.contains(&"   20 + 20".into()), "{shown:#?}");
     assert!(!shown.iter().any(|l| l.contains("LINES")));
+}
+
+#[test]
+fn a_session_that_is_taken_up_again_looks_as_it_did() {
+    let mut live = rig("live", 60, 60);
+    thinking_turn(&mut live);
+    let edit = Edit {
+        messages_before: 4,
+        messages_after: 2,
+        tokens_before: 9000,
+        tokens_after: 1000,
+        thinking_dropped: 0,
+        removed: vec!["output: a long one".into()],
+    };
+    live.app.begin_turn("go on");
+    live.command(false, &["it failed"]);
+    live.app.handle_event(Event::Edited { edit: edit.clone(), by_person: false });
+    live.app.end_turn(End::Stopped("no balance".into()));
+
+    let message = |text: &str| Record::Message { text: text.into() };
+    let thought = |text: &str| Record::Thought { text: text.into(), seconds: 0.1 };
+    let round = || Record::Round { round: 1, usage: Usage::default(), cost: 0.0 };
+    let records = [
+        message("fix it"),
+        thought("First the tests."),
+        round(),
+        Record::Command(finished(true)),
+        thought("Now\nthe code."),
+        round(),
+        Record::Command(finished(true)),
+        thought("It works."),
+        Record::Answer { text: "Done.".into() },
+        message("go on"),
+        Record::Command(Finished { last: vec!["it failed".into()], ..finished(false) }),
+        Record::Edited { edit, by_person: false },
+        Record::Stopped { why: "no balance".into() },
+    ];
+    let mut again = rig("again", 60, 60);
+    again.app.replay(&records, 50);
+    assert_eq!(again.shown(), live.shown());
+
+    let mut last = rig("last", 60, 60);
+    last.app.replay(&records, 1);
+    let shown = last.shown();
+    assert_eq!(shown[0], "○ 1 EARLIER MESSAGES   /history");
+    assert!(shown.iter().any(|l| l.ends_with("(02)")) && !shown.iter().any(|l| l.ends_with("(01)")));
+
+    // In the pager nothing is left out.
+    let mut pager = rig("pager", 60, 60);
+    pager.app.unfolded = Unfolded { thoughts: true, commands: true };
+    pager.app.replay(&records, usize::MAX);
+    let text = String::from_utf8(pager.app.into_text()).unwrap();
+    for part in ["the code.", "echo", "a long one", "round 1", "no balance"] {
+        assert!(text.contains(part), "{part}");
+    }
 }

@@ -59,6 +59,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/new`, `/resume` | Start a new session, or go back to an earlier one |
 | `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time |
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
+| `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
 | `/workspace` | Show, add or remove writable folders |
 | `/sandbox` | Choose what commands may do, and open or close the network |
@@ -128,11 +129,13 @@ The conversation is stored in a JSON file that the model can read and edit with 
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`.
 
+Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, and the tokens and cost of every round. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox cannot write to it.
+
 What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; messages that are only added, such as an image, leave the cache as it is. The status line shows the session's cache hit rate, and `/context` has the details. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
 
 The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
-Sessions are kept in `~/.emptiness/sessions`. They contain command output, which may include sensitive data.
+Sessions are kept in `~/.emptiness`. They contain command output and changed files, which may include sensitive data.
 
 ## Development
 
@@ -160,6 +163,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`crates/core`](crates/core/src) | The agent, without any interface |
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
+| [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |

@@ -3,12 +3,13 @@
 use std::io::Write;
 use std::time::Duration;
 
-use emptiness_core::transcript::{Raw, role, text_of};
-use serde_json::Value;
+use emptiness_core::transcript::Edit;
+use emptiness_core::{Finished, Record};
 
-use super::entry::{Command, Entry, Unfolded};
+use super::entry::{Entry, Unfolded};
 use super::{App, Block};
-use crate::format::indented;
+use crate::diff::Diff;
+use crate::format::{indented, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 
@@ -28,9 +29,11 @@ impl<W: Write> App<W> {
         }
     }
 
-    pub(super) fn print_command(&mut self, command: Command) {
+    pub(super) fn print_command(&mut self, mut done: Finished) {
+        self.end_stream();
         self.start_block(Block::Command);
-        self.pending.push(Entry::Command(command));
+        let diffs = std::mem::take(&mut done.changes).iter().map(|c| Diff::of(c, &self.cwd)).collect();
+        self.pending.push(Entry::Command(done, diffs));
     }
 
     /// Prints a thought that is over, before something of the kind `next`.
@@ -50,6 +53,12 @@ impl<W: Write> App<W> {
         {
             self.pending.push(Entry::FoldedThoughts(took));
         }
+    }
+
+    /// The person said something new: what is in the window stays as it is from now on.
+    pub(super) fn begin_message(&mut self) {
+        self.pending.push(Entry::Turn);
+        self.thought_for = None;
     }
 
     /// Folds or unfolds, in what was printed since the person's last message and in everything to come.
@@ -117,36 +126,81 @@ impl<W: Write> App<W> {
         }
     }
 
-    /// The last turns of a session that is taken up again.
-    pub fn replay(&mut self, items: &[Raw]) {
-        let said = |m: &Raw| {
-            let text = text_of(m);
-            let text = text.rsplit_once("</environment>").map_or(text.as_str(), |t| t.1).trim().to_string();
-            (role(m) == "user" && !text.is_empty() && !text.starts_with("[harness]")).then_some(text)
+    /// An edit of the context, and what it took out.
+    pub(super) fn print_edit(&mut self, edit: &Edit, by_person: bool) {
+        let (before, after) = (edit.tokens_before as f64, edit.tokens_after as f64);
+        let verb = match (by_person, after <= before) {
+            (true, _) => "EDITED BY YOU",
+            (_, true) => "EMPTIED",
+            _ => "REWRITTEN",
         };
-        let turns: Vec<usize> = (0..items.len()).filter(|&i| said(&items[i]).is_some()).collect();
-        let from = turns[turns.len().saturating_sub(3)..].first().copied().unwrap_or(0);
-        self.turns = turns.iter().filter(|&&i| i < from).count();
-        for item in &items[from..] {
-            if let Some(text) = said(item) {
-                self.print_user_message(&text);
-            } else if role(item) == "assistant" {
-                let v: Value = serde_json::from_str(item.get()).unwrap_or_default();
-                let blocks = || v["content"].as_array().into_iter().flatten();
-                let text = text_of(item);
-                let next = if text.trim().is_empty() { Block::Command } else { Block::Other };
-                for thought in blocks().filter_map(|b| b["thinking"].as_str()).filter(|t| !t.trim().is_empty()) {
-                    self.print_thought(thought.into(), Duration::ZERO, next);
+        let change = format!("{:+.0}%", (after - before) / before.max(1.0) * 100.0).replace('-', "−");
+        let line = Line::of(format!("○ {verb}  "), Style { bold: true, ..Style::default() })
+            .with(format!("{} → {}", short(before as u64), short(after as u64)), Ink::Full)
+            .with(format!("  {} → {} MESSAGES", edit.messages_before, edit.messages_after), Ink::Dim)
+            .and_right(Line::of(change, Ink::Full), self.width);
+        self.print([line]);
+        let width = self.width;
+        self.pending.push(Entry::Details(
+            edit.removed.iter().map(|r| Line::of(format!("  − {r}"), Ink::Mute).cut(width)).collect(),
+        ));
+    }
+
+    pub(super) fn print_refused_edit(&mut self, why: &str) {
+        let mut lines = vec![Line::of("○ CONTEXT KEPT", Ink::Full).with("  the edit could not be used", Ink::Mute)];
+        lines.extend(indented(why, Ink::Dim, self.width));
+        self.print(lines);
+    }
+
+    pub(super) fn print_stopped(&mut self, why: &str) {
+        let mut lines = vec![Line::of(" STOPPED ", Style { invert: true, ..Style::default() })];
+        lines.extend(why.lines().flat_map(|l| indented(l, Ink::Full, self.width)));
+        self.print(lines);
+    }
+
+    /// Prints what happened in a session, from its last `turns` messages on.
+    pub fn replay(&mut self, records: &[Record], turns: usize) {
+        let messages: Vec<usize> =
+            (0..records.len()).filter(|&i| matches!(records[i], Record::Message { .. })).collect();
+        let earlier = messages.len().saturating_sub(turns);
+        let from = if earlier > 0 { messages[earlier] } else { 0 };
+        if earlier > 0 {
+            self.print([Line::of(format!("○ {earlier} EARLIER MESSAGES"), Ink::Mute).with("   /history", Ink::Dim)]);
+        }
+        self.turns = earlier;
+        for (i, record) in records.iter().enumerate().skip(from) {
+            match record {
+                Record::Message { text } => {
+                    self.begin_message();
+                    self.print_user_message(text);
                 }
-                self.write_stream(&text, false);
-                self.end_stream();
-                for call in blocks().filter(|b| b["type"] == "tool_use") {
-                    let field = |name: &str| call["input"][name].as_str().unwrap_or_default().to_string();
-                    let (text, description) = (field("command"), field("description"));
-                    let (last, diffs) = (Vec::new(), Vec::new());
-                    self.print_command(Command { text, description, right: Line::new(), last, diffs });
+                Record::Thought { text, seconds } => {
+                    let next = records[i + 1..].iter().find(|r| !matches!(r, Record::Round { .. }));
+                    let next = if matches!(next, Some(Record::Command(_))) { Block::Command } else { Block::Other };
+                    self.print_thought(text.clone(), Duration::try_from_secs_f64(*seconds).unwrap_or_default(), next);
                 }
+                Record::Update { text } => self.write_stream(text, true),
+                Record::Answer { text } => self.write_stream(text, false),
+                Record::Command(done) => self.print_command(done.clone()),
+                Record::Edited { edit, by_person } => self.print_edit(edit, *by_person),
+                Record::EditRefused { why } => self.print_refused_edit(why),
+                Record::Round { round, usage, cost } => {
+                    let cached = usage.hit_rate().unwrap_or_default();
+                    let text =
+                        format!("  round {round}   {} context   {cached}% cached   ${cost:.4}", short(usage.context()));
+                    self.end_stream();
+                    self.pending.push(Entry::Details(vec![Line::of(text, Ink::Dim).cut(self.width)]));
+                }
+                Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
+                Record::Stopped { why } => self.print_stopped(why),
             }
         }
+        self.end_stream();
+    }
+
+    /// Everything that was to be printed, as text with colours.
+    pub fn into_text(mut self) -> Vec<u8> {
+        let lines: Vec<Line> = self.pending.iter().flat_map(|e| e.lines(self.unfolded, self.width)).collect();
+        self.screen.text(&lines)
     }
 }

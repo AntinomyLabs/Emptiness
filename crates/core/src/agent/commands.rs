@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::{Agent, Event};
 use crate::bash;
 use crate::changes::Snapshot;
+use crate::journal::{Finished, Record};
 use crate::provider::Call;
 use crate::sandbox::Access;
 
@@ -56,7 +57,12 @@ impl Agent {
     async fn run_command(&mut self, input: &bash::Input, number: usize) -> Outcome {
         let access = match self.permission(input).await {
             Ok(access) => access,
-            Err(outcome) => return outcome,
+            Err(outcome) => {
+                let (command, description) = (input.command.clone(), input.description.clone());
+                let result = "not run".into();
+                self.log(Record::Command(Finished { command, description, result, ..Finished::default() }));
+                return outcome;
+            }
         };
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
         self.emit(Event::Started {
@@ -74,9 +80,19 @@ impl Agent {
             }
             Err(e) => Err(e),
         };
-        let finished = |label: String, ok: bool, took: Duration| {
-            let last = if ok { Vec::new() } else { bash::last_lines(&path, 3) };
-            Event::Finished { label, ok, took, last, changes: before.changes() }
+        let finish = |result: String, ok: bool, took: Duration| {
+            let done = Finished {
+                command: input.command.clone(),
+                description: input.description.clone(),
+                result,
+                ok,
+                seconds: took.as_secs_f64(),
+                last: if ok { Vec::new() } else { bash::last_lines(&path, 3) },
+                changes: before.changes(),
+                output: Some(path.clone()),
+            };
+            self.log(Record::Command(done.clone()));
+            self.emit(Event::Finished(done));
         };
         match result {
             Ok(Some(mut out)) => {
@@ -85,7 +101,7 @@ impl Agent {
                     (_, Some(code)) => format!("exit {code}"),
                     (_, None) => "signal".into(),
                 };
-                self.emit(finished(label, out.code == Some(0) && !out.timed_out, out.took));
+                finish(label, out.code == Some(0) && !out.timed_out, out.took);
                 let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
                 if sandboxed && out.code != Some(0) && looks_blocked(&out.text) {
                     out.text += "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
@@ -93,11 +109,11 @@ impl Agent {
                 Outcome::Ran(out.text)
             }
             Ok(None) => {
-                self.emit(finished("stopped".into(), false, started.elapsed()));
+                finish("stopped".into(), false, started.elapsed());
                 Outcome::Stopped("[interrupted by the person before this finished]")
             }
             Err(e) => {
-                self.emit(finished("not run".into(), false, Duration::ZERO));
+                finish("not run".into(), false, Duration::ZERO);
                 Outcome::NotRun(format!("bash could not be started: {e}"))
             }
         }

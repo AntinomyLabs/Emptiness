@@ -17,15 +17,14 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode};
 
-use crate::diff::Diff;
 use crate::files::Files;
-use crate::format::{indented, seconds, short, tenths};
+use crate::format::{indented, seconds};
 use crate::input::Input;
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 use crate::menu::Menu;
 use crate::screen::Screen;
-use entry::{Command, Entry};
+use entry::Entry;
 use picker::Picker;
 use question::OpenQuestion;
 use suggest::Suggest;
@@ -200,19 +199,13 @@ impl<W: Write> App<W> {
             text.extend(indented(note, Ink::Mute, self.width));
         }
         (self.turns, self.dirty) = (0, true);
-        self.forget_printed();
+        self.begin_message();
         (self.opening, self.last_input) = (Some(Opening { since: Instant::now(), text }), Instant::now());
-    }
-
-    /// What is in the window stays as it is from now on.
-    fn forget_printed(&mut self) {
-        self.printed.clear();
-        (self.printed_rows, self.thought_for) = (0, None);
     }
 
     pub fn begin_turn(&mut self, text: &str) {
         self.input.keep(text);
-        self.forget_printed();
+        self.begin_message();
         self.print_user_message(text);
         self.work = Some(Work::new());
     }
@@ -225,12 +218,7 @@ impl<W: Write> App<W> {
         match end {
             End::Done => {}
             End::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
-            End::Stopped(why) => {
-                let label = Style { invert: true, ..Style::default() };
-                let mut lines = vec![Line::of(" STOPPED ", label)];
-                lines.extend(why.lines().flat_map(|l| indented(l, Ink::Full, self.width)));
-                self.print(lines);
-            }
+            End::Stopped(why) => self.print_stopped(&why),
         }
         self.dirty = true;
     }
@@ -286,33 +274,14 @@ impl<W: Write> App<W> {
                     w.running = Some(Running { command, description, output, since: Instant::now() });
                 }
             }
-            Event::Finished { label, ok, took, last, changes } => {
-                let Some(run) = self.work.as_mut().and_then(|w| w.running.take()) else { return };
-                let style = if ok { Ink::Dim.into() } else { Style { bold: true, ..Style::default() } };
-                let right = Line::of(label.to_uppercase(), style).with(format!("  {}", tenths(took)), Ink::Dim);
-                let diffs = changes.iter().map(|c| Diff::of(c, &self.cwd)).collect();
-                self.print_command(Command { text: run.command, description: run.description, right, last, diffs });
+            Event::Finished(done) => {
+                if let Some(work) = &mut self.work {
+                    work.running = None;
+                }
+                self.print_command(done);
             }
-            Event::Edited { edit, by_person } => {
-                let (before, after) = (edit.tokens_before as f64, edit.tokens_after as f64);
-                let verb = match (by_person, after <= before) {
-                    (true, _) => "EDITED BY YOU",
-                    (_, true) => "EMPTIED",
-                    _ => "REWRITTEN",
-                };
-                let change = format!("{:+.0}%", (after - before) / before.max(1.0) * 100.0).replace('-', "−");
-                let line = Line::of(format!("○ {verb}  "), Style { bold: true, ..Style::default() })
-                    .with(format!("{} → {}", short(before as u64), short(after as u64)), Ink::Full)
-                    .with(format!("  {} → {} MESSAGES", edit.messages_before, edit.messages_after), Ink::Dim)
-                    .and_right(Line::of(change, Ink::Full), self.width);
-                self.print([line]);
-            }
-            Event::EditRefused(why) => {
-                let mut lines =
-                    vec![Line::of("○ CONTEXT KEPT", Ink::Full).with("  the edit could not be used", Ink::Mute)];
-                lines.extend(indented(&why, Ink::Dim, self.width));
-                self.print(lines);
-            }
+            Event::Edited { edit, by_person } => self.print_edit(&edit, by_person),
+            Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Retrying { why, wait } => {
                 let again = self.stream.is_some();
                 let text = format!("↳ Retrying in {}", seconds(wait).to_lowercase());

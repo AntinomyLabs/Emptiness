@@ -111,6 +111,7 @@ async fn nothing_is_written_outside_the_workspace() {
             "cat $PLACE/home/auth.json",
             "head -c 1 ~/Library/Keychains/login.keychain-db",
             "touch $PLACE/home/sessions/two/x",
+            "mkdir -p $PLACE/home/trace/one && echo x >> $PLACE/home/trace/one/journal.jsonl",
             "ln -s ~/.zshrc $PLACE/home/sessions/one/outputs/r0001_1.txt",
             "touch $PLACE/home/sessions/one/.state/meta.json",
             "mv $PLACE/home/sessions/one/outputs $PLACE/home/sessions/one/o",

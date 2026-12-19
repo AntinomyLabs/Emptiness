@@ -7,18 +7,45 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+
+/// How many unchanged lines stay around a change.
+const CONTEXT: usize = 2;
 const MAX_FILE: u64 = 512 * 1024;
 const MAX_TOTAL: usize = 4 * 1024 * 1024;
 const MAX_PATHS: usize = 4000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     pub path: PathBuf,
-    /// `None` when the file is new.
-    pub before: Option<String>,
-    /// `None` when it is gone.
-    pub after: Option<String>,
+    pub kind: Kind,
+    /// The hunks of a unified diff.
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Created,
+    Edited,
+    Deleted,
+}
+
+impl Change {
+    fn new(path: PathBuf, before: Option<&str>, after: Option<&str>) -> Self {
+        let kind = match (before, after) {
+            (None, _) => Kind::Created,
+            (_, None) => Kind::Deleted,
+            _ => Kind::Edited,
+        };
+        let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
+        let diff = TextDiff::configure().timeout(Duration::from_millis(200)).diff_lines(before, after);
+        let patch = diff.unified_diff().context_radius(CONTEXT).missing_newline_hint(false).to_string();
+        Self { path, kind, patch }
+    }
 }
 
 enum File {
@@ -68,7 +95,7 @@ impl Snapshot {
 
     pub fn changes(&self) -> Vec<Change> {
         let mut seen = HashSet::new();
-        let mut changes = Vec::new();
+        let mut changes: Vec<(&PathBuf, &Option<String>, Option<String>)> = Vec::new();
         for (path, before) in &self.0 {
             let after = match File::read(path) {
                 File::Text(text) => Some(text),
@@ -77,17 +104,17 @@ impl Snapshot {
             };
             let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             if after != *before && seen.insert(real) {
-                changes.push(Change { path: path.clone(), before: before.clone(), after });
+                changes.push((path, before, after));
             }
         }
         // Moving or copying a file changes nothing in it.
-        let moved = |c: &Change| match (&c.before, &c.after) {
+        let moved = |before: &Option<String>, after: &Option<String>| match (before, after) {
             (None, after) => self.0.iter().any(|(_, text)| text == after),
-            (before, None) => changes.iter().any(|other| other.after == *before),
+            (before, None) => changes.iter().any(|(_, _, other)| other == before),
             _ => false,
         };
-        let keep: Vec<bool> = changes.iter().map(|c| !moved(c)).collect();
-        changes.into_iter().zip(keep).filter_map(|(change, keep)| keep.then_some(change)).collect()
+        let real = changes.iter().filter(|(_, before, after)| !moved(before, after));
+        real.map(|(path, before, after)| Change::new(path.to_path_buf(), before.as_deref(), after.as_deref())).collect()
     }
 }
 
@@ -132,7 +159,7 @@ fn paths(command: &str, cwd: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    fn run(name: &str, command: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    fn run(name: &str, command: &str) -> Vec<(String, Kind, String)> {
         let dir = std::env::temp_dir().join(format!("emptiness-changes-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src/state")).unwrap();
@@ -141,29 +168,21 @@ mod tests {
         let before = Snapshot::take(command, &dir, &[dir.join("src/state")]);
         assert!(std::process::Command::new("bash").args(["-c", command]).current_dir(&dir).status().unwrap().success());
         let name = |c: &Change| c.path.file_name().unwrap().to_str().unwrap().to_string();
-        before.changes().iter().map(|c| (name(c), c.before.clone(), c.after.clone())).collect()
-    }
-
-    fn text(s: &str) -> Option<String> {
-        Some(s.into())
+        before.changes().into_iter().map(|c| (name(&c), c.kind, c.patch)).collect()
     }
 
     #[test]
     fn files_that_a_command_writes_are_found_in_its_text() {
-        let main = || text("fn main() {}\n");
-        assert_eq!(
-            run("new", "cat > a.txt <<'EOF'\nsrc/main.rs\nEOF"),
-            [("a.txt".into(), None, text("src/main.rs\n"))]
-        );
-        assert_eq!(
-            run("python", "cd src && python3 -c \"p='main.rs'; s=open(p).read(); open(p,'w').write(s.upper())\""),
-            [("main.rs".into(), main(), text("FN MAIN() {}\n"))]
-        );
-        assert_eq!(
-            run("spaces", "echo two >> 'my notes.md'"),
-            [("my notes.md".into(), text("one\n"), text("one\ntwo\n"))]
-        );
-        assert_eq!(run("gone", "rm src/main.rs"), [("main.rs".into(), main(), None)]);
+        let one = |name: &str, kind, patch: &str| [(name.to_string(), kind, patch.to_string())];
+        let new = one("a.txt", Kind::Created, "@@ -0,0 +1 @@\n+src/main.rs\n");
+        assert_eq!(run("new", "cat > a.txt <<'EOF'\nsrc/main.rs\nEOF"), new);
+        let python = "cd src && python3 -c \"p='main.rs'; s=open(p).read(); open(p,'w').write(s.upper())\"";
+        let edited = one("main.rs", Kind::Edited, "@@ -1 +1 @@\n-fn main() {}\n+FN MAIN() {}\n");
+        assert_eq!(run("python", python), edited);
+        let added = one("my notes.md", Kind::Edited, "@@ -1 +1,2 @@\n one\n+two\n");
+        assert_eq!(run("spaces", "printf two >> 'my notes.md'"), added);
+        let gone = one("main.rs", Kind::Deleted, "@@ -1 +0,0 @@\n-fn main() {}\n");
+        assert_eq!(run("gone", "rm src/main.rs"), gone);
     }
 
     #[test]
