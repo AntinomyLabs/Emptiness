@@ -456,7 +456,7 @@ fn edit_context(ui: &mut Ui, host: &Host) -> io::Result<()> {
     let path = host.agent.transcript().path();
     if !path.exists() {
         ui.app.notice("context", "It is empty.");
-    } else if let Err(e) = ui.release(|| editor::edit(path))? {
+    } else if let Err(e) = ui.release(|| editor::edit(&host.agent, path))? {
         ui.app.notice("context", &e.to_string());
     }
     Ok(())

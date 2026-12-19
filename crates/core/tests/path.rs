@@ -37,5 +37,7 @@ async fn a_program_from_the_sandbox_is_never_started_outside_it() {
     agent.turn("go").await.unwrap();
     let inside = mock.requests.lock().unwrap()[1]["messages"][2]["content"][0]["content"].to_string();
     assert!(inside.contains("Operation not permitted"), "the sandbox itself holds: {inside}");
+    let editor_path = agent.sandbox.path().into_string().unwrap();
+    assert!(editor_path.contains("/usr/bin") && !editor_path.contains(".venv"), "{editor_path}");
     assert!(!proof.exists(), "the program ran it outside: {:?}", std::fs::read_to_string(&proof));
 }

@@ -12,6 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
@@ -271,7 +272,7 @@ impl Undo {
     fn respelled<'a>(&self, paths: &[&'a Path]) -> HashSet<&'a Path> {
         let mut alike: HashMap<String, Vec<&Path>> = HashMap::new();
         for path in paths {
-            alike.entry(path.to_string_lossy().to_lowercase()).or_default().push(path);
+            alike.entry(lowercase(path)).or_default().push(path);
         }
         let mut names: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
         let mut spelled_so = |path: &Path| {
@@ -282,6 +283,22 @@ impl Undo {
         };
         let several = alike.into_values().filter(|paths| paths.len() > 1).flatten();
         several.filter(|path| !spelled_so(path)).collect()
+    }
+
+    /// Gives the folders above a file the names they have in its path, where the disk has them in another case.
+    fn respell_folders(&self, path: &Path) -> io::Result<()> {
+        let mut above = self.cwd.clone();
+        for name in path.parent().into_iter().flatten() {
+            let wanted = above.join(name);
+            let names: Vec<OsString> =
+                fs::read_dir(&above).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+            let alike = names.iter().find(|n| lowercase(Path::new(n)) == lowercase(Path::new(name)));
+            if let Some(now) = alike.filter(|_| wanted.exists() && !names.iter().any(|n| n == name)) {
+                fs::rename(above.join(now), &wanted)?;
+            }
+            above = wanted;
+        }
+        Ok(())
     }
 
     fn behind_link<'a>(&self, path: &'a Path, links: &mut HashMap<&'a Path, bool>) -> bool {
@@ -318,11 +335,26 @@ impl Undo {
         };
         let (changed_since, not_there_yet) = (moved(from)?, moved(to)?);
 
+        // A disk that does not tell `A` from `a` has one file under both names.
+        let mut spellings: HashMap<String, Vec<&Path>> = HashMap::new();
+        for change in &changes {
+            spellings.entry(lowercase(&change.path)).or_default().push(&change.path);
+        }
+        let other_name = |path: &Path| spellings[&lowercase(path)].iter().copied().find(|other| *other != path);
+
         let blobs: HashSet<&str> = changes.iter().filter_map(|c| c.to.as_deref()).collect();
         let mut restored = Restored::default();
         let mut write = Vec::new();
         for change in changes.iter().filter(|c| not_there_yet.contains(&c.path)) {
             let path = self.cwd.join(&change.path);
+            let other = other_name(&change.path).filter(|other| same_file(&path, &self.cwd.join(other)));
+            // It is written under one of its names, unless the person changed it under the other.
+            if other.is_some_and(|other| match change.to {
+                Some(_) => changed_since.contains(other),
+                None => !changed_since.contains(&change.path),
+            }) {
+                continue;
+            }
             let safe = match &change.to {
                 _ if changed_since.contains(&change.path) => false,
                 Some(_) => true,
@@ -346,6 +378,7 @@ impl Undo {
             }
             restored.files.push(change.path.clone());
         }
+        write.iter().filter(|path| other_name(path).is_some()).try_for_each(|path| self.respell_folders(path))?;
         // Git knows of no rights but that to run a file.
         let rights: Vec<_> = write.iter().map(|p| fs::metadata(self.cwd.join(p)).map(|m| m.permissions())).collect();
         git(&["read-tree", to])?;
@@ -431,6 +464,15 @@ fn differences(raw: &[u8]) -> Vec<Difference> {
         Difference { path: path.into(), from: blobs.next().flatten(), to: blobs.next().flatten() }
     };
     fields.as_chunks().0.iter().map(read).collect()
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let file = |path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino())).ok();
+    file(a).is_some() && file(a) == file(b)
+}
+
+fn lowercase(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 fn lines(raw: &[u8]) -> impl Iterator<Item = &OsStr> {
@@ -547,6 +589,11 @@ mod tests {
         fn names(files: &[PathBuf]) -> Vec<&str> {
             files.iter().map(|f| f.to_str().unwrap()).collect()
         }
+        /// What is in a folder, as the disk spells it.
+        fn list(&self, folder: &str) -> Vec<String> {
+            let entries = fs::read_dir(self.cwd.join(folder)).unwrap().flatten();
+            entries.map(|e| e.file_name().into_string().unwrap()).collect()
+        }
     }
 
     #[test]
@@ -634,14 +681,31 @@ mod tests {
         p.write("Src/Button.tsx", "one");
         let commands = ["mv Src/Button.tsx Src/button.tsx; cp Src/button.tsx t; mv t Src/button.tsx", "mv Src src"];
         let turn = p.turn(&commands).unwrap();
-        let names = |p: &Place, folder: &str| -> Vec<String> {
-            let entries = fs::read_dir(p.cwd.join(folder)).unwrap().flatten();
-            entries.map(|e| e.file_name().into_string().unwrap()).collect()
-        };
         p.undo.restore(&turn, false).unwrap();
-        assert_eq!((names(&p, "Src"), p.read("Src/Button.tsx").as_deref()), (vec!["Button.tsx".into()], Some("one")));
+        assert_eq!((p.list("Src"), p.read("Src/Button.tsx").as_deref()), (vec!["Button.tsx".into()], Some("one")));
         p.undo.restore(&turn, true).unwrap();
-        assert_eq!((names(&p, "src"), p.read("src/button.tsx").as_deref()), (vec!["button.tsx".into()], Some("one")));
+        assert_eq!((p.list("src"), p.read("src/button.tsx").as_deref()), (vec!["button.tsx".into()], Some("one")));
+    }
+
+    /// Where the disk takes `A` and `a` for the same, one file has both names.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_with_changes_can_get_the_same_name_in_another_case() {
+        let mut p = Place::new("case-folder");
+        p.write("src/button.tsx", "one");
+        let turn = p.turn(&["mv src Src; echo two > Src/button.tsx; echo > Src/new"]).unwrap();
+        let back = p.undo.restore(&turn, false).unwrap();
+        assert_eq!((Place::names(&back.files), back.kept.len()), (vec!["Src/new", "src/button.tsx"], 0));
+        assert_eq!((p.list(""), p.read("src/button.tsx").as_deref()), (vec!["src".into()], Some("one")));
+        p.undo.restore(&turn, true).unwrap();
+        assert_eq!((p.list(""), p.read("Src/button.tsx").as_deref()), (vec!["Src".into()], Some("two\n")));
+
+        // What the person wrote since is in the file with either name.
+        let turn = p.turn(&["mv Src/button.tsx Src/Button.tsx"]).unwrap();
+        p.write("Src/Button.tsx", "mine");
+        let back = p.undo.restore(&turn, false).unwrap();
+        assert_eq!((p.read("Src/Button.tsx").as_deref(), back.files.len()), (Some("mine"), 0));
+        assert_eq!(Place::names(&back.kept), ["Src/Button.tsx"]);
     }
 
     #[test]

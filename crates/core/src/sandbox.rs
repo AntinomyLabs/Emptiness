@@ -8,6 +8,7 @@
 //! the command. What the program itself relies on stays closed inside the workspace too: a git hook or setting written
 //! there would run outside the sandbox the next time the person uses git.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -141,6 +142,11 @@ impl Sandbox {
         programs::trusted(name, &self.writable()).unwrap_or_else(|| Path::new("/usr/bin").join(name))
     }
 
+    /// `PATH` for what the person starts outside the sandbox: their editor, for example.
+    pub fn path(&self) -> OsString {
+        std::env::join_paths(programs::trusted_folders(&self.writable())).unwrap_or_default()
+    }
+
     /// Where commands can write, in the project or beside it.
     fn writable(&self) -> Vec<PathBuf> {
         let temporary = [PathBuf::from("/private/tmp"), real(&std::env::temp_dir())];
@@ -201,7 +207,7 @@ impl Sandbox {
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.args(["-p", &rules.text]);
         for (i, path) in rules.paths.iter().enumerate() {
-            let mut define = std::ffi::OsString::from(format!("-DP{i}="));
+            let mut define = OsString::from(format!("-DP{i}="));
             define.push(path);
             command.arg(define);
         }
@@ -230,11 +236,12 @@ impl Sandbox {
         let mut repositories = Vec::new();
         if self.mode == Mode::Workspace {
             open.extend(self.workspace().iter().map(|d| d.to_path_buf()));
-            repositories = open.iter().map(|d| Repository::at(d)).collect();
+            let writable = self.writable();
+            repositories = open.iter().map(|d| Repository::at(d, &writable)).collect();
             open.extend(repositories.iter().filter(|g| g.belongs).filter_map(|g| g.common.clone()));
             // A folder full of projects: theirs are protected too, but a `.git` in there opens nothing.
             let full: Vec<&PathBuf> = open.iter().filter(|d| !d.join(".git").exists()).collect();
-            repositories.extend(full.into_iter().flat_map(|d| projects(d)).map(|d| Repository::at(&d)));
+            repositories.extend(full.into_iter().flat_map(|d| projects(d)).map(|d| Repository::at(&d, &writable)));
             open.extend([PathBuf::from("/private/tmp"), real(&std::env::temp_dir())]);
             open.retain(|d| !too_wide(d));
         }
@@ -295,16 +302,17 @@ impl Rules {
 struct Repository {
     /// `.git` in the folder, whether it exists or not.
     entry: PathBuf,
-    /// Where it leads: the repository, the one it shares its objects with when it is a linked worktree, and the folders
-    /// of the other worktrees.
+    /// Where it leads: the repository, and the one it shares its objects with when it is a linked worktree.
     dirs: Vec<PathBuf>,
+    /// What the repository keeps about other worktrees, where commands cannot write to the worktree itself.
+    others: Vec<PathBuf>,
     common: Option<PathBuf>,
     /// Whether the repository knows the folder. A `.git` file can name any repository there is.
     belongs: bool,
 }
 
 impl Repository {
-    fn at(folder: &Path) -> Self {
+    fn at(folder: &Path, writable: &[PathBuf]) -> Self {
         let entry = folder.join(".git");
         let dir = match fs::read_to_string(&entry) {
             Ok(text) => text.strip_prefix("gitdir:").and_then(|d| fs::canonicalize(folder.join(d.trim())).ok()),
@@ -320,13 +328,16 @@ impl Repository {
             folder.ancestors().any(|a| dir.starts_with(a.join(".git")))
                 || back.is_some_and(|b| real(&dir.join(b.trim())) == real(&entry))
         });
-        // Other worktrees take settings from their own folder in here.
-        let worktrees = common.iter().filter_map(|c| fs::read_dir(c.join("worktrees")).ok()).flatten().flatten();
         let mut dirs: Vec<PathBuf> = dir.into_iter().chain(common.clone()).collect();
-        dirs.extend(worktrees.map(|e| e.path()));
-        dirs.sort();
         dirs.dedup();
-        Self { entry, dirs, common, belongs }
+        // Other worktrees take settings from their own folder in here. Where a command can write to the worktree itself
+        // that protects nothing, and the model could not remove one it has made.
+        let worktrees = common.iter().filter_map(|c| fs::read_dir(c.join("worktrees")).ok()).flatten().flatten();
+        let others = worktrees.map(|e| e.path()).filter(|other| {
+            let place = fs::read_to_string(other.join("gitdir")).map(|path| real(&other.join(path.trim())));
+            !dirs.contains(other) && !place.is_ok_and(|place| writable.iter().any(|dir| place.starts_with(dir)))
+        });
+        Self { others: others.collect(), entry, dirs, common, belongs }
     }
 
     /// Leaves everything open that commits and branches need, and closes what git runs or takes settings from. The
@@ -340,7 +351,9 @@ impl Repository {
             r.add("deny file-write*", &[("literal", &self.entry)]);
         }
         r.add("deny file-write-unlink", &[("literal", &self.entry)]);
-        for dir in &self.dirs {
+        let own = self.dirs.iter().map(|dir| (dir, ""));
+        // `gitdir` says where a worktree is, which decides whether it is among these.
+        for (dir, more) in own.chain(self.others.iter().map(|dir| (dir, "|gitdir"))) {
             let (path, base) = (r.path(dir), dir.file_name().unwrap_or_default().to_string_lossy());
             let pattern = |c: char| match c {
                 _ if c.is_ascii_alphanumeric() => c.to_string(),
@@ -350,7 +363,7 @@ impl Repository {
             let base: String = base.chars().map(pattern).collect();
             r.text += &format!(
                 "(deny file-write* (require-all (subpath {path}) \
-                 (regex #\"/{base}/(modules/(.*/)?)?(config|config[.]worktree|commondir|hooks)(/|$)\")))\n"
+                 (regex #\"/{base}/(modules/(.*/)?)?(config|config[.]worktree|commondir|hooks{more})(/|$)\")))\n"
             );
             // Moving a folder above them would move them out of reach of these rules.
             for above in dir.ancestors().take_while(|a| Some(*a) != self.entry.parent()) {

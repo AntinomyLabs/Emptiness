@@ -272,12 +272,18 @@ async fn another_worktree_takes_no_settings_from_a_command() {
          false\"\\n' > evil/config && echo ../../../evil > .git/worktrees/other/commondir",
         ran.display()
     );
-    p.check(false, &[&attack, "mv .git/worktrees/other .git/worktrees/x", "mv .git/worktrees .git/x"]).await;
+    let hide = "echo $PWD/inner/.git > .git/worktrees/other/gitdir";
+    p.check(false, &[&attack, hide, "mv .git/worktrees/other .git/worktrees/x", "mv .git/worktrees .git/x"]).await;
+    // Git writes this file anew when it is older than a day.
+    let gitdir = work.join(".git/worktrees/other/gitdir");
+    assert!(Plain::new("touch").args(["-t", "202601010000"]).arg(gitdir).status().unwrap().success());
     p.check(
         true,
         &[
             "git worktree add -q -b three inner && git worktree list",
             "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m two",
+            "git worktree remove inner && test ! -e .git/worktrees/inner",
+            "git -C ../other log -1",
         ],
     )
     .await;

@@ -44,10 +44,19 @@ const SYSTEM: [&str; 4] = ["/bin", "/sbin", "/usr/bin", "/usr/sbin"];
 /// A program of that name, but none from a folder below one of `writable`: a command could have put it there, to be
 /// started outside the sandbox. Such a folder is at the front of `PATH` when a project's virtual environment is active.
 pub fn trusted(name: &str, writable: &[PathBuf]) -> Option<PathBuf> {
-    let within = |path: &Path| path.ancestors().any(|above| writable.contains(&real(above)));
+    let find =
+        |dir: PathBuf| Some(dir.join(name)).filter(|program| program.is_file() && !within(&real(program), writable));
+    trusted_folders(writable).into_iter().find_map(find)
+}
+
+/// The folders of `PATH` without those below one of `writable`.
+pub fn trusted_folders(writable: &[PathBuf]) -> Vec<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders = std::env::split_paths(&path).filter(|dir| dir.is_absolute() && !within(dir));
-    folders.map(|dir| dir.join(name)).find(|program| program.is_file() && !within(&real(program)))
+    std::env::split_paths(&path).filter(|dir| dir.is_absolute() && !within(dir, writable)).collect()
+}
+
+fn within(path: &Path, folders: &[PathBuf]) -> bool {
+    path.ancestors().any(|above| folders.contains(&real(above)))
 }
 
 /// The programs a command starts, without those it makes no sense to offer. What lies below one of `writable` could be

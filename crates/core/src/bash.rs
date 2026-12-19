@@ -331,9 +331,9 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_kills_jobs_in_a_group_of_their_own() {
         let late = std::env::temp_dir().join(format!("emptiness-bash-{}/late", std::process::id()));
-        // `timeout` makes one on Linux. The job starts others all the time.
-        let job = "sh -c 'for i in 1 2 3 4 5 6 7 8 9; do (sleep 1; echo > late) & sleep 0.2; done'";
-        sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap();
+        // `timeout` makes one on Linux. The job starts others all the time, for longer than this test takes.
+        let job = "sh -c 'for i in $(seq 50); do (sleep 1; echo > late) & sleep 0.2; done'";
+        assert!(sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap().timed_out);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = std::fs::remove_file(&late); // the first may have been done by then
         tokio::time::sleep(Duration::from_millis(1300)).await;

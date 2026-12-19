@@ -361,7 +361,12 @@ impl Transcript {
 
     /// Keeps what an edit removed, and says what it was.
     fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<Vec<String>> {
-        let content = |m: &Raw| serde_json::from_str::<Value>(m.get()).unwrap_or_default().to_string();
+        // The same in whatever order the fields are: an editor may have sorted them.
+        let content = |m: &Raw| {
+            let mut v: Value = serde_json::from_str(m.get()).unwrap_or_default();
+            v.sort_all_objects();
+            v.to_string()
+        };
         let kept: HashSet<String> = new.iter().map(content).collect();
         let gone: Vec<&Raw> = old.iter().filter(|m| !kept.contains(&content(m))).collect();
         if gone.is_empty() {
@@ -595,6 +600,20 @@ mod tests {
         t.push(assistant("c"));
         t.push(result("c", "edited"));
         t
+    }
+
+    #[test]
+    fn fields_in_another_order_are_no_change() {
+        let mut t = three_rounds("order");
+        t.push_user("Keep the API.");
+        t.save().unwrap();
+        // As an editor writes it that sorts them.
+        let mut v: Value = serde_json::from_slice(&fs::read(&t.path).unwrap()).unwrap();
+        v["messages"][2]["content"][0]["content"] = "short".into();
+        v.sort_all_objects();
+        fs::write(&t.path, v.to_string()).unwrap();
+        let Adopted::Edited(edit) = t.adopt_edit(100, Thinking::Signed).unwrap() else { panic!() };
+        assert_eq!((edit.first_changed, edit.removed.len()), (2, 1), "{:?}", edit.removed);
     }
 
     #[test]
