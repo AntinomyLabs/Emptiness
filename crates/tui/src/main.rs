@@ -23,7 +23,7 @@ mod ui;
 use std::path::Path;
 use std::process::ExitCode;
 
-use emptiness_core::{bash, edit};
+use emptiness_core::{bash, edit, variables};
 use tokio::signal::unix::{SignalKind, signal};
 
 use headless::headless;
@@ -35,6 +35,8 @@ fn main() -> ExitCode {
     if args.next().is_some_and(|name| Path::new(&name).ends_with(edit::NAME)) {
         return edit_file(&args.collect::<Vec<_>>());
     }
+    // SAFETY: there is no other thread yet.
+    unsafe { variables::hide_sign_ins() };
     let options = match options::parse() {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,

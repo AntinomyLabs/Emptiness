@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::programs;
+use crate::{programs, variables};
 
 const POLICY: &str = include_str!("sandbox.sbpl");
 
@@ -192,6 +192,9 @@ impl Sandbox {
             command.arg(define);
         }
         command.args(["--", "bash", "-lc", line]);
+        for (name, _) in variables::sign_ins() {
+            command.env_remove(name);
+        }
         if self.mode == Mode::ReadOnly {
             let tmp = session.join("tmp");
             fs::create_dir_all(&tmp)?;

@@ -125,6 +125,7 @@ Limits are enforced by macOS (Seatbelt) for the command and everything it starts
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
+- Keys in environment variables that belong to Claude or DeepSeek are kept from commands in the sandbox. Other variables are not, and neither are keys in a file such as `~/.zshrc` or in other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
@@ -185,6 +186,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |
 | [`edit.rs`](crates/core/src/edit.rs) | The program commands edit files with |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
+| [`variables.rs`](crates/core/src/variables.rs) | Keeping sign-ins in environment variables from commands |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |

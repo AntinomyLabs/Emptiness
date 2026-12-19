@@ -14,6 +14,7 @@ pub mod sandbox;
 pub mod session;
 pub mod transcript;
 pub mod undo;
+pub mod variables;
 
 pub use agent::{Agent, End, Event, Inbox, Meter};
 pub use ask::{Person, Question};

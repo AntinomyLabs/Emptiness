@@ -260,3 +260,32 @@ async fn projects_in_a_folder_of_projects_are_protected_too() {
     let p = Place { sandbox: inside, ..p };
     p.check(false, &["touch $PLACE/outside/.git/x"]).await;
 }
+
+/// Started by the test below, as a process of its own that was given a key.
+#[tokio::test]
+#[ignore = "only means something with the variables the other test sets"]
+async fn with_a_key_in_the_environment() {
+    // SAFETY: the test runs alone in its process.
+    unsafe { emptiness_core::variables::hide_sign_ins() };
+    assert_eq!(std::env::var("DEEPSEEK_API_KEY").unwrap(), "made-up-key", "the program itself still has it");
+    let p = place("key", Mode::Workspace);
+    let parent = "import ctypes, os, sys\nb = ctypes.create_string_buffer(1 << 20); n = ctypes.c_size_t(1 << 20)\n\
+                  m = (ctypes.c_int * 3)(1, 49, int(sys.argv[1]))\n\
+                  assert ctypes.CDLL(None).sysctl(m, 3, b, ctypes.byref(n), None, 0) == 0\n\
+                  print(b.raw[:n.value].replace(b'\\0', b' '))";
+    std::fs::write(p.dir.join("work/parent.py"), parent).unwrap();
+    let (_, text) = p.run(&format!("env; python3 parent.py {}", std::process::id()), None).await;
+    assert!(text.contains("OTHER=stays") && text.matches("OTHER=stays").count() == 2, "both were read: {text}");
+    assert!(!text.contains("made-up-key"), "{text}");
+    let (_, text) = p.run("env", Some(Access::Full)).await;
+    assert!(text.contains("made-up-key"), "outside the sandbox a command can do what the person can");
+}
+
+#[test]
+fn a_key_in_the_environment_is_out_of_reach() {
+    let mut test = Plain::new(std::env::current_exe().unwrap());
+    test.args(["--exact", "with_a_key_in_the_environment", "--ignored", "--test-threads=1"]);
+    test.env("DEEPSEEK_API_KEY", "made-up-key").env("OTHER", "stays");
+    let out = test.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
