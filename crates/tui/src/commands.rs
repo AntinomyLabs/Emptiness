@@ -242,7 +242,11 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
         Ok(Some(done)) => done,
         Ok(None) if again => return ui.app.notice(label, "Nothing was taken back."),
         Ok(None) => return ui.app.notice(label, "There is nothing to take back."),
-        Err(e) => return ui.app.notice(label, &format!("What was kept for this is no longer there. {e}")),
+        Err(e) => {
+            return ui
+                .app
+                .notice(label, &format!("It did not work: something needed for it could not be read or written. {e}"));
+        }
     };
     ui.app.sync(&host.agent);
     let said: String = turn.message.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();

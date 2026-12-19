@@ -60,7 +60,8 @@ impl Agent {
         self.adopt_edit(true)?;
         let Some(turn) = turns(&self.history()).0.pop() else { return Ok(None) };
         self.undo.git = self.sandbox.program("git");
-        let now = self.undo.keep(&self.context()?).ok();
+        // Without it there would be no way back to the context of now.
+        let now = turn.context.is_some().then(|| self.undo.keep(&self.context()?)).transpose()?;
         let restored = self.go_to(&turn, false)?;
         self.log(Record::Undone { files: restored.files.clone(), context: now });
         Ok(Some((turn, restored)))
