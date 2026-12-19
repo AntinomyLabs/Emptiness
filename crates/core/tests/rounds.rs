@@ -58,6 +58,14 @@ impl Rig {
     fn seen(&mut self) -> Vec<Event> {
         std::iter::from_fn(|| self.events.try_recv().ok()).collect()
     }
+    /// The program ends, and goes on with the session.
+    fn restarted(self, model: &str, effort: &str) -> Self {
+        let Self { agent: old, mock, home, dir, .. } = self;
+        drop(old);
+        let session = Session::last(&home, &dir).unwrap();
+        let (agent, events) = agent(&home, session, &mock.url, model, effort);
+        Self { agent, events, mock, home, dir }
+    }
 }
 
 /// A command as the model would write it: Python that loads its context, changes `m`, and writes it back.
@@ -238,14 +246,44 @@ async fn interrupting_a_command_answers_every_call() {
 async fn a_session_goes_on_after_a_restart() {
     let mut r = rig("resume", Box::new(|_, _| now(vec![say("one")])));
     r.agent.turn("first").await.unwrap();
-    let again = Session::last(&r.home, &r.dir).unwrap();
-    let (mut agent, _events) = agent(&r.home, again, &r.mock.url, "sonnet", "low");
+    let mut r = r.restarted("sonnet", "low");
+    let agent = &mut r.agent;
     assert_eq!(agent.meter().round, 1);
     agent.turn("second").await.unwrap();
     let second = r.sent(1);
     assert_eq!(second["messages"].as_array().unwrap().len(), 3);
     assert_eq!(second["model"], "claude-sonnet-5-5");
     assert!(!second["messages"][2].to_string().contains("<environment>"));
+}
+
+#[tokio::test]
+async fn a_round_that_a_crash_cut_off_is_known_afterwards() {
+    let mut r = rig(
+        "crash",
+        Box::new(|n, _| match n {
+            0 => now(vec![say("I will wait."), bash("t1", "", "echo hi"), bash("t2", "", "sleep 3")]),
+            _ => now(vec![say("ok")]),
+        }),
+    );
+    let cut_off = tokio::time::timeout(Duration::from_millis(1500), r.agent.turn("go")).await;
+    assert!(cut_off.is_err());
+    let mut r = r.restarted("opus", "high");
+    r.agent.turn("what happened?").await.unwrap();
+    let sent = r.sent(1)["messages"].to_string();
+    assert!(sent.contains("sleep 3") && sent.matches("the program ended during this round").count() == 2, "{sent}");
+    let r = r.restarted("opus", "high");
+    let items: String = r.agent.transcript().items().iter().map(|m| m.get()).collect();
+    assert_eq!(items.matches("I will wait.").count(), 1, "it is added once");
+}
+
+#[tokio::test]
+async fn a_session_belongs_to_one_program() {
+    let mut r = rig("two", Box::new(|_, _| now(vec![say("ok")])));
+    r.agent.turn("go").await.unwrap();
+    let session = Session::last(&r.home, &r.dir).unwrap();
+    assert!(session.lock().unwrap_err().to_string().contains("open in another window"));
+    drop(r.agent);
+    assert!(session.lock().is_ok());
 }
 
 #[tokio::test]
@@ -638,10 +676,9 @@ async fn the_person_takes_back_what_a_turn_changed() {
     assert!(!r.dir.join("made").exists() && r.agent.undo().unwrap().is_none());
 
     // It is still known after a restart, and so is what the model has to hear about it.
-    let session = Session::last(&r.home, &r.dir).unwrap();
-    let (mut again, _events) = agent(&r.home, session, &r.mock.url, "opus", "high");
-    again.turn("why?").await.unwrap();
+    let mut r = r.restarted("opus", "high");
+    r.agent.turn("why?").await.unwrap();
     assert!(r.sent(3)["messages"].to_string().contains("the person took back what you changed in: a.txt, made"));
-    again.redo().unwrap().unwrap();
+    r.agent.redo().unwrap().unwrap();
     assert_eq!(std::fs::read_to_string(r.dir.join("a.txt")).unwrap(), "two\n");
 }

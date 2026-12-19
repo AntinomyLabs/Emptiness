@@ -6,6 +6,7 @@ mod commands;
 mod files;
 
 use std::collections::{HashSet, VecDeque};
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -116,6 +117,8 @@ pub struct Agent {
     /// The context was edited since the last request.
     edited: bool,
     events: UnboundedSender<Event>,
+    /// Two programs with the same context would take each other's messages for edits.
+    _lock: File,
 }
 
 impl Agent {
@@ -127,6 +130,7 @@ impl Agent {
         sandbox: Sandbox,
         events: UnboundedSender<Event>,
     ) -> io::Result<Self> {
+        let lock = session.lock()?;
         let transcript = Transcript::open(&session.dir, &session.trace)?;
         let mut undo = Undo::new(session.home(), &session.trace, &session.cwd);
         undo.git = sandbox.program("git");
@@ -155,6 +159,7 @@ impl Agent {
             undo,
             ends: Vec::new(),
             cache_entry: None,
+            _lock: lock,
             events,
         })
     }
@@ -258,6 +263,7 @@ impl Agent {
             self.transcript.push(reply.message.unwrap_or_else(|| said("[cut off]")));
 
             if !reply.calls.is_empty() {
+                self.transcript.save_round()?;
                 let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
                 self.adopt_edit(false)?;

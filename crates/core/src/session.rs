@@ -4,12 +4,12 @@
 //! ~/.emptiness/trace/<id>/      the journal, and what context edits removed; the model is not told about it
 //! ~/.emptiness/files.git        the files of the projects before and after each turn, see [`crate::undo`]
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,25 @@ impl Session {
         fs::create_dir_all(session.dir.join(".state"))?;
         session.save(&Meta { cwd: cwd.to_path_buf(), ..Meta::default() })?;
         Ok(session)
+    }
+
+    /// The session belongs to this program for as long as it keeps the file.
+    pub fn lock(&self) -> io::Result<File> {
+        let file = File::options().create(true).truncate(false).write(true).open(self.dir.join(".state/lock"))?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                // A program that is just ending may have it for a moment longer.
+                Err(TryLockError::WouldBlock) if started.elapsed() < Duration::from_millis(500) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::other("this session is open in another window"));
+                }
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     /// Every session in which something was said, the last used one first.

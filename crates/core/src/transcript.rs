@@ -4,6 +4,7 @@
 //! every command [`Transcript::adopt_edit`] notices the change and takes the model's version. Messages stay the raw
 //! JSON text they arrived as: it is compact, keeps fields this program does not know, and keeps the prompt cache warm.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub const SAID: &str = "message";
 pub struct Transcript {
     path: PathBuf,
     good: PathBuf,
+    /// The round under way, for as long as it is not in the file.
+    round: PathBuf,
     removed: PathBuf,
     items: Vec<Raw>,
     /// How many of `items` are in the file. Later ones belong to the round under way.
@@ -47,7 +50,10 @@ pub struct Edit {
     pub messages_after: usize,
     pub tokens_before: usize,
     pub tokens_after: usize,
-    /// Those from the first change on. They are not in the cache any more.
+    /// The first message that is another one now.
+    #[serde(default)]
+    pub first_changed: usize,
+    /// Those from there on. They are not in the cache any more.
     #[serde(default)]
     pub tokens_resent: usize,
     /// Thinking blocks that the edit made invalid and that were taken out.
@@ -83,6 +89,7 @@ impl Transcript {
         let mut t = Self {
             path: dir.join("transcript.json"),
             good: dir.join(".state/last_good.json"),
+            round: dir.join(".state/round.json"),
             removed: trace.join("removed.jsonl"),
             items: Vec::new(),
             saved_len: 0,
@@ -100,10 +107,29 @@ impl Transcript {
                 }
                 Err(_) => parse(&fs::read(&t.good)?).map_err(io::Error::other)?,
             };
-            t.close_open_calls("[harness] no result: the agent stopped before this command returned");
+            t.take_round();
+            t.close_open_calls(
+                "[harness] no result: the program ended during this round. This command may have run as a whole, in \
+                 part or not at all, or may still be running. Look before you repeat it.",
+            );
             t.save()?;
         }
         Ok(t)
+    }
+
+    /// Keeps the round under way in a file of its own: its commands are about to change things.
+    pub fn save_round(&self) -> io::Result<()> {
+        fs::write(&self.round, serde_json::to_vec(&self.items[self.saved_len..])?)
+    }
+
+    /// Adds the round that was under way when the program ended, unless it got into the file after all.
+    fn take_round(&mut self) {
+        let round = fs::read(&self.round).ok().and_then(|raw| parse(&raw).ok()).unwrap_or_default();
+        let calls =
+            |items: &[Raw]| -> HashSet<String> { items.iter().flat_map(|m| block_ids(m, "tool_use", "id")).collect() };
+        if calls(&round).is_disjoint(&calls(&self.items)) {
+            self.items.extend(round);
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -181,6 +207,7 @@ impl Transcript {
         out.flush()?;
         self.saved_sha = out.sha.finalize().into();
         fs::rename(&tmp, &self.path)?;
+        let _ = fs::remove_file(&self.round);
         self.saved_len = self.items.len();
         if !self.pending {
             self.mark_good()?;
@@ -280,6 +307,7 @@ impl Transcript {
         Ok(Adopted::Edited(Edit {
             messages_before: before,
             messages_after: after,
+            first_changed: first,
             tokens_before: tokens,
             tokens_after: worth(new_text, new_images),
             tokens_resent: worth(resent_text, resent_images),
@@ -333,7 +361,9 @@ impl Transcript {
 
     /// Keeps what an edit removed, and says what it was.
     fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<Vec<String>> {
-        let gone: Vec<&Raw> = old.iter().filter(|o| !new.iter().any(|n| same(o, n))).collect();
+        let content = |m: &Raw| serde_json::from_str::<Value>(m.get()).unwrap_or_default().to_string();
+        let kept: HashSet<String> = new.iter().map(content).collect();
+        let gone: Vec<&Raw> = old.iter().filter(|m| !kept.contains(&content(m))).collect();
         if gone.is_empty() {
             return Ok(Vec::new());
         }
@@ -565,6 +595,22 @@ mod tests {
         t.push(assistant("c"));
         t.push(result("c", "edited"));
         t
+    }
+
+    #[test]
+    fn an_early_edit_of_a_long_context_is_quick() {
+        let mut t = open("quick");
+        t.push_user("task");
+        for i in 0..400 {
+            t.push(assistant(&i.to_string()));
+            t.push(result(&i.to_string(), &format!("{i} {}", "line of output\n".repeat(200))));
+        }
+        t.save().unwrap();
+        edit(&t, |m| m[2]["content"][0]["content"] = "short".into());
+        let started = std::time::Instant::now();
+        let Adopted::Edited(edit) = t.adopt_edit(100_000, Thinking::Plain).unwrap() else { panic!() };
+        assert_eq!((edit.first_changed, edit.removed.len()), (2, 1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     fn edit(t: &Transcript, f: impl FnOnce(&mut Vec<Value>)) {

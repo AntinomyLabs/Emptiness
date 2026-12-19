@@ -153,7 +153,7 @@ The status line shows how much of the last request came from the cache, and `/co
 
 The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
-Sessions are kept in `~/.emptiness`. They contain command output and changed files, which may include sensitive data.
+Sessions are kept in `~/.emptiness`, and each can be open in one window at a time. They contain command output and changed files, which may include sensitive data.
 
 ## Development
 

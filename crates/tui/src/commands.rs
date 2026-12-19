@@ -190,7 +190,11 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
     let past = Session::past(&home(), &host.cwd);
     let name = |s: &Session| s.dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     if let Some(chosen) = past.iter().find(|p| name(&p.session) == id) {
-        host.open_session(chosen.session.clone())?;
+        let open = host.agent.transcript().path().starts_with(&chosen.session.dir);
+        if !open && let Err(e) = host.open_session(chosen.session.clone()) {
+            ui.app.notice("resume", &e.to_string());
+            return Ok(());
+        }
         ui.app.sync(&host.agent);
         show_session(ui, host);
         return Ok(());

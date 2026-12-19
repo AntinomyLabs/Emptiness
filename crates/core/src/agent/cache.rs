@@ -191,6 +191,7 @@ mod tests {
     fn an_edit_that_does_not_pay_says_so() {
         let agent = agent("price", "deepseek");
         let mut edit = Edit {
+            first_changed: 2,
             messages_before: 40,
             messages_after: 36,
             tokens_before: 100_000,

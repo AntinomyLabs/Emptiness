@@ -117,6 +117,9 @@ impl Journal {
         let journal = Self { file: trace.join("journal.jsonl") };
         if !journal.file.exists() {
             from_context(items, thinking).iter().try_for_each(|record| journal.add(record))?;
+        } else if fs::read(&journal.file)?.last().is_some_and(|b| *b != b'\n') {
+            // A line that a crash cut off must not take the next one with it.
+            File::options().append(true).open(&journal.file)?.write_all(b"\n")?;
         }
         Ok(journal)
     }
@@ -221,7 +224,10 @@ mod tests {
         // A crash in the middle of a line, and a kind a later version may add.
         let mut file = File::options().append(true).open(dir.join("journal.jsonl")).unwrap();
         file.write_all(b"{\"kind\": \"unheard of\"}\n{\"kind\": \"mess").unwrap();
-        assert_eq!(Journal::open(&dir, &[], Thinking::Plain).unwrap().read(), records);
+        let again = Journal::open(&dir, &[], Thinking::Plain).unwrap();
+        assert_eq!(again.read(), records);
+        again.add(&Record::Interrupted).unwrap();
+        assert_eq!(again.read().len(), records.len() + 1, "what was cut off takes nothing along");
     }
 
     #[test]

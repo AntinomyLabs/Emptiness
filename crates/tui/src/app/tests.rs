@@ -88,6 +88,7 @@ fn a_turn_from_start_to_end() {
     r.command(false, &["test x ... FAILED"]);
     r.command(true, &[]);
     let edit = Edit {
+        first_changed: 2,
         messages_before: 30,
         messages_after: 8,
         tokens_before: 48_200,
@@ -596,6 +597,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     let mut live = rig("live", 60, 60);
     thinking_turn(&mut live);
     let edit = Edit {
+        first_changed: 2,
         messages_before: 4,
         messages_after: 2,
         tokens_before: 9000,
