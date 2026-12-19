@@ -1,0 +1,127 @@
+//! Keeps what a turn changes, so that the person can take it back: the context, and the files of the project.
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use super::Agent;
+use crate::journal::Record;
+use crate::session::Told;
+use crate::transcript::Raw;
+use crate::undo::{Restored, Turn, Undo, turns};
+
+/// How many files the model is told about by name.
+const NAMED: usize = 20;
+
+/// The context at some point, and what was true of it.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    told: Told,
+    messages: Vec<Raw>,
+}
+
+impl Agent {
+    /// A turn begins. It can be taken back as far as this can be kept.
+    pub(super) async fn begin_turn(&mut self) -> io::Result<()> {
+        let context = self.context()?;
+        let context = self.aside(move |undo| undo.begin(&context)).await.flatten();
+        self.log(Record::Began { context });
+        Ok(())
+    }
+
+    /// Keeps the files `command` may change.
+    pub(super) async fn keep_files(&mut self, command: &str) {
+        let command = command.to_string();
+        self.aside(move |undo| undo.cover(&command)).await;
+    }
+
+    /// The turn is over: what it changed can be taken back from now on.
+    pub(super) async fn finish_turn(&mut self) {
+        let records = self.aside(Undo::finish).await.unwrap_or_default();
+        records.into_iter().chain([Record::Ended]).for_each(|record| self.log(record));
+    }
+
+    /// Looking at many files can take a moment, in which the interface goes on.
+    async fn aside<T: Send + 'static>(&mut self, work: impl FnOnce(&mut Undo) -> T + Send + 'static) -> Option<T> {
+        self.undo.git = self.sandbox.program("git"); // folders may have been added
+        let mut undo = std::mem::take(&mut self.undo);
+        let done = tokio::task::spawn_blocking(move || {
+            let result = work(&mut undo);
+            (undo, result)
+        });
+        let (undo, result) = done.await.ok()?;
+        self.undo = undo;
+        Some(result)
+    }
+
+    /// Takes back the last turn that was not taken back yet: what was said in it, and what it did to files. `None` when
+    /// there is none.
+    pub fn undo(&mut self) -> io::Result<Option<(Turn, Restored)>> {
+        self.adopt_edit(true)?;
+        let Some(turn) = turns(&self.history()).0.pop() else { return Ok(None) };
+        self.undo.git = self.sandbox.program("git");
+        let now = self.undo.keep(&self.context()?).ok();
+        let restored = self.go_to(&turn, false)?;
+        self.log(Record::Undone { files: restored.files.clone(), context: now });
+        Ok(Some((turn, restored)))
+    }
+
+    /// Brings again what was taken back last.
+    pub fn redo(&mut self) -> io::Result<Option<(Turn, Restored)>> {
+        self.adopt_edit(true)?;
+        let Some(turn) = turns(&self.history()).1.pop() else { return Ok(None) };
+        self.undo.git = self.sandbox.program("git");
+        let restored = self.go_to(&turn, true)?;
+        self.log(Record::Redone { files: restored.files.clone() });
+        Ok(Some((turn, restored)))
+    }
+
+    /// Makes the files and the context as they were before a turn, or after it.
+    fn go_to(&mut self, turn: &Turn, after: bool) -> io::Result<Restored> {
+        let context = if after { &turn.context_after } else { &turn.context };
+        // Read before anything is changed: without it, nothing should be.
+        let kept = context.as_ref().map(|name| self.undo.kept(name)).transpose()?;
+        let restored = match &turn.files {
+            Some(files) => self.undo.restore(files, after)?,
+            None => Restored::default(),
+        };
+        let files = |files: &[std::path::PathBuf]| {
+            let mut names: Vec<String> = files.iter().take(NAMED).map(|f| f.display().to_string()).collect();
+            if files.len() > NAMED {
+                names.push(format!("{} more", files.len() - NAMED));
+            }
+            names.join(", ")
+        };
+        let note = if let Some(kept) = kept {
+            self.set_context(&kept)?;
+            // It does not know of the turn any more. Only these files still do.
+            match (&restored.kept[..], &turn.unkept) {
+                ([], None) => None,
+                ([], Some(_)) => Some("some files may no longer be as you know them".into()),
+                (names, _) => Some(format!("these files are no longer as you know them: {}", files(names))),
+            }
+        } else {
+            let what = if after { "brought your changes back in" } else { "took back what you changed in" };
+            (!restored.files.is_empty()).then(|| format!("the person {what}: {}", files(&restored.files)))
+        };
+        if let Some(note) = note {
+            self.note(&note);
+        }
+        self.session.save(&self.meta)?;
+        Ok(restored)
+    }
+
+    fn context(&self) -> io::Result<Vec<u8>> {
+        let kept = Kept { told: self.meta.told.clone(), messages: self.transcript.items().to_vec() };
+        Ok(serde_json::to_vec(&kept)?)
+    }
+
+    /// Goes on with another context. What it begins with is in the cache still, as far as the two are the same.
+    fn set_context(&mut self, kept: &[u8]) -> io::Result<()> {
+        let Kept { told, messages } = serde_json::from_slice(kept)?;
+        self.ends.retain(|end| *end <= messages.len());
+        (self.edited, self.cache_entry) = (false, None);
+        self.meta.told = told;
+        self.transcript.replace(messages)
+    }
+}

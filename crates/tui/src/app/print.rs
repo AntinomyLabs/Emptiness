@@ -224,9 +224,11 @@ impl<W: Write> App<W> {
                 Record::Missed(miss) => self.print_miss(miss),
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
                 Record::Stopped { why } => self.print_stopped(why),
-                Record::Undone { files } => self.notice("undo", &names(files)),
-                Record::Redone { files } => self.notice("redo", &names(files)),
-                Record::Changed { .. } | Record::Unkept { .. } => {}
+                Record::Undone { files, .. } => {
+                    self.notice("undo", format!("Taken back.\n{}", names(files)).trim_end())
+                }
+                Record::Redone { files } => self.notice("redo", format!("Brought back.\n{}", names(files)).trim_end()),
+                Record::Began { .. } | Record::Changed { .. } | Record::Unkept { .. } | Record::Ended => {}
             }
         }
         self.end_stream();

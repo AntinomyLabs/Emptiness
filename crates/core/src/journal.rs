@@ -19,6 +19,10 @@ use crate::transcript::{Edit, Raw, role};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
+    /// A turn begins, with this context: a file in the repository of [`crate::undo`], if it could be kept.
+    Began {
+        context: Option<String>,
+    },
     /// What the person said.
     Message {
         text: String,
@@ -60,13 +64,17 @@ pub enum Record {
         after: String,
         since: u64,
     },
-    /// The turn may have changed files, but the ones from before could not be kept.
+    /// The turn may have changed files that could not be kept.
     Unkept {
         why: String,
     },
-    /// The person took the changes of a turn back, or brought them again.
+    /// The turn is over, and what it did to files is written down.
+    Ended,
+    /// The person took a turn back, or brought it again. The context is the one it left.
     Undone {
         files: Vec<PathBuf>,
+        #[serde(default)]
+        context: Option<String>,
     },
     Redone {
         files: Vec<PathBuf>,

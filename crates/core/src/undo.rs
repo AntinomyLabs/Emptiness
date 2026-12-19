@@ -1,4 +1,4 @@
-//! Takes back what a turn did to the files of a project.
+//! Takes back what a turn did to the files of a project, and keeps the context from before it.
 //!
 //! Before a command runs, the files it can be expected to change are put into a git repository of this program's own,
 //! and once more when the turn is over. The project's own repository has no part in it. The files are those of the
@@ -32,20 +32,31 @@ const IGNORED: &str = "node_modules/\ntarget/\n.venv/\nvenv/\n__pycache__/\n.DS_
 /// Every file is kept byte for byte, whatever the project's attributes say.
 const ATTRIBUTES: &str = "* -text -filter -ident -working-tree-encoding\n";
 
-/// The files around one turn.
-#[derive(Debug, Clone, PartialEq)]
+/// What is known of one turn.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Turn {
-    /// Trees in the repository.
+    /// What the person had said.
+    pub message: String,
+    /// The context it began with, and the one it left, if it was taken back: files in the repository.
+    pub context: Option<String>,
+    pub context_after: Option<String>,
+    /// `None` when no change is known.
+    pub files: Option<Files>,
+    /// Why some files it may have changed are not known.
+    pub unkept: Option<String>,
+}
+
+/// The files around one turn, as trees in the repository.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Files {
     before: String,
     after: String,
     /// When it began, in seconds since 1970.
     since: u64,
-    /// What the person had said.
-    pub message: String,
 }
 
-impl Turn {
-    pub fn began(&self) -> SystemTime {
+impl Files {
+    fn began(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(self.since)
     }
 }
@@ -71,10 +82,8 @@ pub struct Undo {
     covered: Vec<PathBuf>,
     left_out: HashSet<PathBuf>,
     before: Option<String>,
-    /// Why the changes of this turn are not known.
-    failed: Option<String>,
-    /// Why some files cannot be taken back.
-    pub gap: Option<String>,
+    /// Why some files it may change are not known.
+    unkept: Option<String>,
 }
 
 impl Undo {
@@ -83,26 +92,37 @@ impl Undo {
         Self { git: "git".into(), store, index, cwd: real(cwd), ..Self::default() }
     }
 
-    /// Forgets the turn before.
-    pub fn begin(&mut self) {
+    /// Forgets the turn before, and keeps the context this one begins with.
+    pub fn begin(&mut self, context: &[u8]) -> Option<String> {
         self.since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.covered.clear();
         self.left_out.clear();
-        (self.before, self.failed) = (None, None);
+        (self.before, self.unkept) = (None, None);
+        self.keep(context).ok()
+    }
+
+    /// Puts something into the repository, and returns the name it has there.
+    pub fn keep(&self, content: &[u8]) -> io::Result<String> {
+        self.prepare()?;
+        let name = output(self.git(&self.cwd, &self.index).args(["hash-object", "-w", "--stdin"]), content)?;
+        Ok(String::from_utf8_lossy(&name).trim().to_string())
+    }
+
+    pub fn kept(&self, name: &str) -> io::Result<Vec<u8>> {
+        output(self.git(&self.cwd, &self.index).args(["cat-file", "blob", name]), b"")
     }
 
     /// Keeps the files a command may change, as they are now.
     pub fn cover(&mut self, command: &str) {
         if too_wide(&self.cwd) {
-            self.gap = Some("This folder is too large to keep track of its files.".into());
+            self.unkept = Some("This folder is too large to keep track of its files.".into());
         } else if let Err(e) = self.try_cover(command) {
             self.fail(&e);
         }
     }
 
     fn fail(&mut self, why: &io::Error) {
-        let why = format!("The files could not be kept: {why}");
-        (self.gap, self.failed) = (Some(why.clone()), Some(why));
+        (self.before, self.unkept) = (None, Some(format!("The files could not be kept: {why}.")));
     }
 
     fn try_cover(&mut self, command: &str) -> io::Result<()> {
@@ -121,7 +141,7 @@ impl Undo {
                     new.push(folder);
                 }
                 Err(_) => {
-                    self.gap = Some(format!("{} is too large to keep track of.", self.cwd.join(&folder).display()));
+                    self.unkept = Some(format!("{} is too large to keep track of.", self.cwd.join(&folder).display()));
                     // At least the files the command names.
                     let named: Vec<PathBuf> = named.into_iter().filter(|f| !self.cwd.join(f).is_dir()).collect();
                     files.extend(named.iter().cloned());
@@ -138,31 +158,28 @@ impl Undo {
         Ok(())
     }
 
-    /// The trees before and after the turn, if it changed something, or why that is not known.
-    pub fn finish(&mut self) -> Option<Record> {
-        if let Some(why) = self.failed.take() {
-            return Some(Record::Unkept { why });
-        }
-        let before = self.before.take()?;
-        let after = (|| {
-            let covered = self.covered.clone();
-            let mut files = Vec::new();
-            for path in &covered {
-                files.extend(self.files_below(path)?.files);
-            }
-            // What was there and is not known would look new, and be deleted when the turn is taken back.
-            files.retain(|f| !f.ancestors().any(|above| self.left_out.contains(above)));
-            self.update(&covered, files)?;
-            self.tree(&self.index)
-        })();
-        match after {
-            Ok(after) if after != before => Some(Record::Changed { before, after, since: self.since }),
-            Ok(_) => None,
+    /// The trees before and after the turn, if it changed something, and why some changes are not known.
+    pub fn finish(&mut self) -> Vec<Record> {
+        let changed = self.before.take().and_then(|before| match self.files_now() {
+            Ok(after) => (after != before).then_some(Record::Changed { before, after, since: self.since }),
             Err(e) => {
                 self.fail(&e);
-                Some(Record::Unkept { why: self.failed.take()? })
+                None
             }
+        });
+        changed.into_iter().chain(self.unkept.take().map(|why| Record::Unkept { why })).collect()
+    }
+
+    /// The tree of what is covered.
+    fn files_now(&mut self) -> io::Result<String> {
+        let mut files = Vec::new();
+        for path in &self.covered {
+            files.extend(self.files_below(path)?.files);
         }
+        // What was there and is not known would look new, and be deleted when the turn is taken back.
+        files.retain(|f| !f.ancestors().any(|above| self.left_out.contains(above)));
+        self.update(&self.covered, files)?;
+        self.tree(&self.index)
     }
 
     /// What a command can be expected to change, relative to the working directory: folders or files, each with the
@@ -317,7 +334,7 @@ impl Undo {
     }
 
     /// Makes the files as they were before a turn, or, with `again`, as they were after it.
-    pub fn restore(&self, turn: &Turn, again: bool) -> io::Result<Restored> {
+    pub fn restore(&self, turn: &Files, again: bool) -> io::Result<Restored> {
         let (from, to) = if again { (&turn.before, &turn.after) } else { (&turn.after, &turn.before) };
         let index = self.index.with_extension("now");
         let git = |args: &[&str]| output(self.git(&self.cwd, &index).args(args), b"");
@@ -422,22 +439,46 @@ impl Undo {
 
 /// The turns that can be taken back and those that can be brought again, the next one last.
 pub fn turns(records: &[Record]) -> (Vec<Turn>, Vec<Turn>) {
-    let (mut done, mut undone, mut message) = (Vec::new(), Vec::new(), "");
+    let (mut done, mut undone): (Vec<Turn>, Vec<Turn>) = Default::default();
+    // Older sessions do not say where a turn began. Of those, the ones that changed files are known.
+    let (mut marked, mut message) = (false, String::new());
+    let mut open = false;
+    let cut_off = |done: &mut Vec<Turn>, open: bool| {
+        if let Some(turn) = done.last_mut().filter(|_| open) {
+            turn.unkept = Some("The program was ended during that turn.".into());
+        }
+    };
     for record in records {
         match record {
-            Record::Message { text } => message = text,
-            Record::Changed { before, after, since } => {
-                let (before, after, message) = (before.clone(), after.clone(), message.to_string());
-                done.push(Turn { before, after, since: *since, message });
+            Record::Began { context } => {
+                cut_off(&mut done, open);
+                (marked, open) = (true, true);
+                done.push(Turn { context: context.clone(), ..Turn::default() });
                 undone.clear();
             }
-            // Taking back an earlier one would leave this one's changes in between.
-            Record::Unkept { .. } => (done, undone) = (Vec::new(), Vec::new()),
-            Record::Undone { .. } => undone.extend(done.pop()),
-            Record::Redone { .. } => done.extend(undone.pop()),
+            Record::Changed { .. } | Record::Unkept { .. } if !marked => {
+                done.push(Turn { message: message.clone(), ..Turn::default() });
+                undone.clear();
+            }
+            Record::Ended => open = false,
+            Record::Undone { .. } => cut_off(&mut done, std::mem::take(&mut open)),
+            _ => {}
+        }
+        match (record, done.last_mut()) {
+            (Record::Message { text }, Some(turn)) if marked && turn.message.is_empty() => turn.message = text.clone(),
+            (Record::Message { text }, _) => message = text.clone(),
+            (Record::Changed { before, after, since }, Some(turn)) => {
+                turn.files = Some(Files { before: before.clone(), after: after.clone(), since: *since });
+            }
+            (Record::Unkept { why }, Some(turn)) => turn.unkept = Some(why.clone()),
+            (Record::Undone { context, .. }, Some(_)) => {
+                undone.extend(done.pop().map(|turn| Turn { context_after: context.clone(), ..turn }));
+            }
+            (Record::Redone { .. }, _) => done.extend(undone.pop()),
             _ => {}
         }
     }
+    cut_off(&mut done, open);
     (done, undone)
 }
 
@@ -576,15 +617,18 @@ mod tests {
         fn read(&self, path: &str) -> Option<String> {
             fs::read_to_string(self.cwd.join(path)).ok()
         }
-        fn turn(&mut self, commands: &[&str]) -> Option<Turn> {
-            self.undo.begin();
+        fn turn(&mut self, commands: &[&str]) -> Option<Files> {
+            let context = self.undo.begin(b"a context");
             for command in commands {
                 self.undo.cover(command);
                 let status = Command::new("bash").args(["-c", command]).current_dir(&self.cwd).status().unwrap();
                 assert!(status.success(), "{command}");
             }
-            let record = self.undo.finish()?;
-            turns(&[Record::Message { text: "do it".into() }, record]).0.pop()
+            let began = [Record::Began { context }, Record::Message { text: "do it".into() }];
+            let turn = turns(&[&began[..], &self.undo.finish()].concat()).0.pop()?;
+            assert_eq!(self.undo.kept(turn.context.as_ref()?).unwrap(), b"a context");
+            assert_eq!(turn.message, "do it");
+            turn.files
         }
         fn names(files: &[PathBuf]) -> Vec<&str> {
             files.iter().map(|f| f.to_str().unwrap()).collect()
@@ -610,7 +654,6 @@ mod tests {
         let all = "for f in *.txt; do echo more >> \"$f\"; done; echo exit >> run.sh; rm -r gone link; \
                    mkdir -p new/deep; echo x > new/deep/c; mv 'old name.txt' 'new name.txt'";
         let turn = p.turn(&["true", all]).unwrap();
-        assert_eq!(turn.message, "do it");
 
         let back = p.undo.restore(&turn, false).unwrap();
         assert_eq!(back.kept, Vec::<PathBuf>::new());
@@ -712,14 +755,15 @@ mod tests {
     fn a_turn_whose_files_are_not_known_is_not_passed_over() {
         let mut p = Place::new("unkept");
         p.write("a", "1");
-        p.undo.begin();
+        p.undo.begin(b"");
         p.undo.cover("make");
         fs::write(p.undo.index.with_extension("index.lock"), "").unwrap();
         p.write("a", "2");
-        let record = p.undo.finish().unwrap();
-        assert!(matches!(record, Record::Unkept { .. }), "{record:?}");
+        let records = p.undo.finish();
+        assert!(matches!(records[..], [Record::Unkept { .. }]), "{records:?}");
         let before = Record::Changed { before: "a".into(), after: "b".into(), since: 0 };
-        assert!(turns(&[before, record]).0.is_empty(), "an earlier turn is not taken back in its place");
+        let last = turns(&[&[before], &records[..]].concat()).0.pop().unwrap();
+        assert!(last.files.is_none() && last.unkept.is_some(), "an earlier turn is not taken back in its place");
     }
 
     #[test]
@@ -759,17 +803,35 @@ mod tests {
     #[test]
     fn turns_are_taken_back_one_after_the_other() {
         let changed = |n: &str| Record::Changed { before: n.into(), after: n.into(), since: 0 };
-        let (undone, redone) = (Record::Undone { files: Vec::new() }, Record::Redone { files: Vec::new() });
+        let undone = Record::Undone { files: Vec::new(), context: Some("after".into()) };
+        let redone = Record::Redone { files: Vec::new() };
         let names = |records: &[Record]| {
             let (done, undone) = turns(records);
-            let name = |turns: Vec<Turn>| turns.into_iter().map(|t| t.before).collect::<String>();
+            let name = |turns: Vec<Turn>| turns.into_iter().map(|t| t.files.unwrap().before).collect::<String>();
             (name(done), name(undone))
         };
-        let mut records = vec![changed("a"), changed("b"), undone.clone(), undone];
+        let mut records = vec![changed("a"), changed("b"), undone.clone(), undone.clone()];
         assert_eq!(names(&records), ("".into(), "ba".into()));
         records.push(redone);
         assert_eq!(names(&records), ("a".into(), "b".into()));
         records.push(changed("c"));
         assert_eq!(names(&records), ("ac".into(), "".into()));
+
+        // Since turns are marked, those that changed no file are known too, and what is said during one is part of it.
+        let began = |n: &str| Record::Began { context: Some(n.into()) };
+        let said = |n: &str| Record::Message { text: n.into() };
+        records.extend([began("1"), said("d"), said("more"), changed("d"), began("2"), said("e"), undone.clone()]);
+        let (done, taken_back) = turns(&records);
+        assert_eq!((done.len(), done[2].message.as_str(), done[2].context.as_deref()), (3, "d", Some("1")));
+        assert_eq!((taken_back[0].message.as_str(), taken_back[0].context_after.as_deref()), ("e", Some("after")));
+        records.push(began("3"));
+        assert!(turns(&records).1.is_empty(), "after a new message there is no way forward");
+
+        // The program was killed during those that have no end.
+        records.extend([began("4"), Record::Ended, began("5")]);
+        let done = turns(&records).0;
+        assert_eq!([3, 4, 5].map(|n| done[n].unkept.is_some()), [true, false, true], "{done:?}");
+        records.push(undone);
+        assert!(turns(&records).1[0].unkept.is_some());
     }
 }

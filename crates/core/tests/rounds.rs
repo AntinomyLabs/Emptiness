@@ -133,9 +133,11 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     let history = r.agent.history();
     let kinds: Vec<_> = history.iter().map(|r| serde_json::to_value(r).unwrap()["kind"].clone()).collect();
     let round = ["round", "command"];
-    let expected = [&["message"][..], &round, &["update"], &round, &["edited", "answer", "round", "changed"]].concat();
+    let expected =
+        [&["began", "message"][..], &round, &["update"], &round, &["edited", "answer", "round", "changed", "ended"]]
+            .concat();
     assert_eq!(kinds, expected);
-    let Record::Edited { edit, .. } = &history[6] else { panic!("{history:#?}") };
+    let Record::Edited { edit, .. } = &history[7] else { panic!("{history:#?}") };
     assert!(edit.removed[0].starts_with("output: 1 2 3"), "{edit:?}");
 }
 
@@ -730,26 +732,82 @@ async fn an_image_that_is_added_leaves_everything_that_was_sent_in_the_cache() {
 }
 
 #[tokio::test]
-async fn the_person_takes_back_what_a_turn_changed() {
+async fn the_person_takes_back_a_turn() {
     let script = |n, _: &Value| match n {
-        0 => now(vec![bash("t1", "look", "cat *.txt")]),
-        1 => now(vec![bash("t2", "write", "for f in *.txt; do echo two > $f; done; echo new > made")]),
+        0 => now(vec![say("Hello.")]),
+        1 => now(vec![bash("t1", "look", "cat *.txt; seq 1 6000")]),
+        2 => now(vec![bash("t2", "write", "for f in *.txt; do echo two > $f; done; echo new > made")]),
         _ => now(vec![say("Done.")]),
     };
     let mut r = rig("undo", Box::new(script));
-    std::fs::write(r.dir.join("a.txt"), "one\n").unwrap();
+    let a = r.dir.join("a.txt");
+    std::fs::write(&a, "one\n").unwrap();
     assert!(r.agent.undo().unwrap().is_none());
+    r.agent.turn("hi").await.unwrap();
+    let (items, context) = (r.agent.transcript().items().len(), r.agent.meter().context);
     r.agent.turn("change it").await.unwrap();
+    let after = r.agent.transcript().items().len();
 
     let (turn, restored) = r.agent.undo().unwrap().unwrap();
     assert_eq!((turn.message.as_str(), restored.files), ("change it", vec!["a.txt".into(), PathBuf::from("made")]));
-    assert_eq!(std::fs::read_to_string(r.dir.join("a.txt")).unwrap(), "one\n");
-    assert!(!r.dir.join("made").exists() && r.agent.undo().unwrap().is_none());
-
-    // It is still known after a restart, and so is what the model has to hear about it.
-    let mut r = r.restarted("opus", "high");
-    r.agent.turn("why?").await.unwrap();
-    assert!(r.sent(3)["messages"].to_string().contains("the person took back what you changed in: a.txt, made"));
+    assert!(std::fs::read_to_string(&a).unwrap() == "one\n" && !r.dir.join("made").exists());
+    assert_eq!((r.agent.transcript().items().len(), r.agent.meter().context), (items, context));
     r.agent.redo().unwrap().unwrap();
-    assert_eq!(std::fs::read_to_string(r.dir.join("a.txt")).unwrap(), "two\n");
+    assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), r.agent.transcript().items().len()), ("two\n", after));
+    r.agent.undo().unwrap().unwrap();
+
+    // The same after a restart. The model never hears of it, and what came before is still in the cache.
+    let mut r = r.restarted("opus", "high");
+    assert_eq!(r.agent.transcript().items().len(), items);
+    r.agent.turn("do it otherwise").await.unwrap();
+    let sent = r.sent(4)["messages"].as_array().unwrap().clone();
+    assert!(sent.len() == items + 1 && !sent.last().unwrap().to_string().contains("change it"), "{sent:?}");
+    assert_eq!(sent[0]["content"][0]["text"], r.sent(0)["messages"][0]["content"][0]["text"]);
+    assert!(r.agent.meter().last.hit_rate().unwrap() > 90, "{:?}", r.agent.meter());
+    assert!(r.agent.redo().unwrap().is_none(), "a new message leaves what was taken back behind");
+
+    // Back to the beginning, which is told again where it runs.
+    assert_eq!(r.agent.undo().unwrap().unwrap().0.message, "do it otherwise");
+    assert_eq!(r.agent.undo().unwrap().unwrap().0.message, "hi");
+    assert!(r.agent.undo().unwrap().is_none() && r.agent.transcript().is_empty());
+    r.agent.turn("hi again").await.unwrap();
+    let first = r.sent(5)["messages"].clone();
+    assert!(first.as_array().unwrap().len() == 1 && first.to_string().contains("<environment>"), "{first}");
+}
+
+#[tokio::test]
+async fn a_context_that_was_shortened_in_a_turn_is_whole_again() {
+    let script = |n, _: &Value| match n {
+        0 => now(vec![bash("t1", "", "echo a long story")]),
+        2 => now(vec![bash("t2", "", &edit("m[:] = [m[0]]"))]),
+        _ => now(vec![say("ok")]),
+    };
+    let mut r = rig("undo-edit", Box::new(script));
+    std::fs::write(r.dir.join("mine"), "1").unwrap();
+    r.agent.turn("one").await.unwrap();
+    let before: Vec<String> = r.agent.transcript().items().iter().map(|m| m.get().to_string()).collect();
+    r.agent.effort = "low".into();
+    r.agent.turn("two").await.unwrap();
+    assert!(!r.agent.transcript().items().iter().any(|m| m.get().contains("a long story")));
+    r.agent.undo().unwrap().unwrap();
+    let again: Vec<String> = r.agent.transcript().items().iter().map(|m| m.get().to_string()).collect();
+    assert_eq!(again, before, "byte for byte, or the cache would not know it");
+    r.agent.turn("three").await.unwrap();
+    let sent = r.sent(4)["messages"].to_string();
+    assert!(sent.contains("a long story") && !sent.contains("your edited context is in use"), "{sent}");
+    assert_eq!(sent.matches("output_config").count(), 1, "the effort is said again: {sent}");
+}
+
+#[tokio::test]
+async fn the_model_hears_of_files_that_are_not_as_it_knows_them() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t", "", "echo 2 | tee a b") } else { say("ok") }]);
+    let mut r = rig("undo-kept", Box::new(script));
+    std::fs::write(r.dir.join("a"), "1").unwrap();
+    std::fs::write(r.dir.join("b"), "1").unwrap();
+    r.agent.turn("go").await.unwrap();
+    std::fs::write(r.dir.join("a"), "mine").unwrap();
+    let restored = r.agent.undo().unwrap().unwrap().1;
+    assert_eq!((restored.files, restored.kept), (vec!["b".into()], vec![PathBuf::from("a")]));
+    r.agent.turn("next").await.unwrap();
+    assert!(r.sent(2)["messages"].to_string().contains("these files are no longer as you know them: a"));
 }

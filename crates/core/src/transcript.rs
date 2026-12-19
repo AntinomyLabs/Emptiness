@@ -241,6 +241,13 @@ impl Transcript {
         Ok(())
     }
 
+    /// Goes on with other messages.
+    pub fn replace(&mut self, items: Vec<Raw>) -> io::Result<()> {
+        self.items = items;
+        self.pending = false;
+        self.save()
+    }
+
     /// Goes back to the last accepted context, keeping what the person has said since.
     pub fn rollback(&mut self) -> io::Result<bool> {
         if !self.pending || !self.good.exists() {

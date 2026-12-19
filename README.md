@@ -64,7 +64,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
-| `/undo`, `/redo` | Take back what the last turn changed in files, or bring it back |
+| `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
 | `/workspace` | Show, add or remove writable folders |
 | `/sandbox` | Choose what commands may do, and open or close the network |
 | `/yolo` | Turn the sandbox and all questions off, or back on |
@@ -86,7 +86,9 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 
 The model can ask for several commands at once. They run one after another, so that a later one can build on an earlier one. Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
 
-`/undo` takes back everything a turn did to the files of your project, named or not, and can be repeated for earlier turns, also after a restart. A file that changed since then is left alone. What you change yourself while a turn runs counts as part of it; `/redo` brings it back. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
+`/undo` takes back the last turn as if it had never been: the model forgets it, the files of your project are as they were before it, and your message is in the input again, to be changed and sent once more. It can be repeated for earlier turns, also after a restart, and the prompt cache stays valid. `/redo` brings a turn back until you send something new.
+
+Every change to a file counts, whether a command named the file or not. A file that changed since then is left alone, and the model is told. What you change yourself while a turn runs counts as part of it; `/redo` brings it back. Other effects of commands stay, on a database or a server for example. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies, of files and of the context, are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
 
 When the agent finishes or has a question while you are in another window, the terminal notifies you.
 

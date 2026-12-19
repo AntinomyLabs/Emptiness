@@ -3,7 +3,7 @@
 
 mod cache;
 mod commands;
-mod files;
+mod turns;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -132,8 +132,7 @@ impl Agent {
     ) -> io::Result<Self> {
         let lock = session.lock()?;
         let transcript = Transcript::open(&session.dir, &session.trace)?;
-        let mut undo = Undo::new(session.home(), &session.trace, &session.cwd);
-        undo.git = sandbox.program("git");
+        let undo = Undo::new(session.home(), &session.trace, &session.cwd);
         let mut meta = session.load();
         if meta.told.prompt.is_empty() {
             (meta.told.prompt, meta.told.instructions) = (PROMPT.into(), PROMPT.into());
@@ -201,6 +200,7 @@ impl Agent {
         let started = Instant::now();
         self.cancel.reset();
         self.adopt_edit(true)?;
+        self.begin_turn().await?;
         if self.meta.told.provider != self.model.provider {
             self.transcript.hand_over();
             self.meta.told.provider = self.model.provider.into();
@@ -210,7 +210,6 @@ impl Agent {
         }
         self.note_effort();
         self.log(Record::Message { text: text.into() });
-        self.undo.begin();
         let limits = self.sandbox.describe();
         if self.meta.told.title.is_empty() {
             self.meta.told.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
@@ -231,7 +230,7 @@ impl Agent {
         self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
         self.session.save(&self.meta)?;
-        self.finish_files().await;
+        self.finish_turn().await;
         match &end {
             Ok(End::Interrupted) => self.log(Record::Interrupted),
             Ok(End::Stopped(why)) => self.log(Record::Stopped { why: why.clone() }),
