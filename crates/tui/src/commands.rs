@@ -12,7 +12,7 @@ use emptiness_core::{EFFORTS, Mode, Model, Session, models};
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
 use crate::format::{ago, dollars, short, tilde};
-use crate::host::Host;
+use crate::host::{Host, no_session};
 use crate::line::{Ink, Line};
 use crate::menu::Item;
 use crate::options::{pick_effort, pick_mode, pick_model};
@@ -177,8 +177,12 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
         ui.app.replay(&host.agent.history(), REPLAYED);
         return Ok(());
     }
-    if past.is_empty() || !id.is_empty() {
-        ui.app.notice("resume", "There is no earlier session in this directory.");
+    if past.is_empty() {
+        ui.app.notice("resume", &no_session(&Session::all(&home()), &host.cwd));
+        return Ok(());
+    }
+    if !id.is_empty() {
+        ui.app.notice("resume", "There is no such session in this folder.");
         return Ok(());
     }
     let here = host.agent.transcript().path().parent().map(Path::to_path_buf);

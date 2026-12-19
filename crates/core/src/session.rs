@@ -73,22 +73,30 @@ impl Session {
         Ok(session)
     }
 
-    /// The sessions that were started in `cwd`, the last used one first.
-    pub fn past(home: &Path, cwd: &Path) -> Vec<Past> {
+    /// Every session in which something was said, the last used one first.
+    pub fn all(home: &Path) -> Vec<Past> {
         let ids = fs::read_dir(home.join("sessions")).into_iter().flatten().flatten();
         let mut all: Vec<Past> = ids
             .filter_map(|e| {
-                let session = Self::at(home, &e.file_name().into_string().ok()?, cwd);
+                let mut session = Self::at(home, &e.file_name().into_string().ok()?, Path::new(""));
                 let used = fs::metadata(session.dir.join("transcript.json")).and_then(|m| m.modified()).ok()?;
-                let Meta { cwd: of, mut title, .. } = session.load();
-                if of == cwd && title.is_empty() {
-                    title = first_words(&session);
-                }
-                (of == cwd).then_some(Past { session, title, used })
+                let Meta { cwd, title, .. } = session.load();
+                session.cwd = cwd;
+                Some(Past { session, title, used })
             })
             .collect();
         all.sort_by_key(|p| std::cmp::Reverse(p.used));
         all
+    }
+
+    /// Those that were started in `cwd`.
+    pub fn past(home: &Path, cwd: &Path) -> Vec<Past> {
+        let mut past = Self::all(home);
+        past.retain(|p| p.session.cwd == cwd);
+        for untitled in past.iter_mut().filter(|p| p.title.is_empty()) {
+            untitled.title = first_words(&untitled.session);
+        }
+        past
     }
 
     /// The session that was used last in `cwd`.

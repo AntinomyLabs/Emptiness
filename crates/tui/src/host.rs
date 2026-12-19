@@ -1,12 +1,13 @@
 //! The agent, and everything it takes to replace it with one for another session.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use emptiness_core::session::home;
+use emptiness_core::session::{Past, home};
 use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::format::{ago, tilde};
 use crate::options::Options;
 
 /// Everything a session needs, to open this one and the ones after `/new`.
@@ -32,7 +33,7 @@ impl Host {
         let (sender, events) = unbounded_channel();
         let (asks, questions) = unbounded_channel();
         let session = if options.resume {
-            Session::last(&home(), &cwd).ok_or("there is no earlier session in this directory")?
+            Session::last(&home(), &cwd).ok_or_else(|| no_session(&Session::all(&home()), &cwd))?
         } else {
             Session::create(&home(), &cwd).map_err(|e| format!("{}: {e}", home().display()))?
         };
@@ -65,5 +66,43 @@ impl Host {
         (new.refresh_after, new.person) = (old.refresh_after, self.person.clone());
         self.agent = new;
         Ok(())
+    }
+}
+
+/// Says that there is no session to go back to in `cwd`, and where there are some.
+pub fn no_session(all: &[Past], cwd: &Path) -> String {
+    let mut text = format!("no earlier session in {}", tilde(cwd));
+    let mut folders: Vec<&Past> = Vec::new();
+    for past in all.iter().filter(|p| p.session.cwd.is_dir()) {
+        if folders.iter().all(|f| f.session.cwd != past.session.cwd) {
+            folders.push(past);
+        }
+    }
+    if !folders.is_empty() {
+        text += "\nThese folders have some; start emptiness there to go on:";
+    }
+    for past in folders.iter().take(5) {
+        text += &format!("\n  {}   {}", tilde(&past.session.cwd), ago(past.used));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    #[test]
+    fn where_the_other_sessions_are() {
+        let past = |cwd: &str| {
+            let session = Session { dir: PathBuf::new(), trace: PathBuf::new(), cwd: cwd.into() };
+            Past { session, title: String::new(), used: SystemTime::now() }
+        };
+        let all = [past("/usr"), past("/not/there/any/more"), past("/bin"), past("/usr")];
+        let expected = "no earlier session in /tmp\nThese folders have some; start emptiness there to go on:\n  \
+                        /usr   just now\n  /bin   just now";
+        assert_eq!(no_session(&all, Path::new("/tmp")), expected);
+        assert_eq!(no_session(&[], Path::new("/tmp")), "no earlier session in /tmp");
     }
 }
