@@ -27,7 +27,7 @@ use cache::CacheEntry;
 
 pub use cache::REFRESH_AFTER;
 
-/// The same in every new session, so that it is in the cache already.
+/// What a session is told at the beginning.
 const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
 /// How often a request is tried.
 const ATTEMPTS: u32 = 6;
@@ -358,7 +358,10 @@ impl Agent {
             }
             Adopted::Edited(edit) => {
                 self.meta.context = edit.tokens_after as u64;
-                self.edited = true;
+                (self.edited, self.cache_entry) = (true, None);
+                // What comes before the change is in the cache still, and a mark there finds it.
+                self.ends.retain(|end| *end < edit.first_changed);
+                self.ends.push(edit.first_changed);
                 self.meta.notes.push(format!(
                     "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{}",
                     edit.messages_before,

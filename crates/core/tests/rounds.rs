@@ -105,7 +105,10 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
 
     let m = third["messages"].as_array().unwrap();
     assert_eq!(m[2]["content"][0]["content"], "wrote file.txt");
-    assert_eq!(m[1], second["messages"][1], "what came before the edit is untouched, its thinking included");
+    let mut before = m[1].clone();
+    let mark = before["content"][1].as_object_mut().unwrap().remove("cache_control");
+    assert!(mark.is_some(), "what comes before the change is looked for in the cache");
+    assert_eq!(before, second["messages"][1], "what came before the edit is untouched, its thinking included");
     assert_eq!(m[4]["content"][0]["type"], "tool_use", "the later thinking is gone: it belongs to the old context");
     assert!(m[5]["content"][0]["content"].as_str().unwrap().contains("[exit 0"));
     assert!(m[6]["content"].as_str().unwrap().contains("your edited context is in use: 4 -> 4 messages"));
@@ -332,6 +335,40 @@ async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
 
 /// The sessions of an older version go on with what that one said at the beginning, and hear what is new at the end.
 #[tokio::test]
+async fn an_edit_far_back_leaves_what_is_before_it_in_the_cache() {
+    let change = edit(
+        "k = [j for j, x in enumerate(m) if x['role'] == 'user' and x['content'][0]['type'] == 'tool_result'][12]\n\
+         m[k]['content'][0]['content'] = 'short'",
+    );
+    let mut r = rig(
+        "far",
+        Box::new(move |n, _| match n {
+            0..24 => now(vec![think(""), bash(&format!("t{n}"), "", &format!("yes 'line {n}' | head -c 12000"))]),
+            24 => now(vec![think(""), bash("e", "", &change)]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    r.agent.turn("go").await.unwrap();
+    let last = r.agent.meter().last;
+    assert!((45..60).contains(&last.hit_rate().unwrap()), "half of it comes before the change: {last:?}");
+}
+
+#[tokio::test]
+async fn a_note_never_follows_an_answer() {
+    // The message between them goes, and the note that came with it stays.
+    let change =
+        edit("del m[[k for k, x in enumerate(m) if x['content'][0] == {'type': 'text', 'text': 'second'}][0]]");
+    let mut r = rig("note", Box::new(move |n, _| now(vec![if n == 1 { bash("t1", "", &change) } else { say("ok") }])));
+    r.agent.turn("first").await.unwrap();
+    r.agent.note("something happened");
+    r.agent.turn("second").await.unwrap();
+    let sent = r.sent(2)["messages"].as_array().unwrap().clone();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert!(!roles.windows(2).any(|w| w == ["assistant", "system"]), "the API refuses that: {roles:?}");
+    assert!(sent[2].to_string().contains("something happened"), "{sent:?}");
+}
+
+#[tokio::test]
 async fn a_newer_program_leaves_the_cache_as_it_is() {
     let r = rig("newer", Box::new(|n, _| now(vec![if n == 0 { bash("t1", "", "seq 1 6000") } else { say("ok") }])));
     let old = Session::create(&r.home, &r.dir).unwrap();
@@ -398,8 +435,8 @@ async fn an_image_the_api_cannot_read_is_taken_back_out() {
     );
 }
 
-/// One turn with a command that takes `seconds`, and a refresh due every 300 ms.
-async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> Rig {
+/// One turn with a command that takes `seconds`, and a refresh due after so many milliseconds.
+async fn long_command(name: &str, seconds: f32, refresh_after: u64, answer: Option<(u16, u64)>) -> Rig {
     let mut r = rig(
         name,
         Box::new(move |n, _| match n {
@@ -408,7 +445,7 @@ async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> R
             _ => now(vec![say("Done.")]),
         }),
     );
-    r.agent.refresh_after = Some(Duration::from_millis(300));
+    r.agent.refresh_after = Some(Duration::from_millis(refresh_after));
     *r.mock.refresh_answer.lock().unwrap() = answer;
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     r
@@ -422,7 +459,7 @@ fn refreshes_of_the_long_command(r: &Rig) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_long_command_keeps_the_cache_alive() {
-    let r = long_command("refresh", 1.65, None).await;
+    let r = long_command("refresh", 1.65, 300, None).await;
     let refreshes = refreshes_of_the_long_command(&r);
     assert!((3..=5).contains(&refreshes.len()), "{}", refreshes.len());
     let mut again = r.sent(1);
@@ -442,7 +479,7 @@ async fn a_long_command_keeps_the_cache_alive() {
 
 #[tokio::test]
 async fn a_refresh_that_finds_no_cache_is_the_last() {
-    let r = long_command("refresh-miss", 1.5, Some((200, 500))).await;
+    let r = long_command("refresh-miss", 1.5, 300, Some((200, 500))).await;
     assert_eq!(refreshes_of_the_long_command(&r).len(), 1);
     let all = r.mock.refreshes.lock().unwrap().len() as u64;
     assert_eq!(r.agent.meter().refreshes, all, "it was paid for all the same");
@@ -451,7 +488,7 @@ async fn a_refresh_that_finds_no_cache_is_the_last() {
 
 #[tokio::test]
 async fn a_service_that_refuses_refreshes_is_not_asked_again() {
-    let mut r = long_command("refresh-refused", 1.0, Some((400, 0))).await;
+    let mut r = long_command("refresh-refused", 1.0, 300, Some((400, 0))).await;
     assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
     assert!(r.agent.refresh_after.is_none() && r.agent.meter().refreshes == 0);
     assert!(!r.seen().iter().any(|e| matches!(e, Event::Retrying { .. })));
@@ -459,7 +496,7 @@ async fn a_service_that_refuses_refreshes_is_not_asked_again() {
 
 #[tokio::test]
 async fn a_short_command_and_a_stopped_one_refresh_nothing() {
-    let r = long_command("refresh-short", 0.05, None).await;
+    let r = long_command("refresh-short", 0.05, 5_000, None).await;
     assert!(r.mock.refreshes.lock().unwrap().is_empty());
 }
 

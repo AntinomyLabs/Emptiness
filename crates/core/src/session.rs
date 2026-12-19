@@ -194,6 +194,7 @@ fn first_words(session: &Session) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Mode;
 
     #[test]
     fn the_last_session_is_the_one_of_this_directory() {
@@ -213,7 +214,6 @@ mod tests {
         first.save(&Meta { cwd: a.clone(), title: "fix it".into(), ..Meta::default() }).unwrap();
         let past = Session::past(&home, &a);
         assert_eq!(past.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["fix it"]);
-        use crate::sandbox::Mode;
         // Going back to an older session makes it the last one.
         let second = Session::create(&home, &a).unwrap();
         fs::write(second.dir.join("transcript.json"), "{}").unwrap();

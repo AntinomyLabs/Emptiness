@@ -191,8 +191,10 @@ impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(Some(self.items.len()))?;
         for (i, item) in self.items.iter().enumerate() {
-            let next = self.items.get(i + 1).map(|m| role(m));
-            if role(item) == "system" && !(self.system_notes && matches!(next.as_deref(), None | Some("assistant"))) {
+            let is = |at: Option<usize>, who| at.and_then(|at| self.items.get(at)).is_none_or(|m| role(m) == who);
+            // After what the person said, and before an answer or at the end: an edit can leave it anywhere.
+            let in_place = !is(i.checked_sub(1), "assistant") && is(Some(i + 1), "assistant");
+            if role(item) == "system" && !(self.system_notes && in_place) {
                 let mut v = parse(item);
                 v["role"] = "user".into();
                 seq.serialize_element(&v)?;

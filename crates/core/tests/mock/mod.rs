@@ -1,6 +1,8 @@
 //! A stand-in for the Messages API on localhost: it streams scripted replies and keeps what it was sent.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -66,11 +68,11 @@ impl Mock {
         let (refreshes, refresh_answer) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)));
         let (kept_refreshes, answer_refresh) = (refreshes.clone(), refresh_answer.clone());
         std::thread::spawn(move || {
-            let mut before = Vec::new();
+            let mut known = HashSet::new();
             for stream in listener.incoming().flatten() {
                 let Some((head, body)) = read(&stream) else { continue };
                 if body["max_tokens"] == 0 {
-                    let usage = cached(&mut before.clone(), &body);
+                    let usage = cached(&mut known.clone(), &body);
                     kept_refreshes.lock().unwrap().push(body);
                     let answer = *answer_refresh.lock().unwrap();
                     let _ = refreshed(stream, usage, answer);
@@ -78,7 +80,7 @@ impl Mock {
                 }
                 let n = kept.lock().unwrap().len();
                 let answer = script(n, &body);
-                let usage = cached(&mut before, &body);
+                let usage = cached(&mut known, &body);
                 kept.lock().unwrap().push(body);
                 kept_heads.lock().unwrap().push(head);
                 std::thread::spawn(move || drop(write(stream, answer, usage)));
@@ -109,22 +111,59 @@ fn read(stream: &TcpStream) -> Option<(String, Value)> {
     Some((head, serde_json::from_slice(&body).ok()?))
 }
 
-/// What the API's prompt cache would do: what is the same as in the last request, from the start on, is read; the rest
-/// is written. About four characters are a token.
-fn cached(before: &mut Vec<String>, body: &Value) -> Value {
-    let mut now = vec![format!("{}{}", body["system"], body["tools"])];
-    now.extend(body["messages"].as_array().into_iter().flatten().map(|m| {
-        let mut m = m.clone();
-        for block in m["content"].as_array_mut().into_iter().flatten() {
-            block.as_object_mut().map(|b| b.remove("cache_control"));
+/// What the prompt cache would do, with about four characters to a token. `known` holds what is in it, each entry as
+/// the hash of everything up to its end.
+///
+/// With Claude an entry ends at a mark, and a request finds those that end at one of its own marks or up to twenty
+/// places before it, where calls in a row are one place, and so are results. Others, which know no marks, keep
+/// everything that was sent.
+fn cached(known: &mut HashSet<u64>, body: &Value) -> Value {
+    let marks = body.get("cache_control").is_some();
+    let mut blocks = vec![("start", format!("{}{}", body["system"], body["tools"]), false)];
+    for message in body["messages"].as_array().into_iter().flatten() {
+        let content = match &message["content"] {
+            Value::Array(blocks) => blocks.clone(),
+            text => vec![json!({"type": "text", "text": text})],
+        };
+        for mut block in content {
+            let marked = block.as_object_mut().unwrap().remove("cache_control").is_some();
+            let kind = match block["type"].as_str() {
+                Some("tool_use") => "tool_use",
+                Some("tool_result") => "tool_result",
+                _ => "other",
+            };
+            blocks.push((kind, format!("{}{block}", message["role"]), marked || !marks));
         }
-        m.to_string()
-    }));
-    let same = now.iter().zip(before.iter()).take_while(|(a, b)| a == b).count();
-    let tokens = |parts: &[String]| parts.iter().map(String::len).sum::<usize>() / 4;
-    let (read, written) = (tokens(&now[..same]), tokens(&now[same..]));
-    *before = now;
-    json!({"input_tokens": 3, "cache_read_input_tokens": read, "cache_creation_input_tokens": written})
+    }
+    blocks.last_mut().unwrap().2 = true;
+
+    let (mut hash, mut size) = (DefaultHasher::new(), 0);
+    let ends: Vec<(u64, usize)> = blocks
+        .iter()
+        .map(|(_, text, _)| {
+            text.hash(&mut hash);
+            size += text.len() / 4;
+            (hash.finish(), size)
+        })
+        .collect();
+    let found = |mark: usize| {
+        let mut places = 1;
+        for at in (0..=mark).rev() {
+            if known.contains(&ends[at].0) {
+                return ends[at].1;
+            }
+            let in_a_row = at > 0 && blocks[at].0 == blocks[at - 1].0 && blocks[at].0 != "other";
+            places += usize::from(!in_a_row);
+            if places > 20 {
+                break;
+            }
+        }
+        0
+    };
+    let marked: Vec<usize> = (0..blocks.len()).filter(|at| blocks[*at].2).collect();
+    let read = marked.iter().map(|mark| found(*mark)).max().unwrap_or(0);
+    known.extend(marked.iter().map(|mark| ends[*mark].0));
+    json!({"input_tokens": 3, "cache_read_input_tokens": read, "cache_creation_input_tokens": size - read})
 }
 
 fn refreshed(mut s: TcpStream, mut usage: Value, answer: Option<(u16, u64)>) -> std::io::Result<()> {
