@@ -6,7 +6,10 @@
 
 The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
 
-Written in Rust. Works with Claude models. The sandbox is macOS only for now.
+Written in Rust. Works with Claude models.
+
+> [!NOTE]
+> Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS; other systems are not supported yet.
 
 ## Quickstart
 
