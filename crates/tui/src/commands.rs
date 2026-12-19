@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::terminal;
+use emptiness_core::agent::WORTH_A_WORD;
 use emptiness_core::provider::Provider;
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
@@ -147,12 +148,30 @@ fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
     }
     match pick_effort(level, model.efforts) {
         Ok(effort) => {
+            let changed = model.effort(&host.agent.effort) != effort;
+            let price = price_of_new_effort(model, host.agent.meter().context).filter(|_| changed);
             settings::set("effort", &effort);
             host.agent.effort = effort;
             ui.app.sync(&host.agent);
+            if let Some(price) = price {
+                ui.app.notice("effort", &price);
+            }
         }
         Err(why) => ui.app.notice("effort", &why),
     }
+}
+
+/// What a change costs where it makes the cache useless.
+fn price_of_new_effort(model: &Model, context: u64) -> Option<String> {
+    let (read, write) = model.cache_cost(context);
+    (!model.effort_inside && context >= WORTH_A_WORD).then(|| {
+        format!(
+            "This model reads the effort at the beginning of a conversation, so the cache is probably lost: the next \
+             request may pay for all {} tokens again, about {} more.",
+            short(context),
+            dollars(write - read)
+        )
+    })
 }
 
 async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<()> {

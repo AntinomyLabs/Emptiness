@@ -31,6 +31,7 @@ const DEEPSEEK: Model = Model {
     peak_hours: &[1..4, 6..10],
     cache_life: None,
     efforts: &["low", "high", "max"],
+    effort_inside: false,
     thinking: Thinking::Plain,
     // There a system message would take the place of the prompt.
     system_notes: false,

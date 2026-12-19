@@ -28,20 +28,12 @@ pub struct Session {
 #[serde(default)]
 pub struct Meta {
     pub cwd: PathBuf,
-    /// The beginning of the first message, to tell sessions apart.
-    pub title: String,
-    /// What every request begins with: the program's instructions when the session began. Everything after them is in
-    /// the cache only as long as they stay the same, so a newer version of the program does not replace them.
-    pub prompt: String,
-    /// The program's instructions as the model last heard them.
-    pub instructions: String,
-    /// Who wrote the last replies.
-    pub provider: String,
+    #[serde(flatten)]
+    pub told: Told,
     /// The model and effort of the last request, and when it was answered, in seconds since 1970.
     pub asked: String,
     pub answered_at: u64,
     pub round: u64,
-    pub context: u64,
     /// The whole session, and its last round.
     pub usage: Usage,
     pub last: Usage,
@@ -52,6 +44,26 @@ pub struct Meta {
     pub refresh_cost: f64,
     /// Seconds spent working.
     pub seconds: f64,
+}
+
+/// What is true of the context as it is now. When the person goes back to an earlier one, this goes back with it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Told {
+    /// The beginning of the first message, to tell sessions apart.
+    pub title: String,
+    /// What every request begins with: the program's instructions when the session began. Everything after them is in
+    /// the cache only as long as they stay the same, so a newer version of the program does not replace them.
+    pub prompt: String,
+    /// The program's instructions as the model last heard them.
+    pub instructions: String,
+    /// The effort when the session began. It is at the beginning of every request as well, see
+    /// [`crate::provider::Model::effort_inside`].
+    pub effort: String,
+    /// Who wrote the last replies.
+    pub provider: String,
+    /// Its size in tokens.
+    pub context: u64,
     /// The limits of the sandbox as the model last heard them.
     pub limits: String,
     /// What the model is told with the next message.
@@ -111,9 +123,9 @@ impl Session {
             .filter_map(|e| {
                 let mut session = Self::at(home, &e.file_name().into_string().ok()?, Path::new(""));
                 let used = fs::metadata(session.dir.join("transcript.json")).and_then(|m| m.modified()).ok()?;
-                let Meta { cwd, title, .. } = session.load();
+                let Meta { cwd, told, .. } = session.load();
                 session.cwd = cwd;
-                Some(Past { session, title, used })
+                Some(Past { session, title: told.title, used })
             })
             .collect();
         all.sort_by_key(|p| std::cmp::Reverse(p.used));
@@ -211,7 +223,8 @@ mod tests {
         let old = r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "<environment>\n</environment>\n\nan  old one"}]}]}"#;
         fs::write(first.dir.join("transcript.json"), old).unwrap();
         assert_eq!(Session::past(&home, &a)[0].title, "an old one");
-        first.save(&Meta { cwd: a.clone(), title: "fix it".into(), ..Meta::default() }).unwrap();
+        let told = Told { title: "fix it".into(), ..Told::default() };
+        first.save(&Meta { cwd: a.clone(), told, ..Meta::default() }).unwrap();
         let past = Session::past(&home, &a);
         assert_eq!(past.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["fix it"]);
         // Going back to an older session makes it the last one.

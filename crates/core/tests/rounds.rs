@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use emptiness_core::Person;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
-use emptiness_core::session::Meta;
+use emptiness_core::session::{Meta, Told};
 use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
@@ -249,7 +249,7 @@ async fn interrupting_a_command_answers_every_call() {
 async fn a_session_goes_on_after_a_restart() {
     let mut r = rig("resume", Box::new(|_, _| now(vec![say("one")])));
     r.agent.turn("first").await.unwrap();
-    let mut r = r.restarted("sonnet", "low");
+    let mut r = r.restarted("sonnet", "high");
     let agent = &mut r.agent;
     assert_eq!(agent.meter().round, 1);
     agent.turn("second").await.unwrap();
@@ -373,7 +373,8 @@ async fn a_newer_program_leaves_the_cache_as_it_is() {
     let r = rig("newer", Box::new(|n, _| now(vec![if n == 0 { bash("t1", "", "seq 1 6000") } else { say("ok") }])));
     let old = Session::create(&r.home, &r.dir).unwrap();
     let said = || "Old words.".to_string();
-    old.save(&Meta { provider: "claude".into(), prompt: said(), instructions: said(), ..old.load() }).unwrap();
+    let told = Told { provider: "claude".into(), prompt: said(), instructions: said(), ..Told::default() };
+    old.save(&Meta { told, ..old.load() }).unwrap();
     let (mut before, _events) = agent(&r.home, old.clone(), &r.mock.url, "opus", "high");
     before.turn("one").await.unwrap();
     drop(before);
@@ -433,6 +434,38 @@ async fn an_image_the_api_cannot_read_is_taken_back_out() {
     assert!(
         r.sent(2).to_string().contains("image/png") && !r.sent(3)["messages"].to_string().contains("\"media_type\"")
     );
+}
+
+#[tokio::test]
+async fn the_effort_can_change_and_the_cache_stays() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "seq 1 6000") } else { say("ok") }]);
+    let mut r = rig("effort", Box::new(script));
+    for (text, effort) in [("one", "high"), ("two", "low"), ("three", "low"), ("four", "max")] {
+        r.agent.effort = effort.into();
+        r.agent.turn(text).await.unwrap();
+    }
+    assert!((0..5).all(|n| r.sent(n)["output_config"]["effort"] == "high"), "the beginning stays as it was");
+    let last = r.sent(4)["messages"].as_array().unwrap().clone();
+    let changes: Vec<_> = (0..last.len()).filter(|i| last[*i].get("output_config").is_some()).collect();
+    let efforts: Vec<_> = changes.iter().map(|i| last[*i]["output_config"]["effort"].clone()).collect();
+    assert_eq!(efforts, ["low", "max"]);
+    for (change, text) in changes.iter().zip(["two", "four"]) {
+        assert_eq!((&last[*change]["role"], &last[*change]["content"]), (&"system".into(), &serde_json::json!([])));
+        assert!(last[change + 1]["content"].to_string().contains(text), "it goes before the message: {last:?}");
+    }
+    assert!(r.agent.meter().last.hit_rate().unwrap() > 95, "{:?}", r.agent.meter());
+    assert!(!r.seen().iter().any(|e| matches!(e, Event::Missed(_))));
+
+    // These take it only at the beginning.
+    for (n, model) in [(5, "claude-sonnet-5"), (6, "deepseek")] {
+        r.agent.model = Model::find(model).unwrap();
+        r.agent.turn("next").await.unwrap();
+        assert_eq!(r.sent(n)["output_config"]["effort"], "max");
+        assert!(!r.sent(n)["messages"].to_string().contains("output_config"));
+    }
+    r.agent.model = Model::find("opus").unwrap();
+    r.agent.turn("last").await.unwrap();
+    assert_eq!(r.sent(7)["output_config"]["effort"], "max", "with another provider it begins anew");
 }
 
 /// One turn with a command that takes `seconds`, and a refresh due after so many milliseconds.

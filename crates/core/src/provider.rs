@@ -116,6 +116,9 @@ pub struct Model {
     pub cache_life: Option<Duration>,
     /// Those of [`EFFORTS`] that it knows.
     pub efforts: &'static [&'static str],
+    /// Takes a change of the effort inside the conversation. Elsewhere it is at the beginning of every request, and a
+    /// change costs the whole cache.
+    pub effort_inside: bool,
     pub thinking: Thinking,
     /// Takes system messages inside the conversation.
     pub system_notes: bool,
@@ -269,6 +272,7 @@ impl Failure {
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub model: Model,
+    /// The one at the beginning. With [`Model::effort_inside`] later ones are among the items.
     pub effort: &'a str,
     pub prompt: &'a str,
     pub items: &'a [Raw],

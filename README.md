@@ -151,6 +151,8 @@ What was sent before comes from the prompt cache and costs a fraction. Editing i
 
 The status line shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
 
+`/effort` leaves the cache as it is with Claude, which takes the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
+
 The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
 Sessions are kept in `~/.emptiness`, and each can be open in one window at a time. They contain command output and changed files, which may include sensitive data.

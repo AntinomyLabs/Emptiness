@@ -119,8 +119,12 @@ fn read(stream: &TcpStream) -> Option<(String, Value)> {
 /// everything that was sent.
 fn cached(known: &mut HashSet<u64>, body: &Value) -> Value {
     let marks = body.get("cache_control").is_some();
-    let mut blocks = vec![("start", format!("{}{}", body["system"], body["tools"]), false)];
+    let start = ["model", "system", "tools", "output_config"].map(|field| body[field].to_string()).concat();
+    let mut blocks = vec![("start", start, false)];
     for message in body["messages"].as_array().into_iter().flatten() {
+        if let Some(changed) = message.get("output_config") {
+            blocks.push(("other", changed.to_string(), false));
+        }
         let content = match &message["content"] {
             Value::Array(blocks) => blocks.clone(),
             text => vec![json!({"type": "text", "text": text})],

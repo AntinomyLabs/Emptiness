@@ -68,7 +68,7 @@ impl Agent {
             if files.len() > NAMED {
                 names.push(format!("{} more", files.len() - NAMED));
             }
-            self.meta.notes.push(format!("[harness] the person {what}: {}", names.join(", ")));
+            self.meta.told.notes.push(format!("[harness] the person {what}: {}", names.join(", ")));
             self.session.save(&self.meta)?;
         }
         Ok(())

@@ -158,6 +158,18 @@ impl Transcript {
         self.items.push(item);
     }
 
+    /// From the next message of the person on, the model puts this much effort into its replies.
+    pub fn push_effort(&mut self, effort: &str) {
+        let item = raw(&json!({"role": "system", "content": [], "output_config": {"effort": effort}}));
+        self.since_good.push(item.clone());
+        self.items.push(item);
+    }
+
+    /// The effort that was asked for last inside the conversation.
+    pub fn effort(&self) -> Option<String> {
+        self.items.iter().rev().find_map(|m| effort_in(m))
+    }
+
     /// Something the harness says. Where the model takes system messages inside a conversation it is one, which must
     /// follow a user message; anywhere else it is user text.
     pub fn push_note(&mut self, text: &str, system_notes: bool) {
@@ -346,10 +358,11 @@ impl Transcript {
         dropped
     }
 
-    /// Prepares the conversation for another provider: thinking and extra fields mean nothing outside the one they are
-    /// from, or are refused there.
+    /// Prepares the conversation for another provider: thinking, the effort and extra fields mean nothing outside the
+    /// one they are from, or are refused there.
     pub fn hand_over(&mut self) {
         self.strip_thinking(0);
+        self.items.retain(|m| effort_in(m).is_none());
         for item in self.items.iter_mut().filter(|i| i.get().contains("\"tool_use\"")) {
             let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
             for call in v["content"].as_array_mut().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
@@ -403,6 +416,16 @@ pub fn role(m: &RawValue) -> String {
         role: String,
     }
     serde_json::from_str::<Role>(m.get()).map(|r| r.role).unwrap_or_default()
+}
+
+/// The effort a message asks for, if that is all it does.
+pub fn effort_in(m: &RawValue) -> Option<String> {
+    if !m.get().contains("\"output_config\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(m.get()).ok()?;
+    let alone = v["content"].as_array().is_some_and(Vec::is_empty);
+    v["output_config"]["effort"].as_str().filter(|_| alone).map(str::to_string)
 }
 
 /// The text a person would read in a message: its text blocks.

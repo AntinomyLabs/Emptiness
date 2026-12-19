@@ -15,12 +15,14 @@ use super::{
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
 use crate::bash;
-use crate::transcript::{Raw, role};
+use crate::transcript::{Raw, effort_in, role};
 
 const ID: &str = "claude";
 /// `thinking-binding-controls`: an invalid thinking block is dropped and reported instead of failing the request.
 /// `thinking-display-updates`: what the model says between commands arrives as text.
-const BETAS: &str = "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18";
+/// `mid-conversation-output-config`: the effort can change without a new beginning.
+const BETAS: &str = "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,\
+                     mid-conversation-output-config-2026-07-01";
 const MAX_TOKENS: u32 = 64_000;
 /// The API allows four cache breakpoints; the automatic one on the last message is the fourth.
 const CACHE_POINTS: usize = 3;
@@ -37,6 +39,7 @@ const CLAUDE: Model = Model {
     peak_hours: &[],
     cache_life: Some(Duration::from_secs(300)),
     efforts: &EFFORTS,
+    effort_inside: true,
     thinking: Thinking::Signed,
     system_notes: true,
 };
@@ -53,6 +56,7 @@ pub const MODELS: [Model; 5] = [
         output: 10.0,
         cache_read: 0.2,
         cache_write: 2.5,
+        effort_inside: false,
         system_notes: false,
         ..CLAUDE
     },
@@ -173,28 +177,33 @@ fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>
         messages: Conversation {
             items: request.items,
             marked: cache_points(request.ends, request.items),
-            system_notes: request.model.system_notes,
+            model: request.model,
         },
     }
 }
 
-/// The conversation as it goes out: the transcript as it is, with cache marks. System messages become user text where
-/// the API does not take them.
+/// The conversation as it goes out: the transcript as it is, with cache marks. Where the API does not take them, system
+/// messages become user text, and changes of the effort are left out.
 struct Conversation<'a> {
     items: &'a [Raw],
     /// The messages that get a mark.
     marked: Vec<usize>,
-    system_notes: bool,
+    model: Model,
 }
 
 impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.items.len()))?;
+        let mut seq = s.serialize_seq(None)?;
         for (i, item) in self.items.iter().enumerate() {
-            let is = |at: Option<usize>, who| at.and_then(|at| self.items.get(at)).is_none_or(|m| role(m) == who);
             // After what the person said, and before an answer or at the end: an edit can leave it anywhere.
-            let in_place = !is(i.checked_sub(1), "assistant") && is(Some(i + 1), "assistant");
-            if role(item) == "system" && !(self.system_notes && in_place) {
+            let in_place = || {
+                !next_is("assistant", self.items[..i].iter().rev()) && next_is("assistant", self.items[i + 1..].iter())
+            };
+            if effort_in(item).is_some() {
+                if self.model.effort_inside {
+                    seq.serialize_element(item)?;
+                }
+            } else if role(item) == "system" && !(self.model.system_notes && in_place()) {
                 let mut v = parse(item);
                 v["role"] = "user".into();
                 seq.serialize_element(&v)?;
@@ -206,6 +215,11 @@ impl Serialize for Conversation<'_> {
         }
         seq.end()
     }
+}
+
+/// Whether the next message that says something is from them, or there is none.
+fn next_is<'a>(who: &str, mut messages: impl Iterator<Item = &'a Raw>) -> bool {
+    messages.find(|m| effort_in(m).is_none()).is_none_or(|m| role(m) == who)
 }
 
 /// Where the last requests ended.
@@ -262,18 +276,28 @@ mod tests {
             text("user", "d"),
             message("system", "last".into()),
         ];
-        let send = |system_notes| {
-            let marked = cache_points(&[2, 4], &items);
-            serde_json::to_value(Conversation { items: &items, marked, system_notes }).unwrap()
+        let send = |name: &str, items: &[Raw]| {
+            let (marked, model) = (cache_points(&[2, 4], items), Model::find(name).unwrap());
+            serde_json::to_value(Conversation { items, marked, model }).unwrap()
         };
         let roles = |v: &Value| {
             v.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect::<Vec<_>>()
         };
-        let v = send(true);
+        let v = send("opus", &items);
         assert_eq!(roles(&v), ["user", "system", "assistant", "user", "user", "user", "system"]);
         let marks: Vec<usize> = (0..7).filter(|&i| v[i]["content"][0].get("cache_control").is_some()).collect();
         assert_eq!(marks, [0, 3]);
-        assert!(!roles(&send(false)).contains(&"system".to_string()));
+        assert!(!roles(&send("claude-sonnet-5", &items)).contains(&"system".to_string()));
+
+        let effort =
+            crate::transcript::raw(&json!({"role": "system", "content": [], "output_config": {"effort": "low"}}));
+        let items =
+            [&items[..1], std::slice::from_ref(&effort), &items[1..3], std::slice::from_ref(&effort), &items[3..4]]
+                .concat();
+        let v = send("opus", &items);
+        assert_eq!(roles(&v), ["user", "system", "system", "assistant", "system", "user"]);
+        assert_eq!((&v[2]["content"], &v[4]["output_config"]["effort"]), (&"kept".into(), &"low".into()));
+        assert_eq!(roles(&send("claude-sonnet-5", &items)), ["user", "user", "assistant", "user"]);
     }
 
     #[test]

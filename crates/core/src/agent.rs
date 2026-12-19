@@ -25,7 +25,7 @@ use crate::transcript::{Adopted, Edit, Transcript, message, said};
 use crate::undo::Undo;
 use cache::CacheEntry;
 
-pub use cache::REFRESH_AFTER;
+pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
 
 /// What a session is told at the beginning.
 const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
@@ -135,10 +135,10 @@ impl Agent {
         let mut undo = Undo::new(session.home(), &session.trace, &session.cwd);
         undo.git = sandbox.program("git");
         let mut meta = session.load();
-        if meta.prompt.is_empty() {
-            (meta.prompt, meta.instructions) = (PROMPT.into(), PROMPT.into());
+        if meta.told.prompt.is_empty() {
+            (meta.told.prompt, meta.told.instructions) = (PROMPT.into(), PROMPT.into());
         }
-        let wrote = models().into_iter().find(|m| m.provider == meta.provider).unwrap_or(model);
+        let wrote = models().into_iter().find(|m| m.provider == meta.told.provider).unwrap_or(model);
         let journal = Journal::open(&session.trace, transcript.items(), wrote.thinking)?;
         Ok(Self {
             model,
@@ -172,7 +172,7 @@ impl Agent {
         let m = &self.meta;
         Meter {
             round: m.round,
-            context: m.context,
+            context: m.told.context,
             window: self.model.window,
             cost: m.cost,
             usage: m.usage,
@@ -201,21 +201,23 @@ impl Agent {
         let started = Instant::now();
         self.cancel.reset();
         self.adopt_edit(true)?;
-        if self.meta.provider != self.model.provider {
+        if self.meta.told.provider != self.model.provider {
             self.transcript.hand_over();
-            self.meta.provider = self.model.provider.into();
+            self.meta.told.provider = self.model.provider.into();
             // Nothing of it is in the cache there.
-            (self.meta.prompt, self.meta.instructions) = (PROMPT.into(), PROMPT.into());
+            (self.meta.told.prompt, self.meta.told.instructions) = (PROMPT.into(), PROMPT.into());
+            self.meta.told.effort.clear();
         }
+        self.note_effort();
         self.log(Record::Message { text: text.into() });
         self.undo.begin();
         let limits = self.sandbox.describe();
-        if self.meta.title.is_empty() {
-            self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        if self.meta.told.title.is_empty() {
+            self.meta.told.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         }
         if self.transcript.is_empty() {
             self.transcript.push_user(&(self.session.environment(&self.sandbox) + text));
-            self.meta.limits = limits;
+            self.meta.told.limits = limits;
         } else {
             self.transcript.push_user(text);
             self.note_instructions();
@@ -268,13 +270,15 @@ impl Agent {
                 self.transcript.push(message("user", results));
                 self.adopt_edit(false)?;
                 if stopped {
-                    self.meta.notes.push("[harness] the person interrupted you.".into());
+                    self.meta.told.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
                 }
             }
             match reply.stop {
                 Stop::ContextFull => return Ok(End::Stopped(CONTEXT_FULL.into())),
-                Stop::MaxTokens => self.meta.notes.push("[harness] your reply was cut off at the output limit.".into()),
+                Stop::MaxTokens => {
+                    self.meta.told.notes.push("[harness] your reply was cut off at the output limit.".into())
+                }
                 _ if matches!(self.transcript.items().last(), Some(m) if crate::transcript::role(m) == "assistant") => {
                     return Ok(End::Done);
                 }
@@ -288,7 +292,7 @@ impl Agent {
                 self.emit(Event::Delivered(text));
             }
             let seconds = before + started.elapsed().as_secs_f64();
-            self.meta.notes.push(self.status(seconds));
+            self.meta.told.notes.push(self.status(seconds));
             self.flush_notes();
             self.transcript.save()?;
             self.session.save(&self.meta)?;
@@ -301,25 +305,40 @@ impl Agent {
 
     /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
     fn note_instructions(&mut self) {
-        if self.meta.instructions != PROMPT {
+        if self.meta.told.instructions != PROMPT {
             let note =
                 format!("[harness] this program is newer now. In place of what it said at the beginning:\n{PROMPT}");
-            self.meta.notes.push(note);
-            self.meta.instructions = PROMPT.into();
+            self.meta.told.notes.push(note);
+            self.meta.told.instructions = PROMPT.into();
         }
+    }
+
+    /// Where a change of the effort can be said inside the conversation it is, and what came before stays in the cache.
+    fn note_effort(&mut self) {
+        let wanted = self.model.effort(&self.effort);
+        if self.meta.told.effort.is_empty() || self.transcript.is_empty() {
+            self.meta.told.effort = wanted.into();
+        } else if self.model.effort_inside && self.transcript.effort().unwrap_or(self.first_effort().into()) != wanted {
+            self.transcript.push_effort(wanted);
+        }
+    }
+
+    /// The effort at the beginning of every request.
+    fn first_effort(&self) -> &str {
+        self.model.effort(if self.model.effort_inside { &self.meta.told.effort } else { &self.effort })
     }
 
     /// Tells the model something along with the person's next message.
     pub fn note(&mut self, text: &str) {
-        self.meta.notes.push(format!("[harness] {text}"));
+        self.meta.told.notes.push(format!("[harness] {text}"));
     }
 
     /// Tells the model about the sandbox again after something about it changed.
     fn note_limits(&mut self) {
         let limits = self.sandbox.describe();
-        if self.meta.limits != limits {
-            self.meta.notes.push(format!("[harness] sandbox: {limits}"));
-            self.meta.limits = limits;
+        if self.meta.told.limits != limits {
+            self.meta.told.notes.push(format!("[harness] sandbox: {limits}"));
+            self.meta.told.limits = limits;
         }
     }
 
@@ -329,7 +348,7 @@ impl Agent {
         format!(
             "[harness] round {} | context {} / {} tokens | in {} (cached {}) out {} | ${:.2} | {:.1} min",
             m.round,
-            grouped(m.context),
+            grouped(m.told.context),
             grouped(self.model.window),
             grouped(m.usage.sent()),
             grouped(m.usage.cache_read),
@@ -340,33 +359,34 @@ impl Agent {
     }
 
     fn flush_notes(&mut self) {
-        if !self.meta.notes.is_empty() {
-            let text = std::mem::take(&mut self.meta.notes).join("\n");
+        if !self.meta.told.notes.is_empty() {
+            let text = std::mem::take(&mut self.meta.told.notes).join("\n");
             self.transcript.push_note(&text, self.model.system_notes);
         }
     }
 
     fn adopt_edit(&mut self, by_person: bool) -> io::Result<()> {
-        match self.transcript.adopt_edit(self.meta.context as usize, self.model.thinking)? {
+        match self.transcript.adopt_edit(self.meta.told.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
                 self.meta
+                    .told
                     .notes
                     .push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
                 self.log(Record::EditRefused { why: why.clone() });
                 self.emit(Event::EditRefused(why));
             }
             Adopted::Edited(edit) => {
-                self.meta.context = edit.tokens_after as u64;
+                self.meta.told.context = edit.tokens_after as u64;
                 (self.edited, self.cache_entry) = (true, None);
                 // What comes before the change is in the cache still, and a mark there finds it.
                 self.ends.retain(|end| *end < edit.first_changed);
                 self.ends.push(edit.first_changed);
-                self.meta.notes.push(format!(
+                self.meta.told.notes.push(format!(
                     "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{}",
                     edit.messages_before,
                     edit.messages_after,
-                    grouped(self.meta.context),
+                    grouped(self.meta.told.context),
                     self.price_of(&edit)
                 ));
                 self.log(Record::Edited { edit: edit.clone(), by_person });
@@ -381,7 +401,7 @@ impl Agent {
         let miss = self.missed(&reply.usage);
         let (m, u) = (&mut self.meta, &reply.usage);
         m.round += 1;
-        m.context = u.context();
+        m.told.context = u.context();
         m.usage.add(u);
         m.last = *u;
         let cost = self.model.cost(u);
@@ -450,8 +470,8 @@ impl Agent {
         };
         let request = Request {
             model: self.model,
-            effort: self.model.effort(&self.effort),
-            prompt: &self.meta.prompt,
+            effort: self.first_effort(),
+            prompt: &self.meta.told.prompt,
             items: self.transcript.items(),
             ends: &self.ends,
         };
@@ -483,7 +503,7 @@ impl Agent {
                     self.transcript.push(said(heard.trim_end()));
                     self.log(Record::Answer { text: heard });
                 }
-                self.meta.notes.push("[harness] the person interrupted you.".into());
+                self.meta.told.notes.push("[harness] the person interrupted you.".into());
             }
         }
         outcome
@@ -493,7 +513,7 @@ impl Agent {
         if !self.transcript.rollback()? {
             return Ok(false);
         }
-        self.meta.notes.push(format!(
+        self.meta.told.notes.push(format!(
             "[harness] the API refused your edited context, so the last accepted one is back. What you did since then \
              is missing from it, but its effects on disk remain. The error: {}",
             failure.text

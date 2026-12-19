@@ -10,7 +10,7 @@ use crate::transcript::Edit;
 /// When an entry is refreshed, counted from the last time it was read.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
 /// Fewer tokens than this are not worth a word when the cache did not have them.
-const WORTH_A_WORD: u64 = 4_000;
+pub const WORTH_A_WORD: u64 = 4_000;
 /// After a pause of so many minutes, the pause is the likely reason.
 const PAUSE: u64 = 5;
 
@@ -65,8 +65,8 @@ impl Agent {
         let read_at = SystemTime::now();
         let request = Request {
             model: self.model,
-            effort: self.model.effort(&self.effort),
-            prompt: &self.meta.prompt,
+            effort: self.first_effort(),
+            prompt: &self.meta.told.prompt,
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
         };
@@ -99,7 +99,7 @@ impl Agent {
     /// What the last request had sent and this one did not find in the cache. Called once for every reply.
     pub(super) fn missed(&mut self, usage: &Usage) -> Option<Miss> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let asked = format!("{} {}", self.model.id, self.model.effort(&self.effort));
+        let asked = format!("{} {}", self.model.id, self.first_effort());
         let edited = std::mem::take(&mut self.edited);
         let before = std::mem::replace(&mut self.meta.asked, asked);
         let answered_at = std::mem::replace(&mut self.meta.answered_at, now);
