@@ -20,7 +20,7 @@ fn rig(name: &str, rows: u16, cols: u16) -> Rig {
     let session = Session::create(&dir, &dir).unwrap();
     let events = tokio::sync::mpsc::unbounded_channel().0;
     let sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
-    let accounts = Accounts::new(&dir);
+    let accounts = Accounts::with(&dir, emptiness_core::provider::all());
     let agent = Agent::new(accounts, session, Model::find("opus").unwrap(), "high", sandbox, events).unwrap();
     let screen = Screen::new(Vec::new(), Theme::dark(), cols as usize);
     let app = App::new(screen, (cols as usize, rows as usize), &agent);

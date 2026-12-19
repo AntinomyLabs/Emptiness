@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret};
+use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret, Store};
+use emptiness_core::keychain::Keychain;
 use emptiness_core::provider::{BoxFuture, Delta, Failure, Provider, Reply, Request, SignIn};
 use emptiness_core::{Accounts, Person, Question};
 use tokio::sync::mpsc::unbounded_channel;
@@ -129,4 +130,52 @@ async fn a_stored_sign_in_comes_before_the_environment() {
     std::fs::write(home.join("auth.json"), r#"{"other": {"type": "api_key", "kee": "s3cret"}}"#).unwrap();
     let failure = accounts.auth(&provider).await.unwrap_err();
     assert!(failure.text.contains("is not valid") && !failure.text.contains("s3cret"));
+}
+
+/// A keychain that exists for this test only, not the person's.
+#[cfg(target_os = "macos")]
+struct Throwaway(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Throwaway {
+    fn security(&self, args: &[&str]) -> bool {
+        std::process::Command::new("/usr/bin/security").args(args).arg(&self.0).output().unwrap().status.success()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Throwaway {
+    fn drop(&mut self) {
+        self.security(&["delete-keychain"]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn on_a_mac_sign_ins_are_in_the_keychain_and_a_file_moves_there() {
+    let (_, home) = accounts("keychain");
+    std::fs::create_dir_all(&home).unwrap();
+    let keychain = Throwaway(home.join("a \"test\".keychain-db"));
+    assert!(keychain.security(&["create-keychain", "-p", "made up"]));
+    let file = home.join("auth.json");
+    std::fs::write(&file, r#"{"other": {"type": "api_key", "key": "k-ü"}, "x": {"new": 1}}"#).unwrap();
+    let store = || Store::new(&home, Some(Keychain::at(&keychain.0, "someone's \\ home")));
+
+    let key = |k: &str| Some(Credential::ApiKey { key: Secret::new(k) });
+    assert_eq!(store().read("other").unwrap(), key("k-ü"));
+    assert!(!file.exists(), "nothing readable is left behind");
+    assert_eq!(store().read("other").unwrap(), key("k-ü"));
+    store().write("other", key("second").as_ref()).await.unwrap();
+    assert_eq!(store().read("other").unwrap(), key("second"));
+
+    // Too long for it: an error, and what was there stays.
+    let error = store().write("other", key(&"long ".repeat(2000)).as_ref()).await.unwrap_err();
+    assert!(!error.to_string().contains("long long"));
+    assert_eq!(store().read("other").unwrap(), key("second"));
+
+    store().write("other", None).await.unwrap();
+    assert_eq!(store().read("other").unwrap(), None);
+    store().write("x", None).await.unwrap();
+    assert_eq!(store().read("x").unwrap(), None);
+    assert!(!file.exists());
 }

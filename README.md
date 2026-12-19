@@ -33,7 +33,7 @@ Run `/login` and choose a provider:
 | Claude | Claude Console account or API key | `ANTHROPIC_API_KEY` |
 | DeepSeek | API key | `DEEPSEEK_API_KEY` |
 
-Usage is billed at API rates. Signing in with a Claude subscription is not supported.
+API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
 
 ## Usage
 
@@ -84,7 +84,7 @@ When the agent finishes or has a question while you are in another window, the t
 | Variable | |
 |---|---|
 | `EMPTINESS_MODEL`, `EMPTINESS_EFFORT`, `EMPTINESS_SANDBOX` | Defaults for the options above |
-| `EMPTINESS_HOME` | Where sessions and sign-ins are kept; `~/.emptiness` by default |
+| `EMPTINESS_HOME` | Where sessions and settings are kept; `~/.emptiness` by default |
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
@@ -111,6 +111,7 @@ Limits are enforced by macOS (Seatbelt) for the command and everything it starts
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
+- A command you allow to leave the sandbox can do what you can, which includes reading your sign-ins.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
 - Docker does not work inside the sandbox.
@@ -156,6 +157,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |

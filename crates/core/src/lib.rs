@@ -4,6 +4,7 @@ pub mod agent;
 pub mod ask;
 pub mod auth;
 pub mod bash;
+pub mod keychain;
 pub mod provider;
 pub mod sandbox;
 pub mod session;

@@ -209,8 +209,10 @@ impl Sandbox {
         repositories.iter().for_each(|g| g.protect(&mut r));
 
         // Sign-ins are nothing a command needs.
-        let ant = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/anthropic/credentials");
-        r.add("deny file-read*", &[("literal", &self.home.join("auth.json")), ("subpath", &ant)]);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let (ant, keychains) = (home.join(".config/anthropic/credentials"), home.join("Library/Keychains"));
+        let file = self.home.join("auth.json");
+        r.add("deny file-read*", &[("literal", &file), ("subpath", &ant), ("subpath", &keychains)]);
         r
     }
 }

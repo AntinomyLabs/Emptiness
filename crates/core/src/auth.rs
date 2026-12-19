@@ -1,8 +1,7 @@
 //! Sign-ins: where they are kept, which one a request gets, and renewing those that run out.
 //!
-//! A provider only knows how to obtain and renew a credential; it is stored here, one
-//! for each provider in `auth.json`, and the interface does the asking. A stored sign-in comes before one from the
-//! environment, because someone chose it here.
+//! A provider only knows how to obtain and renew a credential; it is stored here, and the interface does the asking. A
+//! stored sign-in comes before one from the environment, because someone chose it here.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::ask::Person;
+use crate::keychain::Keychain;
 use crate::provider::{self, Failure, Model, Provider, SignIn};
 
 /// A token with less time left than this is renewed before it is used.
@@ -84,31 +84,74 @@ pub enum Key {
     Ambient,
 }
 
-/// `auth.json`. Every change reads the file again under a lock, so that two processes cannot undo each other's.
+/// The sign-ins, one for each provider: in the Keychain, or where there is none in `auth.json`, which nobody else can
+/// read. Every change reads them again under a lock, so that two processes cannot undo each other's.
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
+    keychain: Option<Keychain>,
 }
 
 impl Store {
-    pub fn at(home: &Path) -> Self {
-        Self { path: home.join("auth.json") }
+    pub fn new(home: &Path, keychain: Option<Keychain>) -> Self {
+        let store = Self { path: home.join("auth.json"), keychain };
+        // A file from an earlier version moves into the Keychain. If that fails it stays, and is read as before.
+        if store.keychain.is_some() && store.path.exists() {
+            let _ = store.load().and_then(|all| store.save(&all));
+        }
+        store
+    }
+
+    /// Where they are, for the person.
+    fn place(&self) -> String {
+        match &self.keychain {
+            Some(_) => "the macOS Keychain".into(),
+            None => self.path.display().to_string(),
+        }
     }
 
     fn load(&self) -> io::Result<Map<String, Value>> {
-        match fs::read(&self.path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|e| io::Error::other(format!("{} is not valid: {e}", self.path.display()))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
-            Err(e) => Err(e),
+        let parse = |raw: &[u8], place: String| {
+            serde_json::from_slice::<Map<String, Value>>(raw)
+                .map_err(|e| io::Error::other(format!("{place} is not valid: {e}")))
+        };
+        let mut all = match &self.keychain {
+            Some(keychain) => keychain.read()?.map(|text| parse(text.as_bytes(), self.place())).transpose()?,
+            None => None,
         }
+        .unwrap_or_default();
+        match fs::read(&self.path) {
+            Ok(raw) => all.extend(parse(&raw, self.path.display().to_string())?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(all)
+    }
+
+    fn save(&self, all: &Map<String, Value>) -> io::Result<()> {
+        if let Some(keychain) = &self.keychain {
+            if all.is_empty() {
+                keychain.remove()?
+            } else {
+                keychain.write(&serde_json::to_string(all)?)?
+            }
+            return match fs::remove_file(&self.path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let _ = fs::remove_file(&tmp);
+        let mut file = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(all)?)?;
+        file.sync_all()?;
+        fs::rename(tmp, &self.path)
     }
 
     pub fn read(&self, provider: &str) -> io::Result<Option<Credential>> {
         let Some(v) = self.load()?.remove(provider) else { return Ok(None) };
         // Without the reason: it could quote what it failed on.
-        let unknown =
-            |_| io::Error::other(format!("the sign-in for {provider} in {} is not valid", self.path.display()));
+        let unknown = |_| io::Error::other(format!("the sign-in for {provider} in {} is not valid", self.place()));
         serde_json::from_value(v).map(Some).map_err(unknown)
     }
 
@@ -126,12 +169,7 @@ impl Store {
             Some(c) => all.insert(provider.into(), serde_json::to_value(c)?),
             None => all.remove(provider),
         };
-        let tmp = self.path.with_extension("json.tmp");
-        let _ = fs::remove_file(&tmp);
-        let mut file = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(&all)?)?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)
+        self.save(&all)
     }
 
     /// Held until the file is dropped. Beside `auth.json`, because that one is replaced with every change.
@@ -170,11 +208,13 @@ pub struct Accounts {
 
 impl Accounts {
     pub fn new(home: &Path) -> Self {
-        Self::with(home, provider::all())
+        let keychain = Keychain::login(&home.display().to_string());
+        Self { providers: provider::all(), store: Store::new(home, keychain) }
     }
 
+    /// With other providers, and without the person's Keychain, which a test has no business in.
     pub fn with(home: &Path, providers: Vec<Arc<dyn Provider>>) -> Self {
-        Self { providers, store: Store::at(home) }
+        Self { providers, store: Store::new(home, None) }
     }
 
     pub fn provider(&self, model: &Model) -> Arc<dyn Provider> {
@@ -188,7 +228,8 @@ impl Accounts {
 
     /// The first model there is a sign-in for.
     pub fn first_model(&self) -> Option<Model> {
-        provider::models().into_iter().find(|m| self.source(&*self.provider(m)).is_some())
+        let signed_in = self.providers.iter().find(|p| self.source(&***p).is_some())?;
+        provider::models().into_iter().find(|m| m.provider == signed_in.id())
     }
 
     /// Where the sign-in comes from that a request would use now.
@@ -241,7 +282,7 @@ impl Accounts {
         match provider.sign_in(person).await {
             SignIn::Done(credential) => {
                 let kept = self.store.write(provider.id(), Some(&credential)).await;
-                let said = format!("Signed in to {}. Stored in {}.", provider.name(), self.store.path.display());
+                let said = format!("Signed in to {}. The key is in {}.", provider.name(), self.store.place());
                 Some(kept.map(|()| said).map_err(|e| e.to_string()))
             }
             SignIn::Elsewhere(how) => Some(Ok(how)),

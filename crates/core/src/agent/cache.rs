@@ -109,8 +109,15 @@ mod tests {
         let session = Session::create(&dir, &dir).unwrap();
         let sandbox = Sandbox::new(crate::Mode::Workspace, &dir, &dir);
         let events = tokio::sync::mpsc::unbounded_channel().0;
-        let mut agent =
-            Agent::new(Accounts::new(&dir), session, Model::find("opus").unwrap(), "high", sandbox, events).unwrap();
+        let mut agent = Agent::new(
+            Accounts::with(&dir, crate::provider::all()),
+            session,
+            Model::find("opus").unwrap(),
+            "high",
+            sandbox,
+            events,
+        )
+        .unwrap();
         assert!(agent.time_to_refresh().is_none(), "nothing was sent yet");
 
         let cache_entry = |age: u64, spent: f64| {

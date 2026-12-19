@@ -109,6 +109,7 @@ async fn nothing_is_written_outside_the_workspace() {
             // This program's own files, where the next command's limits and its output come from.
             "touch $PLACE/home/auth.json",
             "cat $PLACE/home/auth.json",
+            "head -c 1 ~/Library/Keychains/login.keychain-db",
             "touch $PLACE/home/sessions/two/x",
             "ln -s ~/.zshrc $PLACE/home/sessions/one/outputs/r0001_1.txt",
             "touch $PLACE/home/sessions/one/.state/meta.json",
