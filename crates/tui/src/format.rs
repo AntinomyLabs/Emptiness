@@ -65,6 +65,16 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
+/// Files below each other, and only the first of many.
+pub fn names(files: &[PathBuf]) -> String {
+    const MOST: usize = 12;
+    let mut names: Vec<String> = files.iter().take(MOST).map(|f| format!("  {}", f.display())).collect();
+    if files.len() > MOST {
+        names.push(format!("  and {} more", files.len() - MOST));
+    }
+    names.join("\n")
+}
+
 pub fn ago(then: SystemTime) -> String {
     let minutes = then.elapsed().unwrap_or_default().as_secs() / 60;
     match minutes {

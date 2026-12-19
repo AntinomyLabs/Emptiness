@@ -9,7 +9,7 @@ use emptiness_core::{Finished, Record};
 use super::entry::{Entry, Unfolded};
 use super::{App, Block};
 use crate::diff::Diff;
-use crate::format::{indented, short};
+use crate::format::{indented, names, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 
@@ -193,6 +193,9 @@ impl<W: Write> App<W> {
                 }
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
                 Record::Stopped { why } => self.print_stopped(why),
+                Record::Undone { files } => self.notice("undo", &names(files)),
+                Record::Redone { files } => self.notice("redo", &names(files)),
+                Record::Changed { .. } => {}
             }
         }
         self.end_stream();

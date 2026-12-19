@@ -370,7 +370,7 @@ fn an_idle_screen_is_not_drawn() {
 
 #[test]
 fn the_first_screen_moves_until_something_is_said() {
-    let mut r = rig("opening", 30, 58);
+    let mut r = rig("opening", 40, 58);
     let note = "Edits files in this folder.".to_string();
     r.app.show_opening("~/project", std::slice::from_ref(&note));
     let shown = r.shown();
@@ -384,7 +384,7 @@ fn the_first_screen_moves_until_something_is_said() {
 
     r.write("/");
     let shown = r.shown();
-    assert!(shown.len() <= 30 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
+    assert!(shown.len() <= 40 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
     assert!(shown.iter().any(|l| l.contains(&note)));
 
     r.app.begin_turn("hello");

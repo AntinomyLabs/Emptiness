@@ -1,7 +1,8 @@
 //! Runs what the model asks for, inside the sandbox unless the person allows more.
 
+use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -64,6 +65,7 @@ impl Agent {
                 return outcome;
             }
         };
+        self.keep_files(&input.command).await;
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
         self.emit(Event::Started {
             command: input.command.clone(),
@@ -75,6 +77,7 @@ impl Agent {
         let result = match self.sandbox.command(&input.command, access, &self.session.dir) {
             Ok(mut command) => {
                 command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
+                command.env("PATH", with_programs(self.session.home()));
                 let cancel = self.cancel.clone();
                 self.keeping_cache(bash::run(command, input.timeout_s, &path, &cancel)).await
             }
@@ -166,6 +169,13 @@ impl Agent {
         }
         Ok(Some(access))
     }
+}
+
+/// Where commands look for programs: in this program's own folder for them too.
+fn with_programs(home: &Path) -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    let folders = std::iter::once(home.join("bin")).chain(std::env::split_paths(&path));
+    std::env::join_paths(folders).unwrap_or(path)
 }
 
 /// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.

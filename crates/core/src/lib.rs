@@ -5,12 +5,14 @@ pub mod ask;
 pub mod auth;
 pub mod bash;
 pub mod changes;
+pub mod edit;
 pub mod journal;
 pub mod keychain;
 pub mod provider;
 pub mod sandbox;
 pub mod session;
 pub mod transcript;
+pub mod undo;
 
 pub use agent::{Agent, End, Event, Inbox, Meter};
 pub use ask::{Person, Question};

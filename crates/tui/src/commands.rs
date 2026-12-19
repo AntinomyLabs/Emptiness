@@ -11,7 +11,7 @@ use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Mode, Model, Session, models};
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
-use crate::format::{ago, dollars, short, tilde};
+use crate::format::{ago, dollars, names, short, tilde};
 use crate::host::{Host, no_session};
 use crate::line::{Ink, Line};
 use crate::menu::Item;
@@ -20,7 +20,7 @@ use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
 
-pub const COMMANDS: [(&str, &str); 13] = [
+pub const COMMANDS: [(&str, &str); 15] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -28,6 +28,8 @@ pub const COMMANDS: [(&str, &str); 13] = [
     ("/context", "see what fills the context; edit opens it"),
     ("/history", "read everything that happened in the session"),
     ("/copy", "copy the last answer"),
+    ("/undo", "take back the last changes to files"),
+    ("/redo", "bring them back"),
     ("/workspace", "choose which folders can be changed"),
     ("/sandbox", "choose what commands may do"),
     ("/login", "sign in"),
@@ -57,6 +59,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/context" => show_context(ui, host),
         "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
+        "/undo" | "/redo" => restore_files(ui, host, name == "/redo"),
         "/workspace" => change_workspace(ui, host, rest),
         "/sandbox" => change_sandbox(ui, host, rest),
         "/login" => match find_provider(host, rest) {
@@ -192,6 +195,32 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
     };
     ui.app.show_picker("resume", past.iter().map(item).collect(), true, OnPick::RunCommand("/resume"));
     Ok(())
+}
+
+/// Takes back what a turn did to the files, or brings it again.
+fn restore_files(ui: &mut Ui, host: &mut Host, again: bool) {
+    let (label, outcome) = if again { ("redo", host.agent.redo()) } else { ("undo", host.agent.undo()) };
+    let text = match outcome {
+        Ok(Some((turn, restored))) => {
+            let said = turn.message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let said: String = said.chars().take(60).collect();
+            let verb = if again { "brought back" } else { "taken back" };
+            let mut text = format!("“{said}”, {}: its changes are {verb}.\n", ago(turn.began()));
+            text += &names(&restored.files);
+            if !restored.kept.is_empty() {
+                text += "\nThese stay as they are, because they are no longer as that turn left them:\n";
+                text += &names(&restored.kept);
+            }
+            text
+        }
+        Ok(None) if again => "Nothing was taken back.".into(),
+        Ok(None) => match host.agent.undo_gap() {
+            Some(gap) => format!("No change to a file is known that could be taken back. {gap}"),
+            None => "No change to a file is known that could be taken back.".into(),
+        },
+        Err(e) => e.to_string(),
+    };
+    ui.app.notice(label, &text);
 }
 
 /// The last answer as it was written, without the line breaks of the screen.

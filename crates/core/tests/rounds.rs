@@ -118,7 +118,7 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     let history = r.agent.history();
     let kinds: Vec<_> = history.iter().map(|r| serde_json::to_value(r).unwrap()["kind"].clone()).collect();
     let round = ["round", "command"];
-    let expected = [&["message"][..], &round, &["update"], &round, &["edited", "answer", "round"]].concat();
+    let expected = [&["message"][..], &round, &["update"], &round, &["edited", "answer", "round", "changed"]].concat();
     assert_eq!(kinds, expected);
     let Record::Edited { edit, .. } = &history[6] else { panic!("{history:#?}") };
     assert!(edit.removed[0].starts_with("output: 1 2 3"), "{edit:?}");
@@ -283,7 +283,7 @@ async fn an_image_the_api_cannot_read_is_taken_back_out() {
     );
 }
 
-/// One turn with a command that takes `seconds`, and a refresh due every 200 ms.
+/// One turn with a command that takes `seconds`, and a refresh due every 300 ms.
 async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> Rig {
     let mut r = rig(
         name,
@@ -293,7 +293,7 @@ async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> R
             _ => now(vec![say("Done.")]),
         }),
     );
-    r.agent.refresh_after = Some(Duration::from_millis(200));
+    r.agent.refresh_after = Some(Duration::from_millis(300));
     *r.mock.refresh_answer.lock().unwrap() = answer;
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     r
@@ -301,7 +301,7 @@ async fn long_command(name: &str, seconds: f32, answer: Option<(u16, u64)>) -> R
 
 #[tokio::test]
 async fn a_long_command_keeps_the_cache_alive() {
-    let r = long_command("refresh", 1.1, None).await;
+    let r = long_command("refresh", 1.65, None).await;
     let refreshes = r.mock.refreshes.lock().unwrap().clone();
     assert!((3..=5).contains(&refreshes.len()), "{}", refreshes.len());
     let mut again = r.sent(1);
@@ -321,7 +321,7 @@ async fn a_long_command_keeps_the_cache_alive() {
 
 #[tokio::test]
 async fn a_refresh_that_finds_no_cache_is_the_last() {
-    let r = long_command("refresh-miss", 1.0, Some((200, 500))).await;
+    let r = long_command("refresh-miss", 1.5, Some((200, 500))).await;
     assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
     assert_eq!(r.agent.meter().refreshes, 1, "it was paid for all the same");
     assert!(r.agent.refresh_after.is_some());
@@ -506,4 +506,30 @@ async fn an_image_that_is_added_leaves_everything_that_was_sent_in_the_cache() {
         second[1..4].iter().map(|m| m["content"].as_array().unwrap().last().unwrap()["type"].clone()).collect();
     assert_eq!(kinds, ["tool_use", "tool_result", "text"], "the image comes after the command that added it");
     assert_eq!(second[1]["content"][0]["type"], "thinking", "a thought before it is still valid");
+}
+
+#[tokio::test]
+async fn the_person_takes_back_what_a_turn_changed() {
+    let script = |n, _: &Value| match n {
+        0 => now(vec![bash("t1", "look", "cat *.txt")]),
+        1 => now(vec![bash("t2", "write", "for f in *.txt; do echo two > $f; done; echo new > made")]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("undo", Box::new(script));
+    std::fs::write(r.dir.join("a.txt"), "one\n").unwrap();
+    assert!(r.agent.undo().unwrap().is_none());
+    r.agent.turn("change it").await.unwrap();
+
+    let (turn, restored) = r.agent.undo().unwrap().unwrap();
+    assert_eq!((turn.message.as_str(), restored.files), ("change it", vec!["a.txt".into(), PathBuf::from("made")]));
+    assert_eq!(std::fs::read_to_string(r.dir.join("a.txt")).unwrap(), "one\n");
+    assert!(!r.dir.join("made").exists() && r.agent.undo().unwrap().is_none());
+
+    // It is still known after a restart, and so is what the model has to hear about it.
+    let session = Session::last(&r.home, &r.dir).unwrap();
+    let (mut again, _events) = agent(&r.home, session, &r.mock.url, "opus", "high");
+    again.turn("why?").await.unwrap();
+    assert!(r.sent(3)["messages"].to_string().contains("the person took back what you changed in: a.txt, made"));
+    again.redo().unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(r.dir.join("a.txt")).unwrap(), "two\n");
 }

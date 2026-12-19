@@ -314,13 +314,13 @@ fn projects(folder: &Path) -> Vec<Repository> {
 }
 
 /// The home directory, or something around it: with that as a workspace there would be no limit worth the name.
-fn too_wide(dir: &Path) -> bool {
+pub(crate) fn too_wide(dir: &Path) -> bool {
     let home = real(Path::new(&std::env::var_os("HOME").unwrap_or_default()));
     dir.parent().is_none() || home.starts_with(dir)
 }
 
 /// The path without links, as the sandbox sees it. What does not exist yet is kept as it is.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if parent != path => real(parent).join(name),
         _ => path.to_path_buf(),

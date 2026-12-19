@@ -2,6 +2,7 @@
 //!
 //! ~/.emptiness/sessions/<id>/   transcript.json, outputs/, .state/
 //! ~/.emptiness/trace/<id>/      the journal, and what context edits removed; the model is not told about it
+//! ~/.emptiness/files.git        the files of the projects before and after each turn, see [`crate::undo`]
 
 use std::fs;
 use std::io;
@@ -44,6 +45,8 @@ pub struct Meta {
     pub seconds: f64,
     /// The limits of the sandbox as the model last heard them.
     pub limits: String,
+    /// What the model is told with the next message.
+    pub notes: Vec<String>,
 }
 
 /// A session that can be taken up again.
@@ -106,6 +109,11 @@ impl Session {
 
     fn at(home: &Path, id: &str, cwd: &Path) -> Self {
         Self { dir: home.join("sessions").join(id), trace: home.join("trace").join(id), cwd: cwd.to_path_buf() }
+    }
+
+    /// This program's own directory.
+    pub fn home(&self) -> &Path {
+        self.trace.ancestors().nth(2).unwrap_or(&self.trace)
     }
 
     pub fn load(&self) -> Meta {

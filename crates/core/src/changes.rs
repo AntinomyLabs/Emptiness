@@ -119,7 +119,7 @@ impl Snapshot {
 }
 
 /// Everything in a command that could be a path, seen from each folder it changes to.
-fn paths(command: &str, cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn paths(command: &str, cwd: &Path) -> Vec<PathBuf> {
     const QUOTES: [char; 3] = ['"', '\'', '`'];
     const ENDS: [char; 10] = ['(', ')', '<', '>', '|', '&', ';', '=', ',', '\\'];
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();

@@ -51,6 +51,19 @@ pub enum Record {
     Stopped {
         why: String,
     },
+    /// The files of the project around a turn, as trees in the repository of [`crate::undo`].
+    Changed {
+        before: String,
+        after: String,
+        since: u64,
+    },
+    /// The person took the changes of a turn back, or brought them again.
+    Undone {
+        files: Vec<PathBuf>,
+    },
+    Redone {
+        files: Vec<PathBuf>,
+    },
 }
 
 /// A command that is over.

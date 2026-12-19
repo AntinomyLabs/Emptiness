@@ -35,7 +35,7 @@ pub use keys::KEYS;
 pub use picker::OnPick;
 
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 13;
+const MAX_LIST_ROWS: usize = 16;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {

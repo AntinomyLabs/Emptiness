@@ -3,6 +3,7 @@
 
 mod cache;
 mod commands;
+mod files;
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -20,6 +21,7 @@ use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, Transcript, message, said};
+use crate::undo::Undo;
 use cache::CacheEntry;
 
 pub use cache::REFRESH_AFTER;
@@ -102,10 +104,10 @@ pub struct Agent {
     accounts: Accounts,
     transcript: Transcript,
     journal: Journal,
+    undo: Undo,
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
-    notes: Vec<String>,
     events: UnboundedSender<Event>,
 }
 
@@ -119,6 +121,7 @@ impl Agent {
         events: UnboundedSender<Event>,
     ) -> io::Result<Self> {
         let transcript = Transcript::open(&session.dir, &session.trace)?;
+        let undo = Undo::new(session.home(), &session.trace, &session.cwd);
         let meta = session.load();
         let wrote = models().into_iter().find(|m| m.provider == meta.provider).unwrap_or(model);
         let journal = Journal::open(&session.trace, transcript.items(), wrote.thinking)?;
@@ -136,9 +139,9 @@ impl Agent {
             accounts,
             transcript,
             journal,
+            undo,
             ends: Vec::new(),
             cache_entry: None,
-            notes: Vec::new(),
             events,
         })
     }
@@ -185,6 +188,7 @@ impl Agent {
             self.meta.provider = self.model.provider.into();
         }
         self.log(Record::Message { text: text.into() });
+        self.undo.begin();
         let limits = self.sandbox.describe();
         if self.meta.title.is_empty() {
             self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
@@ -204,6 +208,7 @@ impl Agent {
         self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
         self.session.save(&self.meta)?;
+        self.finish_files().await;
         match &end {
             Ok(End::Interrupted) => self.log(Record::Interrupted),
             Ok(End::Stopped(why)) => self.log(Record::Stopped { why: why.clone() }),
@@ -241,13 +246,13 @@ impl Agent {
                 self.transcript.push(message("user", results));
                 self.adopt_edit(false)?;
                 if stopped {
-                    self.notes.push("[harness] the person interrupted you.".into());
+                    self.meta.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
                 }
             }
             match reply.stop {
                 Stop::ContextFull => return Ok(End::Stopped(CONTEXT_FULL.into())),
-                Stop::MaxTokens => self.notes.push("[harness] your reply was cut off at the output limit.".into()),
+                Stop::MaxTokens => self.meta.notes.push("[harness] your reply was cut off at the output limit.".into()),
                 _ if matches!(self.transcript.items().last(), Some(m) if crate::transcript::role(m) == "assistant") => {
                     return Ok(End::Done);
                 }
@@ -261,7 +266,7 @@ impl Agent {
                 self.emit(Event::Delivered(text));
             }
             let seconds = before + started.elapsed().as_secs_f64();
-            self.notes.push(self.status(seconds));
+            self.meta.notes.push(self.status(seconds));
             self.flush_notes();
             self.transcript.save()?;
             self.session.save(&self.meta)?;
@@ -276,7 +281,7 @@ impl Agent {
     fn note_limits(&mut self) {
         let limits = self.sandbox.describe();
         if self.meta.limits != limits {
-            self.notes.push(format!("[harness] sandbox: {limits}"));
+            self.meta.notes.push(format!("[harness] sandbox: {limits}"));
             self.meta.limits = limits;
         }
     }
@@ -298,8 +303,8 @@ impl Agent {
     }
 
     fn flush_notes(&mut self) {
-        if !self.notes.is_empty() {
-            let text = std::mem::take(&mut self.notes).join("\n");
+        if !self.meta.notes.is_empty() {
+            let text = std::mem::take(&mut self.meta.notes).join("\n");
             self.transcript.push_note(&text, self.model.system_notes);
         }
     }
@@ -308,13 +313,15 @@ impl Agent {
         match self.transcript.adopt_edit(self.meta.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
-                self.notes.push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
+                self.meta
+                    .notes
+                    .push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
                 self.log(Record::EditRefused { why: why.clone() });
                 self.emit(Event::EditRefused(why));
             }
             Adopted::Edited(edit) => {
                 self.meta.context = edit.tokens_after as u64;
-                self.notes.push(format!(
+                self.meta.notes.push(format!(
                     "[harness] your edited context is in use: {} -> {} messages, about {} tokens.",
                     edit.messages_before,
                     edit.messages_after,
@@ -429,7 +436,7 @@ impl Agent {
                     self.transcript.push(said(heard.trim_end()));
                     self.log(Record::Answer { text: heard });
                 }
-                self.notes.push("[harness] the person interrupted you.".into());
+                self.meta.notes.push("[harness] the person interrupted you.".into());
             }
         }
         outcome
@@ -439,7 +446,7 @@ impl Agent {
         if !self.transcript.rollback()? {
             return Ok(false);
         }
-        self.notes.push(format!(
+        self.meta.notes.push(format!(
             "[harness] the API refused your edited context, so the last accepted one is back. What you did since then \
              is missing from it, but its effects on disk remain. The error: {}",
             failure.text

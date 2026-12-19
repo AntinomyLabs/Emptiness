@@ -20,9 +20,10 @@ mod settings;
 mod theme;
 mod ui;
 
+use std::path::Path;
 use std::process::ExitCode;
 
-use emptiness_core::bash;
+use emptiness_core::{bash, edit};
 use tokio::signal::unix::{SignalKind, signal};
 
 use headless::headless;
@@ -30,6 +31,10 @@ use host::Host;
 use interactive::interactive;
 
 fn main() -> ExitCode {
+    let mut args = std::env::args();
+    if args.next().is_some_and(|name| Path::new(&name).ends_with(edit::NAME)) {
+        return edit_file(&args.collect::<Vec<_>>());
+    }
     let options = match options::parse() {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
@@ -47,6 +52,20 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => fail(&why),
+    }
+}
+
+/// What this program does under its other name, for a command of the model.
+fn edit_file(args: &[String]) -> ExitCode {
+    match edit::run(args) {
+        Ok(done) => {
+            println!("{done}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
     }
 }
 
