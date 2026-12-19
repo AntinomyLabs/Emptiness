@@ -124,7 +124,7 @@ The conversation is stored in a JSON file that the model can read and edit with 
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`.
 
-Editing history means part of the prompt cache has to be written again. The status line shows the session's cache hit rate, and `/context` has the details. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
+What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; messages that are only added, such as an image, leave the cache as it is. The status line shows the session's cache hit rate, and `/context` has the details. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
 
 The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 

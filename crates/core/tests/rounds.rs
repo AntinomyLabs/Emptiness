@@ -105,6 +105,8 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
         .unwrap();
     assert!(edited.tokens_after < edited.tokens_before / 2, "{edited:?}");
     assert!(seen.contains(&Event::Update("Output".into())));
+    // Nothing in the prompt belongs to this session: a new one finds it in the cache.
+    assert!(!r.sent(0)["system"].to_string().contains(r.home.to_str().unwrap()));
 }
 
 #[tokio::test]
@@ -471,4 +473,22 @@ async fn a_conversation_can_change_providers() {
     r.agent.turn("third").await.unwrap();
     let back = r.sent(3)["messages"].to_string();
     assert!(back.contains("two") && !back.contains("Mine.") && !back.contains("\"thinking\""));
+}
+
+#[tokio::test]
+async fn an_image_that_is_added_leaves_everything_that_was_sent_in_the_cache() {
+    let add = edit("m.append({'role': 'user', 'content': [{'type': 'text', 'text': 'the image'}]})");
+    let script = move |n, _: &Value| match n {
+        0 => now(vec![think("Look."), bash("t1", "look", &add)]),
+        _ => now(vec![say("Seen.")]),
+    };
+    let mut r = rig("added", Box::new(script));
+    r.agent.turn("look at it").await.unwrap();
+    let (first, second) = (r.sent(0)["messages"].clone(), r.sent(1)["messages"].clone());
+    let (first, second) = (first.as_array().unwrap(), second.as_array().unwrap());
+    assert_eq!(second[0]["content"][0]["text"], first[0]["content"][0]["text"]);
+    let kinds: Vec<_> =
+        second[1..4].iter().map(|m| m["content"].as_array().unwrap().last().unwrap()["type"].clone()).collect();
+    assert_eq!(kinds, ["tool_use", "tool_result", "text"], "the image comes after the command that added it");
+    assert_eq!(second[1]["content"][0]["type"], "thinking", "a thought before it is still valid");
 }

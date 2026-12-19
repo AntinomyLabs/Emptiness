@@ -192,7 +192,8 @@ impl Transcript {
     }
 
     /// Takes the file if someone changed it since it was written. The round under way is not in the file yet; it is
-    /// kept after the edited messages. `tokens` is the size of the context as last measured.
+    /// kept after the edited messages. Messages that were only added at the end come after it: everything before them
+    /// stays as it was sent, and with that in the cache, and an image follows the command that added it. `tokens` is the size of the context as last measured.
     pub fn adopt_edit(&mut self, tokens: usize, thinking: Thinking) -> io::Result<Adopted> {
         let sha = match hash_file(&self.path) {
             Ok(sha) => sha,
@@ -228,14 +229,25 @@ impl Transcript {
         self.record(&old[first..], &items[first..])?;
 
         let after = items.len();
-        self.saved_len = after;
-        items.extend(tail.iter().cloned());
-        self.items = items;
-        let thinking_dropped = match thinking {
-            Thinking::Signed => self.strip_thinking(first),
-            Thinking::Plain => 0,
-        };
         self.pending = true;
+        let added = &items[first..];
+        let only_added = first == old.len()
+            && !tail.is_empty()
+            && added.iter().all(|m| role(m) == "user")
+            && check(&self.items, added).is_ok();
+        let thinking_dropped = if only_added {
+            self.items.extend(items.drain(first..));
+            self.save()?; // the order in the file is another one now
+            0
+        } else {
+            self.saved_len = after;
+            items.extend(tail.iter().cloned());
+            self.items = items;
+            match thinking {
+                Thinking::Signed => self.strip_thinking(first),
+                Thinking::Plain => 0,
+            }
+        };
 
         let text_tokens = tokens.saturating_sub(old_images * IMAGE_TOKENS);
         let tokens_after = (text_tokens as f64 * new_text as f64 / old_text.max(1) as f64) as usize;
@@ -506,6 +518,22 @@ mod tests {
         assert_eq!(t.items()[1].get(), first, "an unchanged message keeps its bytes");
         assert!(t.items()[4].get().contains("shorter"));
         assert!(t.items()[6].get().contains("edited"));
+    }
+
+    #[test]
+    fn what_is_only_added_follows_the_round_under_way() {
+        let mut t = three_rounds("added");
+        let sent: Vec<String> = t.items().iter().map(|m| m.get().to_string()).collect();
+        edit(&t, |m| m.push(json!({"role": "user", "content": [{"type": "text", "text": "an image"}]})));
+        let Adopted::Edited(e) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
+        assert_eq!((e.messages_before, e.messages_after, e.thinking_dropped), (5, 6, 0));
+        let now: Vec<String> = t.items().iter().map(|m| m.get().to_string()).collect();
+        assert_eq!(now[..7], sent, "everything that was sent stays in its place");
+        assert!(now[7].contains("an image"));
+        assert_eq!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Unchanged);
+        // Still an edit that the API may refuse.
+        assert!(t.edit_pending() && t.rollback().unwrap());
+        assert!(!t.items().iter().any(|m| m.get().contains("an image")));
     }
 
     #[test]

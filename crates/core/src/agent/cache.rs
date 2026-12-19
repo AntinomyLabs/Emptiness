@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{Agent, Event};
+use super::{Agent, Event, PROMPT};
 use crate::provider::Request;
 
 /// When an entry is refreshed, counted from the last time it was read.
@@ -60,7 +60,7 @@ impl Agent {
         let request = Request {
             model: self.model,
             effort: self.model.effort(&self.effort),
-            prompt: &self.prompt,
+            prompt: PROMPT,
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
         };

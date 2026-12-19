@@ -23,6 +23,8 @@ use cache::CacheEntry;
 
 pub use cache::REFRESH_AFTER;
 
+/// The same in every session, so that a new one finds it in the cache.
+const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
 /// How often a request is tried.
 const ATTEMPTS: u32 = 6;
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
@@ -104,7 +106,6 @@ pub struct Agent {
     accounts: Accounts,
     transcript: Transcript,
     meta: Meta,
-    prompt: String,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
     notes: Vec<String>,
@@ -121,8 +122,6 @@ impl Agent {
         events: UnboundedSender<Event>,
     ) -> io::Result<Self> {
         let transcript = Transcript::open(&session.dir, &session.trace)?;
-        let prompt =
-            include_str!("prompt.md").trim_end().replace("{transcript}", &transcript.path().display().to_string());
         Ok(Self {
             model,
             effort: effort.to_string(),
@@ -136,7 +135,6 @@ impl Agent {
             allowed: HashSet::new(),
             accounts,
             transcript,
-            prompt,
             ends: Vec::new(),
             cache_entry: None,
             notes: Vec::new(),
@@ -373,7 +371,7 @@ impl Agent {
         let request = Request {
             model: self.model,
             effort: self.model.effort(&self.effort),
-            prompt: &self.prompt,
+            prompt: PROMPT,
             items: self.transcript.items(),
             ends: &self.ends,
         };
