@@ -80,6 +80,25 @@ impl<W: Write> Screen<W> {
         Ok(())
     }
 
+    /// Empties the window. What has been printed stays above it, where the terminal keeps such things.
+    pub fn wipe(&mut self) -> io::Result<()> {
+        self.clear()?;
+        self.out.write_all(b"\x1b[H\x1b[2J")?;
+        self.out.flush()
+    }
+
+    /// Asks the terminal to call the person, who is looking at something else.
+    pub fn call(&mut self, text: &str) -> io::Result<()> {
+        // These show a message of the system; the others ring, which marks the window in most of them.
+        let shows = matches!(std::env::var("TERM_PROGRAM").as_deref(), Ok("ghostty" | "iTerm.app" | "WezTerm"));
+        if shows {
+            write!(self.out, "\x1b]9;{text}\x07")?
+        } else {
+            self.out.write_all(b"\x07")?
+        }
+        self.out.flush()
+    }
+
     /// Takes the live lines away, so that something else can use the terminal.
     pub fn clear(&mut self) -> io::Result<()> {
         self.buf.clear();

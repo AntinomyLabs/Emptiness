@@ -6,34 +6,98 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use emptiness_core::transcript::{Raw, role, text_of};
-use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Question, bash};
+use emptiness_core::{Agent, Cancel, End, Event, Inbox, Meter, Mode, Question, bash};
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
+use crate::files::{Files, folders};
 use crate::input::{INDENT, Input};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
+use crate::menu::{Item, Menu, best};
 use crate::opening::{STILL, circle};
 use crate::screen::Screen;
 
-pub const COMMANDS: [(&str, &str); 10] = [
+pub const COMMANDS: [(&str, &str); 12] = [
     ("/new", "start a new session"),
-    ("/context", "show context usage; /context edit opens it"),
-    ("/workspace", "show folders open to edits; add DIR"),
-    ("/sandbox", "workspace, read-only, off; network on, off"),
-    ("/model", "switch model: opus, sonnet, fable"),
-    ("/effort", "set effort: low, medium, high, xhigh, max"),
-    ("/login", "sign in to the model's provider"),
-    ("/logout", "forget the stored sign-in"),
-    ("/help", "show keys and commands"),
-    ("/quit", "quit; emptiness -c resumes the session"),
+    ("/resume", "go back to an earlier session"),
+    ("/model", "choose the model"),
+    ("/effort", "choose how much the model thinks"),
+    ("/context", "see what fills the context; edit opens it"),
+    ("/copy", "copy the last answer"),
+    ("/workspace", "choose which folders can be changed"),
+    ("/sandbox", "choose what commands may do"),
+    ("/login", "sign in"),
+    ("/logout", "remove the stored sign-in"),
+    ("/help", "show commands and keys"),
+    ("/quit", "leave; emptiness -c comes back"),
 ];
+
+/// What people type out of habit.
+const ALIASES: [(&str, &str); 3] = [("/exit", "/quit"), ("/clear", "/new"), ("/permissions", "/sandbox")];
+
+pub const KEYS: [(&str, &str); 11] = [
+    ("enter", "send; while it works, send when the command is done"),
+    ("shift+enter", "new line (alt+enter and ctrl+j too)"),
+    ("/", "commands"),
+    ("@", "find a file"),
+    ("up, down", "earlier messages"),
+    ("ctrl+r", "search earlier messages"),
+    ("ctrl+g", "write in your editor"),
+    ("esc", "stop; twice to clear the input"),
+    ("ctrl+l", "clear the window"),
+    ("ctrl+z", "suspend; fg comes back"),
+    ("ctrl+c", "stop; twice to quit"),
+];
+
+/// The most rows a list takes.
+const LIST: usize = 12;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Send(String),
     /// A command and what follows it.
     Command(&'static str, String),
+    /// Write the message in an editor.
+    Compose,
+    Suspend,
     Quit,
+}
+
+/// What happens with the choice from a list that was put up.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Then {
+    /// It follows this command.
+    Run(&'static str),
+    /// It goes into the input.
+    Write,
+}
+
+/// A list in the place of the input.
+struct Picker {
+    title: String,
+    menu: Menu,
+    then: Then,
+    /// What was typed to narrow the list down, and everything that can be found.
+    search: Option<(String, Vec<Item>)>,
+}
+
+/// What the list under the input is about.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Suggest {
+    #[default]
+    Nothing,
+    Commands,
+    /// Files, for the word that begins here.
+    Files(usize),
+    Folders,
+}
+
+/// A key that has to come twice.
+#[derive(Clone, Copy, PartialEq)]
+enum Twice {
+    Quit,
+    Clear,
 }
 
 /// What was printed last. Commands stand close together; everything else has an empty line before it.
@@ -71,7 +135,10 @@ const QUIET: Duration = Duration::from_millis(600);
 
 struct Asked {
     question: Question,
+    menu: Menu,
     quiet_since: Instant,
+    /// The arrow keys were used, so whoever presses enter next means it.
+    meant: bool,
     /// What was typed so far, when the answer is a secret.
     typed: String,
 }
@@ -88,6 +155,15 @@ pub struct App<W: Write> {
     focused: bool,
     touched: Instant,
     asked: Option<Asked>,
+    picker: Option<Picker>,
+    suggest: Suggest,
+    suggested: Menu,
+    /// The text whose list was closed, or which came from the history and is not being written.
+    quiet: Option<String>,
+    files: Files,
+    cwd: PathBuf,
+    /// Whether the keys are explained under the input.
+    keys: bool,
     input: Input,
     /// The text being written, and whether it is only an update between commands.
     stream: Option<(Stream, bool)>,
@@ -97,11 +173,13 @@ pub struct App<W: Write> {
     shown: f64,
     pub model: String,
     pub effort: String,
+    /// What is unusual about the sandbox.
+    limits: &'static str,
     turns: usize,
     hint: Option<String>,
     inbox: Inbox,
     cancel: Cancel,
-    leaving: bool,
+    twice: Option<Twice>,
     dirty: bool,
     drawn: Instant,
 }
@@ -120,6 +198,13 @@ impl<W: Write> App<W> {
             focused: true,
             touched: Instant::now(),
             asked: None,
+            picker: None,
+            suggest: Suggest::Nothing,
+            suggested: Menu::default(),
+            quiet: None,
+            files: Files::default(),
+            cwd: agent.cwd().to_path_buf(),
+            keys: false,
             input: Input::default(),
             stream: None,
             work: None,
@@ -127,11 +212,12 @@ impl<W: Write> App<W> {
             meter,
             model: agent.model.id.to_string(),
             effort: agent.effort.clone(),
+            limits: limits(agent),
             turns: 0,
             hint: None,
             inbox: agent.inbox.clone(),
             cancel: agent.cancel.clone(),
-            leaving: false,
+            twice: None,
             dirty: true,
             drawn: Instant::now() - Duration::from_secs(1),
         }
@@ -141,7 +227,36 @@ impl<W: Write> App<W> {
     pub fn follow(&mut self, agent: &Agent) {
         (self.inbox, self.cancel, self.meter) = (agent.inbox.clone(), agent.cancel.clone(), agent.meter());
         (self.model, self.effort) = (agent.model.id.to_string(), agent.effort.clone());
+        (self.limits, self.dirty) = (limits(agent), true);
+    }
+
+    /// Messages from earlier starts, to go through with the arrow keys.
+    pub fn recall(&mut self, file: PathBuf) {
+        self.input.recall(file);
+    }
+
+    pub fn draft(&self) -> &str {
+        self.input.text()
+    }
+
+    /// Puts something in the input to be continued.
+    pub fn write_for(&mut self, text: &str) {
+        self.input.set(text);
         self.dirty = true;
+    }
+
+    /// Puts up a list to choose from. With `search` it can be narrowed down by typing.
+    pub fn pick(&mut self, title: &str, items: Vec<Item>, search: bool, then: Then) {
+        let search = search.then(|| (String::new(), items.clone()));
+        self.picker = Some(Picker { title: title.to_uppercase(), menu: Menu::new(items), then, search });
+        self.dirty = true;
+    }
+
+    /// Calls someone who is looking at another window.
+    fn call(&mut self, text: &str) {
+        if !self.focused {
+            let _ = self.screen.call(text);
+        }
     }
 
     /// Begins a session: where it runs, what that means, and above it the circle until something is said.
@@ -272,7 +387,7 @@ impl<W: Write> App<W> {
     // ---- What the agent does
 
     pub fn begin(&mut self, text: &str) {
-        self.input.remember(text);
+        self.input.keep(text);
         self.person(text);
         self.work = Some(Work { label: "THINKING", since: Instant::now(), running: None });
     }
@@ -280,6 +395,7 @@ impl<W: Write> App<W> {
     pub fn end(&mut self, end: End) {
         self.end_stream();
         self.work = None;
+        self.call(if end == End::Done { "Emptiness is done" } else { "Emptiness has stopped" });
         match end {
             End::Done => {}
             End::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
@@ -363,7 +479,10 @@ impl<W: Write> App<W> {
                 self.print(lines);
                 label(self, "WAITING");
             }
-            Event::Delivered(text) => self.person(&text),
+            Event::Delivered(text) => {
+                self.input.keep(&text);
+                self.person(&text);
+            }
             Event::Meter(meter) => self.meter = meter,
         }
     }
@@ -384,7 +503,10 @@ impl<W: Write> App<W> {
             }
         }
         self.print(lines);
-        self.asked = Some(Asked { question, quiet_since: Instant::now(), typed: String::new() });
+        self.call("Emptiness has a question");
+        let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
+        let menu = Menu::new(items.collect());
+        self.asked = Some(Asked { question, menu, quiet_since: Instant::now(), meant: false, typed: String::new() });
     }
 
     /// A key while a question is open.
@@ -402,16 +524,29 @@ impl<W: Write> App<W> {
             KeyCode::Char(c) if secret && !ctrl => asked.typed.push(c),
             KeyCode::Backspace if secret => drop(asked.typed.pop()),
             KeyCode::Enter if secret => return drop(asked.question.answer.send(asked.typed)),
+            KeyCode::Up | KeyCode::Down => {
+                asked.menu.go(if key.code == KeyCode::Up { -1 } else { 1 });
+                asked.meant |= quiet;
+            }
+            KeyCode::Enter if quiet || asked.meant => {
+                let chosen = asked.menu.row();
+                return self.decide(asked, chosen);
+            }
             KeyCode::Char(c) if !ctrl && quiet => {
-                let key = c.to_ascii_lowercase();
-                if let Some(choice) = asked.question.choices.iter().find(|choice| choice.0 == key) {
-                    self.done.push(choice_line(choice).cut(self.width));
-                    return drop(asked.question.answer.send(key.to_string()));
+                let typed = c.to_ascii_lowercase();
+                if let Some(chosen) = asked.question.choices.iter().position(|choice| choice.0 == typed) {
+                    return self.decide(asked, chosen);
                 }
             }
             _ => {}
         }
         self.asked = Some(asked);
+    }
+
+    fn decide(&mut self, asked: Asked, chosen: usize) {
+        let Some(chosen) = asked.question.choices.get(chosen) else { return };
+        self.done.push(indent().with(choice(chosen), Ink::Mute).cut(self.width));
+        let _ = asked.question.answer.send(chosen.0.to_string());
     }
 
     // ---- Drawing
@@ -421,6 +556,7 @@ impl<W: Write> App<W> {
         let wait = match &self.work {
             _ if self.dirty => 16,
             _ if self.shown != self.meter.context as f64 => 33,
+            _ if self.files.busy() => 30,
             _ if self.moving() => 50,
             _ if self.asked.is_some() => return None,
             Some(w) if w.running.is_some() => 250,
@@ -442,9 +578,10 @@ impl<W: Write> App<W> {
 
         let placeholder = match self.work {
             Some(_) => "Add a message while it works",
-            None => "Describe a task, or type / for commands",
+            None => "Describe a task   / commands   @ files   ? keys",
         };
-        let (input, (row, column)) = match &self.asked {
+        self.suggest();
+        let (input, (row, mut column)) = match &self.asked {
             Some(a) if a.question.choices.is_empty() => {
                 let hidden = "•".repeat(a.typed.chars().count().min(self.width.saturating_sub(INDENT + 1)));
                 let shown = if hidden.is_empty() { "Paste it here, then press enter" } else { &hidden };
@@ -455,9 +592,17 @@ impl<W: Write> App<W> {
             _ => self.input.view(self.width, placeholder),
         };
         let mut bottom = vec![Line::new(), self.rule()];
-        let cursor = bottom.len() + row;
-        bottom.extend(input);
-        bottom.extend(self.footer());
+        let mut cursor = bottom.len() + row;
+        // Two rows stay for what is above.
+        let rows = self.height.saturating_sub(input.len() + 6).clamp(1, LIST);
+        if let Some(picker) = &mut self.picker {
+            let (lines, at) = picker.view(self.width, rows);
+            (cursor, column) = (bottom.len() + at.0, at.1);
+            bottom.extend(lines);
+        } else {
+            bottom.extend(input);
+            bottom.extend(self.footer(rows));
+        }
 
         let mut top = self.activity();
         let room = self.height.saturating_sub(bottom.len() + 1);
@@ -473,7 +618,12 @@ impl<W: Write> App<W> {
             top.drain(..top.len().saturating_sub(room));
         }
         top.truncate(room);
-        let at = (top.len() + cursor, column);
+        let mut at = (top.len() + cursor, column);
+        if let Some(asked) = self.asked.as_ref().filter(|a| !a.question.choices.is_empty()) {
+            // Below the choices is one more row.
+            let rows = asked.question.choices.len() + 1;
+            at = ((top.len() + asked.menu.row()).saturating_sub(rows), 0);
+        }
         top.append(&mut bottom);
         self.screen.draw(&std::mem::take(&mut self.done), top, at)?;
         (self.dirty, self.drawn) = (false, Instant::now());
@@ -487,25 +637,32 @@ impl<W: Write> App<W> {
         Line::of("─".repeat(used), Ink::Full).with("─".repeat(self.width - used), Ink::Rule)
     }
 
-    fn footer(&self) -> Vec<Line> {
+    fn footer(&mut self, rows: usize) -> Vec<Line> {
         if let Some(hint) = &self.hint {
             return vec![indent().with(hint, Ink::Full).cut(self.width)];
         }
-        let typed = self.input.text();
-        if typed.starts_with('/') && !typed.contains(['\n', ' ']) {
-            let found: Vec<Line> = COMMANDS
-                .iter()
-                .filter(|c| c.0.starts_with(typed))
-                .map(|c| indent().with(format!("{:<12}", c.0), Ink::Full).with(c.1, Ink::Mute).cut(self.width))
-                .collect();
-            if !found.is_empty() {
-                return found;
-            }
+        if self.keys {
+            let keys = KEYS.iter().take(rows);
+            let line = |k: &(&str, &str)| indent().with(format!("{:<14}", k.0), Ink::Full).with(k.1, Ink::Mute);
+            return keys.map(|k| line(k).cut(self.width)).collect();
+        }
+        let enter = match self.suggest {
+            Suggest::Nothing => "",
+            Suggest::Commands => "enter run   tab complete",
+            Suggest::Files(_) => "enter insert",
+            Suggest::Folders => "enter open",
+        };
+        if !enter.is_empty() {
+            let (mut lines, _) = self.suggested.view(self.width, rows);
+            lines.push(help(enter, "esc close").cut(self.width));
+            return lines;
         }
         let m = &self.meter;
         let left = indent()
             .with(self.model.to_uppercase(), Ink::Mute)
-            .with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim);
+            .with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim)
+            .with(if self.limits.is_empty() { "" } else { "   " }, Ink::Full)
+            .with(self.limits, Ink::Full);
         let mut right = Line::of(short(m.context), Ink::Mute).with(format!(" / {}", short(m.window)), Ink::Dim);
         if let Some(rate) = m.usage.hit_rate() {
             right = right.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
@@ -516,9 +673,14 @@ impl<W: Write> App<W> {
 
     fn activity(&self) -> Vec<Line> {
         if let Some(asked) = &self.asked {
+            let esc = if self.work.is_some() { "esc stop" } else { "esc cancel" };
             let mut lines = vec![Line::new()];
-            lines.extend(asked.question.choices.iter().map(|c| choice_line(c).cut(self.width)));
-            lines.push(indent().with(if self.work.is_some() { "(ESC) stop" } else { "(ESC) cancel" }, Ink::Dim));
+            if asked.question.choices.is_empty() {
+                lines.push(indent().with(esc, Ink::Dim));
+            } else {
+                lines.extend(asked.menu.lines(self.width));
+                lines.push(help("enter choose", esc).cut(self.width));
+            }
             return lines;
         }
         let Some(work) = &self.work else { return Vec::new() };
@@ -546,7 +708,8 @@ impl<W: Write> App<W> {
         }
         for text in self.inbox.lock().unwrap().iter() {
             let first = text.lines().next().unwrap_or_default();
-            lines.push(Line::of("↳ NEXT  ", Ink::Dim).with(first, Ink::Mute).cut(self.width));
+            let next = Line::of("↳ NEXT  ", Ink::Dim).with(first, Ink::Mute);
+            lines.push(next.and_right(Line::of("(↑) EDIT", Ink::Dim), self.width));
         }
         lines
     }
@@ -564,8 +727,14 @@ impl<W: Write> App<W> {
                     asked.typed.extend(text.trim().chars().filter(|c| !c.is_control()));
                 }
             }
+            Terminal::Paste(text) if self.picker.is_some() => {
+                text.chars().filter(|c| !c.is_control()).for_each(|c| self.narrow(|s| s.push(c)));
+            }
             Terminal::Key(key) if key.kind != KeyEventKind::Release => return Ok(self.key(key)),
-            Terminal::Paste(text) => self.input.insert(&text),
+            Terminal::Paste(text) => {
+                self.keys = false;
+                self.input.insert(&text);
+            }
             Terminal::Resize(width, height) => {
                 (self.width, self.height) = (width as usize, height as usize);
                 self.screen.resize(self.width)?;
@@ -575,50 +744,191 @@ impl<W: Write> App<W> {
         Ok(None)
     }
 
+    /// Works out what the list under the input has to offer for what is in it.
+    fn suggest(&mut self) {
+        let text = self.input.text();
+        self.suggest = Suggest::Nothing;
+        if self.quiet.as_deref() == Some(text) || self.asked.is_some() || self.picker.is_some() {
+            return;
+        }
+        let items: Vec<Item> = if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            self.suggest = Suggest::Commands;
+            commands(text)
+        } else if let Some(typed) = text.strip_prefix("/workspace add ").filter(|t| !t.contains('\n')) {
+            self.suggest = Suggest::Folders;
+            folders(typed, &self.cwd)
+        } else if let Some((from, typed)) = self.input.word('@') {
+            self.suggest = Suggest::Files(from);
+            self.files.look(&self.cwd);
+            let found = best(typed, self.files.get().iter().map(String::as_str), 100);
+            found.into_iter().map(|f| Item::new(f, "", f)).collect()
+        } else {
+            Vec::new()
+        };
+        self.suggested.set(items);
+        if self.suggested.is_empty() {
+            self.suggest = Suggest::Nothing;
+        }
+    }
+
+    /// A key while a list is under the input. `None` when it is none of the list's.
+    fn suggestion(&mut self, key: KeyEvent) -> Option<Option<Action>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => self.suggested.go(-1),
+            KeyCode::Down => self.suggested.go(1),
+            KeyCode::Char('p') if ctrl => self.suggested.go(-1),
+            KeyCode::Char('n') if ctrl => self.suggested.go(1),
+            KeyCode::PageUp => self.suggested.go(1 - LIST as isize),
+            KeyCode::PageDown => self.suggested.go(LIST as isize - 1),
+            KeyCode::Esc => self.quiet = Some(self.input.text().to_string()),
+            KeyCode::Enter | KeyCode::Tab if key.modifiers.is_empty() => {
+                let chosen = self.suggested.chosen()?.value.clone();
+                match self.suggest {
+                    Suggest::Commands if key.code == KeyCode::Tab => self.input.set(&format!("{chosen} ")),
+                    Suggest::Commands => {
+                        let name = COMMANDS.iter().find(|c| c.0 == chosen)?.0;
+                        return Some(self.run(name, ""));
+                    }
+                    Suggest::Files(from) => {
+                        let quote = if chosen.contains(char::is_whitespace) { "\"" } else { "" };
+                        self.input.replace(from, &format!("{quote}{chosen}{quote} "));
+                    }
+                    // The folder that is typed already.
+                    Suggest::Folders if chosen.is_empty() => return (key.code == KeyCode::Tab).then_some(None),
+                    Suggest::Folders => self.input.set(&format!("/workspace add {chosen}")),
+                    Suggest::Nothing => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    /// A key while a list is in the place of the input.
+    fn choose(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let picker = self.picker.as_mut()?;
+        match key.code {
+            KeyCode::Up => picker.menu.go(-1),
+            KeyCode::Down => picker.menu.go(1),
+            KeyCode::Char('p') if ctrl => picker.menu.go(-1),
+            KeyCode::Char('n' | 'r') if ctrl => picker.menu.go(1),
+            KeyCode::PageUp => picker.menu.go(1 - LIST as isize),
+            KeyCode::PageDown => picker.menu.go(LIST as isize - 1),
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Enter => {
+                let picker = self.picker.take()?;
+                let value = picker.menu.chosen().map(|i| i.value.clone()).filter(|v| !v.is_empty())?;
+                match picker.then {
+                    Then::Run(command) => return Some(Action::Command(command, value)),
+                    Then::Write => {
+                        self.input.set(&value);
+                        self.quiet = Some(value);
+                    }
+                }
+            }
+            KeyCode::Char('u') if ctrl => self.narrow(String::clear),
+            KeyCode::Backspace => self.narrow(|s| s.truncate(s.char_indices().next_back().map_or(0, |c| c.0))),
+            // A number chooses from a list that has no search.
+            KeyCode::Char(c @ '1'..='9') if picker.search.is_none() => {
+                if picker.menu.jump(c as usize - '1' as usize) {
+                    return self.choose(KeyCode::Enter.into());
+                }
+            }
+            KeyCode::Char(c) if !ctrl => self.narrow(|s| s.push(c)),
+            _ => {}
+        }
+        None
+    }
+
+    /// Changes what is searched for in the list.
+    fn narrow(&mut self, change: impl FnOnce(&mut String)) {
+        let Some(picker) = &mut self.picker else { return };
+        let Some((typed, all)) = &mut picker.search else { return };
+        change(typed);
+        let typed = typed.to_lowercase();
+        let found = all.iter().filter(|i| format!("{} {}", i.label, i.note).to_lowercase().contains(&typed));
+        picker.menu.set(found.cloned().collect());
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<Action> {
         if let Some(asked) = self.asked.take() {
             self.answer(asked, key);
             return None;
         }
+        if self.picker.is_some() {
+            return self.choose(key);
+        }
         self.hint = None;
-        let leaving = std::mem::take(&mut self.leaving);
+        let before = self.twice.take();
+        if std::mem::take(&mut self.keys) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            return None;
+        }
+        self.suggest();
+        if self.suggest != Suggest::Nothing
+            && let Some(action) = self.suggestion(key)
+        {
+            return action;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let input = &mut self.input;
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if self.work.is_some() && !leaving {
-                    self.cancel.cancel();
-                } else if !input.is_empty() {
-                    input.take();
-                } else if leaving {
+                if before == Some(Twice::Quit) {
                     return Some(Action::Quit);
                 }
-                self.leaving = true;
+                if self.work.is_some() {
+                    self.cancel.cancel();
+                } else if !input.is_empty() {
+                    // Still there with the up key.
+                    input.take();
+                    return None;
+                }
+                self.twice = Some(Twice::Quit);
                 self.hint = Some("Press ctrl+c again to quit".into());
             }
             KeyCode::Char('d') if ctrl && input.is_empty() && self.work.is_none() => return Some(Action::Quit),
             KeyCode::Esc => {
                 if self.work.is_some() {
                     self.cancel.cancel();
+                } else if before == Some(Twice::Clear) {
+                    input.take();
+                } else if !input.is_empty() {
+                    self.twice = Some(Twice::Clear);
+                    self.hint = Some("Press esc again to clear the input".into());
                 }
             }
+            KeyCode::Char('r') if ctrl => {
+                let mut seen = std::collections::HashSet::new();
+                let earlier = input.history().iter().rev().filter(|t| seen.insert(t.as_str()));
+                let line = |t: &String| t.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
+                let items: Vec<Item> = earlier.map(|t| Item::new(line(t), "", t)).collect();
+                if items.is_empty() {
+                    self.hint = Some("There are no earlier messages".into());
+                } else {
+                    self.pick("earlier messages", items, true, Then::Write);
+                }
+            }
+            KeyCode::Char('g' | 'z') if ctrl && self.work.is_some() => {
+                self.hint = Some("Not available while it works; press esc to stop".into());
+            }
+            KeyCode::Char('g') if ctrl => return Some(Action::Compose),
+            KeyCode::Char('z') if ctrl => return Some(Action::Suspend),
+            KeyCode::Char('l') if ctrl => drop(self.screen.wipe()),
+            KeyCode::Char('?') if input.is_empty() && !ctrl && !alt => self.keys = true,
             KeyCode::Char('j') if ctrl => input.insert("\n"),
             KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => input.insert("\n"),
             KeyCode::Enter => return self.enter(),
-            KeyCode::Tab => {
-                let typed = input.text().to_string();
-                if let Some(c) = COMMANDS.iter().find(|c| typed.starts_with('/') && c.0.starts_with(&typed)) {
-                    input.set(&format!("{} ", c.0));
-                }
-            }
             KeyCode::Char('a') if ctrl => input.home(),
             KeyCode::Char('e') if ctrl => input.end(),
             KeyCode::Char('b') if ctrl => input.left(),
             KeyCode::Char('f') if ctrl => input.right(),
             KeyCode::Char('d') if ctrl => input.delete(),
-            KeyCode::Char('p') if ctrl => input.up(),
-            KeyCode::Char('n') if ctrl => input.down(),
+            KeyCode::Char('p') if ctrl => self.earlier(true),
+            KeyCode::Char('n') if ctrl => self.earlier(false),
             KeyCode::Char('w') if ctrl => input.delete_word(),
             KeyCode::Char('u') if ctrl => input.delete_to_start(),
             KeyCode::Char('k') if ctrl => input.delete_to_end(),
@@ -629,8 +939,8 @@ impl<W: Write> App<W> {
             KeyCode::Backspace if alt || ctrl => input.delete_word(),
             KeyCode::Left => input.left(),
             KeyCode::Right => input.right(),
-            KeyCode::Up => input.up(),
-            KeyCode::Down => input.down(),
+            KeyCode::Up => self.earlier(true),
+            KeyCode::Down => self.earlier(false),
             KeyCode::Home => input.home(),
             KeyCode::End => input.end(),
             KeyCode::Backspace => input.backspace(),
@@ -641,24 +951,44 @@ impl<W: Write> App<W> {
         None
     }
 
+    /// Up or down: through the rows of the input, then through earlier messages. A message that waits comes back first.
+    fn earlier(&mut self, up: bool) {
+        let waiting = if up && self.input.is_empty() { self.inbox.lock().unwrap().pop_back() } else { None };
+        let before = self.input.text().to_string();
+        match waiting {
+            Some(text) => self.input.set(&text),
+            None if up => self.input.up(),
+            None => self.input.down(),
+        }
+        if self.input.text() != before {
+            // The next press goes on through the messages, not through a list for this one.
+            self.quiet = Some(self.input.text().to_string());
+        }
+    }
+
+    /// Runs a command, unless there is work under way.
+    fn run(&mut self, name: &'static str, rest: &str) -> Option<Action> {
+        if self.work.is_some() && name != "/quit" {
+            self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
+            return None;
+        }
+        self.input.clear();
+        Some(if name == "/quit" { Action::Quit } else { Action::Command(name, rest.trim().to_string()) })
+    }
+
     fn enter(&mut self) -> Option<Action> {
         let text = self.input.text().trim().to_string();
         if text.is_empty() {
             return None;
         }
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
-        // A path starts with a slash too, but has another one or is none of the commands.
-        let command = COMMANDS.iter().find(|c| first == c.0);
-        let command =
-            command.or_else(|| COMMANDS.iter().find(|c| first.len() > 1 && rest.is_empty() && c.0.starts_with(first)));
-        if let Some((name, _)) = command {
-            if self.work.is_some() && *name != "/quit" {
-                self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
-                return None;
-            }
-            let action = if *name == "/quit" { Action::Quit } else { Action::Command(name, rest.trim().to_string()) };
-            self.input.take();
-            return Some(action);
+        let first = ALIASES.iter().find(|a| a.0 == first).map_or(first, |a| a.1);
+        // A path starts with a slash too, but is none of the commands.
+        if let Some((name, _)) = COMMANDS.iter().find(|c| first == c.0) {
+            return self.run(name, rest);
+        }
+        if matches!(text.as_str(), "exit" | "quit") && self.work.is_none() {
+            return Some(Action::Quit);
         }
         if text.starts_with('/') && rest.is_empty() && !text[1..].contains('/') {
             self.hint = Some(format!("Unknown command {text}; /help lists them all"));
@@ -678,8 +1008,56 @@ fn indent() -> Line {
     Line::of(" ".repeat(INDENT), Ink::Full)
 }
 
-fn choice_line((key, label): &(char, String)) -> Line {
-    indent().with(format!("({})", key.to_ascii_uppercase()), Ink::Full).with(format!(" {label}"), Ink::Mute)
+fn choice((key, label): &(char, String)) -> String {
+    format!("({}) {label}", key.to_ascii_uppercase())
+}
+
+/// The row that explains a list.
+fn help(enter: &str, esc: &str) -> Line {
+    indent().with(format!("↑↓ move   {enter}   {esc}"), Ink::Dim)
+}
+
+/// The commands that fit what was typed: those that begin with it, then those that have it in them.
+fn commands(typed: &str) -> Vec<Item> {
+    let begins = |c: &str| c.starts_with(typed) || ALIASES.iter().any(|a| a.1 == c && a.0.starts_with(typed));
+    let holds = |c: &str| typed.len() > 2 && c.contains(&typed[1..]);
+    let (first, rest): (Vec<&(&str, &str)>, Vec<_>) =
+        COMMANDS.iter().filter(|c| begins(c.0) || holds(c.0)).partition(|c| begins(c.0));
+    first.into_iter().chain(rest).map(|c| Item::new(c.0, c.1, c.0)).collect()
+}
+
+/// What someone should know about the sandbox at any time, because it is not as usual.
+fn limits(agent: &Agent) -> &'static str {
+    match (agent.sandbox.mode, agent.sandbox.network) {
+        (Mode::Off, _) => "NO SANDBOX",
+        (Mode::ReadOnly, false) => "READ-ONLY",
+        (Mode::ReadOnly, true) => "READ-ONLY, NETWORK ON",
+        (Mode::Workspace, true) => "NETWORK ON",
+        (Mode::Workspace, false) => "",
+    }
+}
+
+impl Picker {
+    /// Its lines, and where the cursor belongs: at what is typed, or else at the choice.
+    fn view(&mut self, width: usize, rows: usize) -> (Vec<Line>, (usize, usize)) {
+        let bold = Style { bold: true, ..Style::default() };
+        let mut lines = vec![Line::of(format!("■ {}", self.title), bold).cut(width)];
+        let mut typing = None;
+        if let Some((typed, _)) = &self.search {
+            let text = if typed.is_empty() { "Type to search" } else { typed };
+            let ink = if typed.is_empty() { Ink::Dim } else { Ink::Full };
+            typing = Some((1, (INDENT + typed.width()).min(width.saturating_sub(1))));
+            lines.push(Line::of("› ", Ink::Full).with(text, ink).cut(width));
+        }
+        let above = lines.len();
+        let (items, at) = self.menu.view(width, rows);
+        if items.is_empty() {
+            lines.push(indent().with("Nothing found", Ink::Mute));
+        }
+        lines.extend(items);
+        lines.push(help("enter choose", "esc close").cut(width));
+        (lines, typing.unwrap_or((above + at, 0)))
+    }
 }
 
 /// Text someone decides about, with the characters that would not show, or would change the order of others, spelled
@@ -871,7 +1249,7 @@ mod tests {
         r.app.begin("go");
         r.write("also this");
         assert_eq!(r.press(KeyCode::Enter), None);
-        assert!(r.shown().contains(&"↳ NEXT  also this".to_string()));
+        assert!(r.shown().iter().any(|l| l.starts_with("↳ NEXT  also this")));
         r.write("/new");
         assert_eq!(r.press(KeyCode::Enter), None);
         assert!(r.shown().last().unwrap().contains("/new is not available"));
@@ -897,6 +1275,172 @@ mod tests {
         assert_eq!(enter("/nope"), None);
         assert_eq!(enter("/etc/hosts"), Some(Action::Send("/etc/hosts".into())));
         assert_eq!(enter("/tmp is full"), Some(Action::Send("/tmp is full".into())));
+    }
+
+    #[test]
+    fn commands_are_chosen_with_the_arrow_keys() {
+        let mut r = rig("menu", 30, 70);
+        r.write("/");
+        let shown = r.shown();
+        assert_eq!(shown.last().unwrap(), "  ↑↓ move   enter run   tab complete   esc close");
+        assert!(r.press(KeyCode::Down).is_none() && r.press(KeyCode::Down).is_none());
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/model", "".into())));
+        assert!(r.app.input.is_empty());
+
+        // Narrowed down, the first one is chosen again; a part in the middle will do.
+        r.write("/");
+        r.press(KeyCode::Up);
+        r.write("out");
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/logout", "".into())));
+        r.write("/cont");
+        r.press(KeyCode::Tab);
+        assert_eq!(r.app.input.text(), "/context ");
+        r.write("edit");
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/context", "edit".into())));
+        r.write("/ex");
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Quit), "/exit is what others call it");
+
+        // Closed, it stays closed until the text changes.
+        r.write("/m");
+        r.press(KeyCode::Esc);
+        assert!(!r.shown().join("").contains("enter run") && r.app.input.text() == "/m");
+        r.write("o");
+        assert!(r.shown().join("").contains("enter run"));
+    }
+
+    #[test]
+    fn a_long_menu_scrolls_on_a_small_screen() {
+        let mut r = rig("small", 12, 40);
+        r.write("/");
+        for _ in 0..11 {
+            r.press(KeyCode::Down);
+            assert!(r.shown().len() <= 12);
+        }
+        assert!(r.shown().iter().any(|l| l.contains("/quit")) && !r.shown().iter().any(|l| l.contains("/new ")));
+    }
+
+    #[test]
+    fn going_through_the_history_does_not_stop_at_a_command() {
+        let mut r = rig("past", 20, 60);
+        for text in ["first", "/new is not enough", "/tmp"] {
+            r.app.input.keep(text);
+        }
+        r.app.input.keep("/model");
+        r.write("draft");
+        r.draw();
+        (0..4).for_each(|_| drop(r.press(KeyCode::Up)));
+        assert_eq!(r.app.input.text(), "first");
+        (0..4).for_each(|_| drop(r.press(KeyCode::Down)));
+        assert_eq!(r.app.input.text(), "draft");
+
+        // The same messages as a list to search in.
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        r.app.terminal(Terminal::Key(search)).unwrap();
+        r.write("ENOUGH");
+        let shown = r.shown();
+        assert!(shown.contains(&"■ EARLIER MESSAGES".to_string()) && shown.contains(&"› ENOUGH".to_string()));
+        r.press(KeyCode::Enter);
+        assert_eq!(r.app.input.text(), "/new is not enough");
+    }
+
+    #[test]
+    fn a_list_is_put_up_and_chosen_from() {
+        let mut r = rig("pick", 20, 60);
+        let items = || vec![Item::new("low", "quick", "low"), Item::new("high", "", "high").current(true)];
+        r.app.pick("effort", items(), false, Then::Run("/effort"));
+        let shown = r.shown();
+        assert!(shown.contains(&"■ EFFORT".to_string()) && shown.contains(&"  high •".to_string()), "{shown:#?}");
+        r.press(KeyCode::Down);
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/effort", "low".into())), "it goes around");
+        r.app.pick("effort", items(), false, Then::Run("/effort"));
+        assert_eq!(r.press(KeyCode::Char('2')), Some(Action::Command("/effort", "high".into())));
+        r.app.pick("effort", items(), false, Then::Run("/effort"));
+        assert!(r.press(KeyCode::Esc).is_none() && r.app.picker.is_none());
+        assert!(r.shown().join("").contains("Describe a task"));
+
+        r.app.pick("resume", items(), true, Then::Run("/resume"));
+        r.write("nothing like it");
+        assert!(r.shown().contains(&"  Nothing found".to_string()));
+        assert!(r.press(KeyCode::Enter).is_none() && r.app.picker.is_none());
+    }
+
+    #[test]
+    fn files_are_found_by_a_part_of_their_name() {
+        let mut r = rig("files", 20, 60);
+        let dir = r.app.cwd.join("look");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for f in ["src/main.rs", "src/my notes.md"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        r.app.cwd = dir;
+        r.write("look at @main");
+        r.draw();
+        while r.app.files.busy() {
+            assert!(r.app.due().is_some());
+            std::thread::sleep(Duration::from_millis(5));
+            r.draw();
+        }
+        assert!(r.shown().contains(&"  src/main.rs".to_string()), "{:#?}", r.shown());
+        r.press(KeyCode::Enter);
+        r.write("and @notes");
+        r.press(KeyCode::Tab);
+        assert_eq!(r.app.input.text(), "look at src/main.rs and \"src/my notes.md\" ");
+        assert!(r.press(KeyCode::Enter).is_some(), "no list is in the way of sending");
+    }
+
+    #[test]
+    fn a_folder_is_found_on_the_way_to_it() {
+        let mut r = rig("folder", 20, 60);
+        let dir = r.app.cwd.join("look");
+        std::fs::create_dir_all(dir.join("one/two")).unwrap();
+        r.app.cwd = dir;
+        r.write("/workspace add o");
+        r.press(KeyCode::Enter);
+        assert_eq!(r.app.input.text(), "/workspace add one/");
+        assert!(r.shown().iter().any(|l| l.contains("add this folder")));
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/workspace", "add one/".into())));
+    }
+
+    #[test]
+    fn keys_people_are_used_to() {
+        let mut r = rig("habits", 24, 70);
+        let ctrl = |c| Terminal::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        // The first press only clears the input, and nothing is lost.
+        r.write("a long message");
+        assert!(r.app.terminal(ctrl('c')).unwrap().is_none() && r.app.input.is_empty());
+        assert!(r.app.terminal(ctrl('c')).unwrap().is_none());
+        assert_eq!(r.app.terminal(ctrl('c')).unwrap(), Some(Action::Quit));
+        r.press(KeyCode::Up);
+        assert_eq!(r.app.input.text(), "a long message");
+        r.press(KeyCode::Esc);
+        assert!(r.shown().last().unwrap().contains("esc again") && !r.app.input.is_empty());
+        r.press(KeyCode::Esc);
+        assert!(r.app.input.is_empty());
+
+        r.press(KeyCode::Char('?'));
+        assert!(r.shown().iter().any(|l| l.contains("search earlier messages")) && r.app.input.is_empty());
+        r.press(KeyCode::Char('w'));
+        assert!(!r.shown().join("").contains("search earlier") && r.app.input.text() == "w");
+        r.write("hat?");
+        assert_eq!(r.app.input.text(), "what?");
+        r.app.input.clear();
+
+        // What waits can be taken back and changed.
+        r.app.begin("go");
+        r.write("also thsi");
+        r.press(KeyCode::Enter);
+        assert!(r.shown().iter().any(|l| l.starts_with("↳ NEXT  also thsi") && l.ends_with("(↑) EDIT")));
+        r.press(KeyCode::Up);
+        assert!(r.app.input.text() == "also thsi" && r.app.inbox.lock().unwrap().is_empty());
+
+        // Nobody is called who is here.
+        r.draw();
+        r.app.end(End::Done);
+        assert!(!r.app.screen.out.contains(&7));
+        r.app.terminal(Terminal::FocusLost).unwrap();
+        r.app.begin("go");
+        r.app.end(End::Done);
+        assert!(r.app.screen.out.contains(&7));
     }
 
     #[test]
@@ -991,6 +1535,18 @@ mod tests {
         let shown = r.shown();
         assert!(shown.iter().any(|l| l.contains("half a thou")), "what was being written is still there");
         assert!(shown.contains(&"  (Y) allow once".to_string()), "the answer stays in the record");
+
+        // With the arrow keys: the pause counts before the first of them.
+        let (q, mut answer) = question(Some("ls"), &[('y', "allow once"), ('a', "always"), ('n', "no")]);
+        r.app.ask(q);
+        r.press(KeyCode::Down);
+        r.press(KeyCode::Enter);
+        assert!(answer.try_recv().is_err(), "someone was still writing");
+        r.app.asked.as_mut().unwrap().quiet_since -= QUIET;
+        r.press(KeyCode::Down);
+        r.press(KeyCode::Enter);
+        assert_eq!(answer.try_recv().unwrap(), "n");
+        assert!(r.shown().contains(&"  (N) no".to_string()));
 
         let (q, mut answer) = question(Some("ls"), &[('y', "allow once")]);
         r.app.ask(q);

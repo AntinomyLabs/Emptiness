@@ -1,7 +1,9 @@
 mod app;
+mod files;
 mod input;
 mod line;
 mod markdown;
+mod menu;
 mod opening;
 mod screen;
 mod theme;
@@ -23,8 +25,9 @@ use futures_util::StreamExt;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use app::{Action, App, COMMANDS, short};
+use app::{Action, App, COMMANDS, KEYS, Then, short};
 use line::{Ink, Line};
+use menu::Item;
 use screen::Screen;
 
 const USAGE: &str = "\
@@ -33,6 +36,7 @@ Emptiness: a coding agent that works through bash and manages its own context
 usage: emptiness [options] [message]
 
   -c, --continue        resume the last session in this directory
+  -r, --resume          choose an earlier session of this directory
   -p, --print           print the answer to the message (or standard input) and exit
       --model NAME      opus (default), sonnet, fable, or a full model ID
       --effort LEVEL    low, medium, high (default), xhigh, max
@@ -52,7 +56,9 @@ also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
 
 struct Options {
     message: String,
+    /// Go on with the last session, or choose one.
     resume: bool,
+    choose: bool,
     print: bool,
     model: Model,
     effort: String,
@@ -65,7 +71,7 @@ struct Options {
 fn options() -> Result<Option<Options>, String> {
     let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
-    let (mut message, mut resume, mut print) = (Vec::new(), false, false);
+    let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
     let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -80,6 +86,7 @@ fn options() -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             "-c" | "--continue" => resume = true,
+            "-r" | "--resume" => choose = true,
             "-p" | "--print" => print = true,
             "--model" => model = Some(value("--model")?),
             "--effort" => effort = Some(value("--effort")?),
@@ -91,17 +98,49 @@ fn options() -> Result<Option<Options>, String> {
             _ => message.push(arg),
         }
     }
+    if print && choose {
+        return Err("--resume asks which session; with --print use --continue".into());
+    }
+    // What was chosen the last time, unless it is gone.
+    let model = match model {
+        Some(name) => pick_model(&name)?,
+        None => setting("model").and_then(|m| Model::find(&m)).map_or_else(|| pick_model("opus"), Ok)?,
+    };
+    let effort = match effort {
+        Some(level) => pick_effort(&level)?,
+        None => setting("effort").and_then(|e| pick_effort(&e).ok()).unwrap_or("high".into()),
+    };
     Ok(Some(Options {
         message: message.join(" "),
         resume,
+        choose,
         print,
-        model: pick_model(model.as_deref().unwrap_or("opus"))?,
-        effort: pick_effort(effort.as_deref().unwrap_or("high"))?,
+        model,
+        effort,
         keep_cache: keep_cache(set("EMPTINESS_KEEP_CACHE").as_deref())?,
         sandbox: pick_mode(sandbox.as_deref())?,
         network,
         folders,
     }))
+}
+
+/// What was chosen in the program and holds for the next start too.
+fn settings() -> serde_json::Map<String, serde_json::Value> {
+    let raw = std::fs::read(home().join("settings.json")).unwrap_or_default();
+    serde_json::from_slice(&raw).unwrap_or_default()
+}
+
+fn setting(name: &str) -> Option<String> {
+    settings().get(name)?.as_str().map(str::to_string)
+}
+
+/// Going without is better than a model that cannot be switched.
+fn remember(name: &str, value: &str) {
+    let mut all = settings();
+    all.insert(name.into(), value.into());
+    let (tmp, to) = (home().join("settings.json.tmp"), home().join("settings.json"));
+    let _ =
+        std::fs::write(&tmp, format!("{:#}\n", serde_json::Value::from(all))).and_then(|()| std::fs::rename(tmp, to));
 }
 
 /// When the prompt cache is refreshed during a long command. It lives for five minutes.
@@ -213,7 +252,10 @@ impl Start {
 
     /// A new session with the same settings. What was allowed for the old one is over.
     fn renew(&mut self) -> io::Result<()> {
-        let session = Session::create(&home(), &self.cwd)?;
+        self.go_to(Session::create(&home(), &self.cwd)?)
+    }
+
+    fn go_to(&mut self, session: Session) -> io::Result<()> {
         let old = &self.agent;
         let mut sandbox = old.sandbox.clone();
         sandbox.network = self.network;
@@ -321,10 +363,14 @@ type Ui = App<Stdout>;
 async fn converse(start: &mut Start, options: Options) -> io::Result<()> {
     let size = terminal::size().map(|(w, h)| (w as usize, h as usize))?;
     let mut app = App::new(Screen::new(io::stdout(), theme::Theme::detect(), size.0), size, &start.agent);
+    app.recall(home().join("history.jsonl"));
     if options.resume {
         app.replay(start.agent.transcript().items());
     } else {
         open(&mut app, start);
+    }
+    if options.choose {
+        command(&mut app, start, "/resume", "")?;
     }
     let mut keys = EventStream::new();
     let mut next = Some(options.message).filter(|m| !m.trim().is_empty());
@@ -344,13 +390,32 @@ async fn converse(start: &mut Start, options: Options) -> io::Result<()> {
                 next = Some(waiting.join("\n\n")).filter(|m| !m.is_empty());
             }
             Action::Command("/context", what) if what == "edit" => {
-                app.screen.clear()?;
-                drop(keys);
-                let outcome = edit(start);
+                let path = start.agent.transcript().path().to_path_buf();
+                let outcome = if path.exists() {
+                    aside(&mut app, keys, || editor(&path))?
+                } else {
+                    Err(io::Error::other("it is empty"))
+                };
                 keys = EventStream::new();
                 if let Err(e) = outcome {
                     app.notice("context", &e.to_string());
                 }
+            }
+            Action::Compose => {
+                let draft = app.draft().to_string();
+                let outcome = aside(&mut app, keys, || compose(&start.agent, &draft))?;
+                keys = EventStream::new();
+                match outcome {
+                    Ok(text) => app.write_for(&text),
+                    Err(e) => app.notice("editor", &e.to_string()),
+                }
+            }
+            Action::Suspend => {
+                aside(&mut app, keys, || {
+                    // SAFETY: raise only sends a signal to this process, which stops here until it is continued.
+                    unsafe { libc::raise(libc::SIGTSTP) };
+                })?;
+                keys = EventStream::new();
             }
             Action::Command("/login", _) => {
                 if login(&mut app, start, &mut keys).await? {
@@ -442,6 +507,7 @@ async fn turn(app: &mut Ui, start: &mut Start, keys: &mut EventStream, text: &st
     if end == End::Interrupted {
         app.take_back();
     }
+    app.follow(&start.agent);
     app.end(end);
     Ok(leave)
 }
@@ -517,63 +583,181 @@ fn command(app: &mut Ui, start: &mut Start, name: &str, rest: &str) -> io::Resul
             app.follow(&start.agent);
             open(app, start);
         }
+        "/resume" => resume(app, start, rest)?,
+        "/copy" => copy_answer(app, start),
         "/context" => context(app, start),
         "/workspace" => workspace(app, start, rest),
         "/sandbox" => sandbox(app, start, rest),
-        "/model" if rest.is_empty() => app.notice("model", &model_names()),
+        "/model" if rest.is_empty() => {
+            let price = |m: &Model| format!("${} in, ${} out per million tokens", m.input, m.output);
+            let item = |m: &Model| Item::new(m.id, price(m), m.id).current(*m == start.agent.model);
+            app.pick("model", models().iter().map(item).collect(), false, Then::Run("/model"));
+        }
         "/model" => match pick_model(rest) {
             Ok(model) => {
                 start.agent.model = model;
+                remember("model", model.id);
                 app.follow(&start.agent);
             }
             Err(why) => app.notice("model", &why),
         },
-        "/effort" if rest.is_empty() => app.notice("effort", &EFFORTS.join("\n")),
+        "/effort" if rest.is_empty() => {
+            let notes = ["for simple tasks", "for most tasks", "thinks longer", "for hard tasks", "slow and expensive"];
+            let item = |(e, note): (&&str, &str)| Item::new(*e, note, *e).current(**e == start.agent.effort);
+            app.pick("effort", EFFORTS.iter().zip(notes).map(item).collect(), false, Then::Run("/effort"));
+        }
         "/effort" => match pick_effort(rest) {
             Ok(effort) => {
+                remember("effort", &effort);
                 start.agent.effort = effort;
                 app.follow(&start.agent);
             }
             Err(why) => app.notice("effort", &why),
         },
         _ => {
-            let commands = COMMANDS.map(|c| format!("{:<12}{}", c.0, c.1)).join("\n");
-            let keys = "enter          send, or queue while it works\n\
-                        alt+enter      new line (also shift+enter, ctrl+j)\n\
-                        esc            stop\n\
-                        up, down       message history\n\
-                        ctrl+c twice   quit";
+            let table = |rows: &[(&str, &str)]| {
+                rows.iter().map(|r| format!("{:<14}{}", r.0, r.1)).collect::<Vec<_>>().join("\n")
+            };
+            let (commands, keys) = (table(&COMMANDS), table(&KEYS));
             app.notice("help", &format!("{commands}\n\n{keys}"));
         }
     }
     Ok(())
 }
 
-/// Shows the folders commands may write in, or adds one.
-fn workspace(app: &mut Ui, start: &mut Start, rest: &str) {
-    if let Some(dir) = rest.strip_prefix("add ").map(str::trim).filter(|d| !d.is_empty()) {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let dir = if dir == "~" { home } else { dir.strip_prefix("~/").map_or(start.cwd.join(dir), |d| home.join(d)) };
-        match start.agent.sandbox.add(&dir) {
-            Ok(dir) => app.notice("workspace", &format!("Commands can now write in {}.", tilde(&dir))),
-            Err(why) => app.notice("workspace", &why),
-        }
-        return;
+/// Shows the sessions of this directory, or goes back to one.
+fn resume(app: &mut Ui, start: &mut Start, id: &str) -> io::Result<()> {
+    let past = Session::past(&home(), &start.cwd);
+    let name = |s: &Session| s.dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let Some(chosen) = past.iter().find(|p| name(&p.session) == id) {
+        start.go_to(chosen.session.clone())?;
+        app.follow(&start.agent);
+        app.replay(start.agent.transcript().items());
+        return Ok(());
     }
-    let mut lines: Vec<String> = start.agent.sandbox.workspace().iter().map(|d| tilde(d)).collect();
-    if lines.is_empty() {
-        lines.push("No folder is open to changes.".into());
+    if past.is_empty() || !id.is_empty() {
+        app.notice("resume", "There is no earlier session in this directory.");
+        return Ok(());
     }
-    lines.push(String::new());
-    lines.push("/workspace add DIR opens another one for as long as the program runs.".into());
-    app.notice("workspace", &lines.join("\n"));
+    let here = start.agent.transcript().path().parent().map(Path::to_path_buf);
+    let item = |p: &emptiness_core::session::Past| {
+        let title = if p.title.is_empty() { "(no title)" } else { &p.title };
+        Item::new(ago(p.used), title, name(&p.session)).current(Some(&p.session.dir) == here.as_ref())
+    };
+    app.pick("resume", past.iter().map(item).collect(), true, Then::Run("/resume"));
+    Ok(())
 }
 
-/// Shows what holds the commands, or changes it.
+fn ago(then: std::time::SystemTime) -> String {
+    let minutes = then.elapsed().unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        1440..2880 => "yesterday".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+/// The last answer as it was written, without the line breaks of the screen.
+fn copy_answer(app: &mut Ui, start: &Start) {
+    let items = start.agent.transcript().items();
+    let answers = items.iter().rev().filter(|m| role(m) == "assistant").map(|m| text_of(m));
+    let Some(answer) = answers.into_iter().find(|t| !t.trim().is_empty()) else {
+        return app.notice("copy", "There is no answer yet.");
+    };
+    let said = match copy(&answer) {
+        Ok(()) => format!("Copied the last answer, {} characters.", answer.chars().count()),
+        Err(e) => e.to_string(),
+    };
+    app.notice("copy", &said);
+}
+
+fn copy(text: &str) -> io::Result<()> {
+    // From another computer only the terminal can reach the clipboard of the person.
+    if cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none() {
+        let mut child = std::process::Command::new("/usr/bin/pbcopy")
+            .env("LC_CTYPE", "UTF-8")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("it was asked for").write_all(text.as_bytes())?;
+        return child.wait().map(drop);
+    }
+    write!(io::stdout(), "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    io::stdout().flush()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let group = |three: &[u8]| {
+        let n = (0..3).fold(0, |n, i| n << 8 | u32::from(three.get(i).copied().unwrap_or(0)));
+        let sign = |i: usize| if i > three.len() { '=' } else { SIGNS[(n >> (18 - 6 * i)) as usize & 63] as char };
+        [sign(0), sign(1), sign(2), sign(3)]
+    };
+    bytes.chunks(3).flat_map(group).collect()
+}
+
+/// Shows the folders commands may write in, adds one or takes one back.
+fn workspace(app: &mut Ui, start: &mut Start, rest: &str) {
+    let (what, dir) = rest.split_once(' ').unwrap_or((rest, ""));
+    let dir = dir.trim();
+    let path = files::expand(dir, &start.cwd);
+    let said = match what {
+        "add" if dir.is_empty() => return app.write_for("/workspace add ~/"),
+        "add" => start.agent.sandbox.add(&path).map(|d| format!("Commands can now write in {}.", tilde(&d))),
+        "remove" if !dir.is_empty() => {
+            start.agent.sandbox.remove(&path).map(|d| format!("Commands can no longer write in {}.", tilde(&d)))
+        }
+        "" => {
+            let folders = start.agent.sandbox.workspace();
+            let project = folders.first().filter(|d| start.cwd.starts_with(d) || real(&start.cwd).starts_with(d));
+            let mut items: Vec<Item> = folders
+                .iter()
+                .map(|d| {
+                    let name = tilde(d);
+                    if Some(d) == project {
+                        return Item::new(name, "this project", "");
+                    }
+                    let value = format!("remove {}", d.display());
+                    Item::new(name, "added; enter removes it", value)
+                })
+                .collect();
+            items.push(Item::new("Add a folder", "for as long as the program runs", "add"));
+            return app.pick("workspace", items, false, Then::Run("/workspace"));
+        }
+        _ => Err("/workspace add DIR\n/workspace remove DIR".into()),
+    };
+    app.notice("workspace", &said.unwrap_or_else(|why| why));
+}
+
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Lets the person choose what holds the commands, or changes it.
 fn sandbox(app: &mut Ui, start: &mut Start, rest: &str) {
     let words: Vec<&str> = rest.split_whitespace().collect();
     match words.as_slice() {
-        [] => {}
+        [] => {
+            let (mode, network) = (start.agent.sandbox.mode, start.agent.sandbox.network);
+            let item = |(name, m): (&str, Mode)| {
+                let note = match m {
+                    Mode::Workspace => "changes files in the workspace, asks about the rest",
+                    Mode::ReadOnly => "reads files, changes nothing",
+                    Mode::Off => "no limits, and no questions",
+                };
+                Item::new(name, note, name).current(m == mode)
+            };
+            let mut items: Vec<Item> = Mode::ALL.into_iter().map(item).collect();
+            if mode != Mode::Off {
+                items.push(if network {
+                    Item::new("network off", "ask before commands go online", "network off")
+                } else {
+                    Item::new("network on", "let commands go online without asking", "network on")
+                });
+            }
+            return app.pick("sandbox", items, false, Then::Run("/sandbox"));
+        }
         ["network", "on"] => start.agent.sandbox.network = true,
         ["network", "off"] => start.agent.sandbox.network = false,
         [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
@@ -582,8 +766,8 @@ fn sandbox(app: &mut Ui, start: &mut Start, rest: &str) {
         },
         _ => return app.notice("sandbox", "/sandbox workspace, read-only or off\n/sandbox network on or off"),
     }
-    let name = start.agent.sandbox.mode.name().to_string();
-    app.notice("sandbox", &format!("{name}\n{}", limits(start)));
+    app.follow(&start.agent);
+    app.notice("sandbox", &limits(start));
 }
 
 /// What takes the space: the largest messages, and the file they are in.
@@ -629,17 +813,41 @@ fn context(app: &mut Ui, start: &Start) {
     app.print(lines.into_iter().map(|l| l.cut(width)));
 }
 
-/// Opens the context in the person's editor. The next turn takes the change, as it takes the model's.
-fn edit(start: &Start) -> io::Result<()> {
-    let path = start.agent.transcript().path();
-    if !path.exists() {
-        return Err(io::Error::other("it is empty"));
-    }
+/// Leaves the terminal to something else for a while. The keys must not be read meanwhile, so they come along.
+fn aside<T>(app: &mut Ui, keys: EventStream, work: impl FnOnce() -> T) -> io::Result<T> {
+    app.screen.clear()?;
+    drop(keys);
+    Raw::leave();
+    let done = work();
+    std::mem::forget(Raw::enter()?);
+    // It may have another size now.
+    let (width, height) = terminal::size()?;
+    app.terminal(event::Event::Resize(width, height))?;
+    Ok(done)
+}
+
+fn editor(path: &Path) -> io::Result<()> {
     let editor = ["VISUAL", "EDITOR"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
     let editor = editor.unwrap_or("vi".into());
-    Raw::leave();
     // The variable may hold options, so the shell reads it; the path is passed beside it.
-    let status = std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "sh"]).arg(path).status();
-    std::mem::forget(Raw::enter()?);
-    status.map(drop)
+    std::process::Command::new("sh").args(["-c", &format!("{editor} \"$1\""), "sh"]).arg(path).status().map(drop)
+}
+
+/// A message written in the editor. It goes back into the input, to be read once more before it is sent.
+fn compose(agent: &Agent, draft: &str) -> io::Result<String> {
+    let path = agent.transcript().path().with_file_name(".state").join("message.md");
+    std::fs::write(&path, draft)?;
+    let text = editor(&path).and_then(|()| std::fs::read_to_string(&path));
+    let _ = std::fs::remove_file(&path);
+    text.map(|t| t.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_as_everyone_writes_it() {
+        assert_eq!(["", "f", "fo", "foo", "空"].map(|t| base64(t.as_bytes())), ["", "Zg==", "Zm8=", "Zm9v", "56m6"]);
+    }
 }

@@ -1,5 +1,9 @@
 //! The input: several lines, wide characters, history.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -10,6 +14,9 @@ const PROMPT: &str = "› ";
 pub const INDENT: usize = 2;
 /// The most rows it takes on the screen. A longer text scrolls inside it.
 const ROWS: usize = 10;
+/// How many messages are remembered from one start to the next, and how long one may be.
+const MEMORY: usize = 1000;
+const LONG: usize = 10_000;
 
 #[derive(Default)]
 pub struct Input {
@@ -17,6 +24,8 @@ pub struct Input {
     /// A byte offset, always between two graphemes.
     cursor: usize,
     history: Vec<String>,
+    /// Where the history outlives the program, a message to a line.
+    file: Option<PathBuf>,
     /// Which entry of the history is shown, and what was being written before.
     browsing: Option<(usize, String)>,
     width: usize,
@@ -34,6 +43,52 @@ impl Input {
     pub fn set(&mut self, text: &str) {
         self.text = text.to_string();
         self.cursor = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        (self.cursor, self.browsing) = (0, None);
+        self.text.clear();
+    }
+
+    /// What the cursor is in or behind when that begins with `mark`: where it starts, and the rest of it up to the
+    /// cursor.
+    pub fn word(&self, mark: char) -> Option<(usize, &str)> {
+        let before = &self.text[..self.cursor];
+        let start =
+            before.rfind(char::is_whitespace).map_or(0, |i| i + before[i..].chars().next().map_or(0, char::len_utf8));
+        before[start..].strip_prefix(mark).map(|rest| (start, rest))
+    }
+
+    /// Puts `text` in the place of everything from `from` to the cursor.
+    pub fn replace(&mut self, from: usize, text: &str) {
+        self.remove(from, self.cursor);
+        self.insert(text);
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    /// Takes the history up from a file, and continues it there.
+    pub fn recall(&mut self, file: PathBuf) {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let kept = &lines[lines.len().saturating_sub(MEMORY)..];
+        self.history = kept.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if lines.len() > 2 * MEMORY {
+            let _ = std::fs::write(&file, kept.join("\n") + "\n");
+        }
+        self.file = Some(file);
+    }
+
+    /// Remembers a message for the next start too.
+    pub fn keep(&mut self, text: &str) {
+        self.remember(text);
+        let Some(file) = self.file.as_ref().filter(|_| !text.trim().is_empty() && text.len() <= LONG) else { return };
+        let line = serde_json::Value::from(text).to_string() + "\n";
+        // Going without is better than a message that is not sent.
+        let opened = std::fs::File::options().append(true).create(true).mode(0o600).open(file);
+        let _ = opened.and_then(|mut f| f.write_all(line.as_bytes()));
     }
 
     /// Takes the text out and remembers it.
@@ -276,6 +331,32 @@ mod tests {
         i.down();
         i.down();
         assert_eq!(i.text(), "draft");
+    }
+
+    #[test]
+    fn history_is_there_at_the_next_start() {
+        let file = std::env::temp_dir().join(format!("emptiness-history-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut i = Input::default();
+        i.recall(file.clone());
+        i.keep("two\nlines");
+        i.keep("色");
+        i.keep(&"x".repeat(LONG + 1));
+        let mut next = Input::default();
+        next.recall(file.clone());
+        assert_eq!(next.history(), ["two\nlines", "色"]);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_word_at_the_cursor() {
+        let mut i = input("see @src/ma and a@b", 40);
+        assert_eq!(i.word('@'), None, "an address is no file");
+        (0..8).for_each(|_| i.left());
+        assert_eq!(i.word('@'), Some((4, "src/ma")));
+        i.replace(4, "src/main.rs ");
+        assert_eq!(i.text(), "see src/main.rs  and a@b");
+        assert_eq!(input("看\u{3000}@", 40).word('@'), Some((6, "")));
     }
 
     #[test]

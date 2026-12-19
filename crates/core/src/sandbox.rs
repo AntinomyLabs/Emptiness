@@ -105,6 +105,14 @@ impl Sandbox {
         Ok(dir)
     }
 
+    /// Takes back a folder that was added. The project itself stays.
+    pub fn remove(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let dir = real(dir);
+        let before = self.added.len();
+        self.added.retain(|d| *d != dir);
+        if self.added.len() < before { Ok(dir) } else { Err(format!("{} was not added", dir.display())) }
+    }
+
     /// Whether the person has to be asked before a command gets this.
     pub fn lacks(&self, access: Access) -> bool {
         self.mode != Mode::Off && !(access == Access::Network && self.network)

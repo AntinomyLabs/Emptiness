@@ -180,6 +180,9 @@ impl Agent {
         self.cancel.reset();
         self.adopt(true)?;
         let limits = self.sandbox.describe();
+        if self.meta.title.is_empty() {
+            self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        }
         if self.transcript.is_empty() {
             self.transcript.push_user(&(self.session.environment(&limits) + text));
             self.meta.limits = limits;
@@ -253,6 +256,10 @@ impl Agent {
             self.transcript.save()?;
             self.session.save(&self.meta)?;
         }
+    }
+
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.session.cwd
     }
 
     /// Tells the model about the sandbox again after something about it changed.

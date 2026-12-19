@@ -26,6 +26,8 @@ pub struct Session {
 #[serde(default)]
 pub struct Meta {
     pub cwd: PathBuf,
+    /// The beginning of the first message, to tell sessions apart.
+    pub title: String,
     pub round: u64,
     pub context: u64,
     /// The whole session, and its last round.
@@ -40,6 +42,14 @@ pub struct Meta {
     pub seconds: f64,
     /// The limits of the sandbox as the model last heard them.
     pub limits: String,
+}
+
+/// A session that can be taken up again.
+#[derive(Debug, Clone)]
+pub struct Past {
+    pub session: Session,
+    pub title: String,
+    pub used: SystemTime,
 }
 
 /// `$EMPTINESS_HOME`, or ~/.emptiness.
@@ -61,18 +71,27 @@ impl Session {
         Ok(session)
     }
 
-    /// The newest session that was started in `cwd`.
-    pub fn last(home: &Path, cwd: &Path) -> Option<Self> {
-        let mut ids: Vec<String> = fs::read_dir(home.join("sessions"))
-            .ok()?
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
+    /// The sessions that were started in `cwd`, the last used one first.
+    pub fn past(home: &Path, cwd: &Path) -> Vec<Past> {
+        let ids = fs::read_dir(home.join("sessions")).into_iter().flatten().flatten();
+        let mut all: Vec<Past> = ids
+            .filter_map(|e| {
+                let session = Self::at(home, &e.file_name().into_string().ok()?, cwd);
+                let used = fs::metadata(session.dir.join("transcript.json")).and_then(|m| m.modified()).ok()?;
+                let Meta { cwd: of, mut title, .. } = session.load();
+                if of == cwd && title.is_empty() {
+                    title = first_words(&session);
+                }
+                (of == cwd).then_some(Past { session, title, used })
+            })
             .collect();
-        ids.sort();
-        ids.iter()
-            .rev()
-            .map(|id| Self::at(home, id, cwd))
-            .find(|s| s.load().cwd == cwd && s.dir.join("transcript.json").exists())
+        all.sort_by_key(|p| std::cmp::Reverse(p.used));
+        all
+    }
+
+    /// The session that was used last in `cwd`.
+    pub fn last(home: &Path, cwd: &Path) -> Option<Self> {
+        Self::past(home, cwd).into_iter().next().map(|p| p.session)
     }
 
     fn at(home: &Path, id: &str, cwd: &Path) -> Self {
@@ -116,6 +135,16 @@ impl Session {
     }
 }
 
+/// For sessions that have no title: what their context begins with.
+fn first_words(session: &Session) -> String {
+    let raw = fs::read(session.dir.join("transcript.json")).unwrap_or_default();
+    let context: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let content = &context["messages"][0]["content"];
+    let text = content.as_str().or(content[0]["text"].as_str()).unwrap_or_default();
+    let text = text.rsplit_once("</environment>").map_or(text, |t| t.1);
+    text.split_whitespace().take(40).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +160,19 @@ mod tests {
         assert!(Session::last(&home, &a).is_none(), "nothing has been said in it");
         fs::write(first.dir.join("transcript.json"), "{}").unwrap();
         Session::create(&home, &b).unwrap();
+        assert_eq!(Session::last(&home, &a).unwrap().dir, first.dir);
+        let old = r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "<environment>\n</environment>\n\nan  old one"}]}]}"#;
+        fs::write(first.dir.join("transcript.json"), old).unwrap();
+        assert_eq!(Session::past(&home, &a)[0].title, "an old one");
+        first.save(&Meta { cwd: a.clone(), title: "fix it".into(), ..Meta::default() }).unwrap();
+        let past = Session::past(&home, &a);
+        assert_eq!(past.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["fix it"]);
+        // Going back to an older session makes it the last one.
+        let second = Session::create(&home, &a).unwrap();
+        fs::write(second.dir.join("transcript.json"), "{}").unwrap();
+        assert_eq!(Session::last(&home, &a).unwrap().dir, second.dir);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(first.dir.join("transcript.json"), old).unwrap();
         assert_eq!(Session::last(&home, &a).unwrap().dir, first.dir);
         assert!(first.environment("none").contains("project instructions: "));
     }

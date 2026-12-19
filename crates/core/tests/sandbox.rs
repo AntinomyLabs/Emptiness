@@ -212,6 +212,9 @@ async fn the_workspace_is_the_project_and_what_is_added_to_it() {
     p.sandbox.add(&p.dir.join("work/sub")).unwrap();
     assert_eq!(p.sandbox.workspace(), [real.join("work"), real.join("outside")]);
     p.check(true, &["echo x > $PLACE/outside/file"]).await;
+    p.sandbox.remove(&p.dir.join("outside")).unwrap();
+    assert!(p.sandbox.remove(&p.dir.join("work")).is_err(), "the project stays");
+    p.check(false, &["echo x > $PLACE/outside/file"]).await;
 
     let user = PathBuf::from(std::env::var_os("HOME").unwrap());
     assert!(p.sandbox.add(&user).is_err() && p.sandbox.add(Path::new("/")).is_err());

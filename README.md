@@ -33,6 +33,7 @@ Run `/login` to connect a Claude Console account or an API key, or set `ANTHROPI
 ```shell
 emptiness "fix the failing tests"    # start with a task
 emptiness -c                         # resume the last session in this directory
+emptiness -r                         # choose an earlier session
 emptiness -p "explain this repo"     # print the answer and exit
 ```
 
@@ -44,16 +45,31 @@ emptiness -p "explain this repo"     # print the answer and exit
 | `--network` | Let sandboxed commands use the network |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
 
+Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort`, `/sandbox`, `/workspace` and `/resume` open a list.
+
 | Command | |
 |---|---|
-| `/new` | Start a new session |
+| `/new`, `/resume` | Start a new session, or go back to an earlier one |
+| `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time |
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
-| `/workspace` | Show writable folders; `/workspace add DIR` adds one |
-| `/sandbox` | Show or change the mode; `/sandbox network on` opens the network |
-| `/model`, `/effort` | Switch model or effort |
+| `/copy` | Copy the last answer |
+| `/workspace` | Show, add or remove writable folders |
+| `/sandbox` | Choose what commands may do, and open or close the network |
 | `/login`, `/logout` | Sign in, or remove the stored sign-in |
 
-Enter sends, Alt+Enter adds a line, and Esc stops the agent. Messages you send while it works are delivered after the current command.
+| Key | |
+|---|---|
+| Enter | Send. While the agent works, the message waits for the current command; Up takes it back |
+| Shift+Enter, Ctrl+J | New line |
+| `@` | Find a file by part of its name |
+| Up, Down | Earlier messages, also from previous sessions |
+| Ctrl+R | Search earlier messages |
+| Ctrl+G | Write the message in your editor |
+| Esc | Stop; twice to clear the input |
+| Ctrl+C | Stop; twice to quit |
+| `?` | Show all keys |
+
+When the agent finishes or has a question while you are in another window, the terminal notifies you.
 
 <details>
 <summary>Environment variables</summary>
