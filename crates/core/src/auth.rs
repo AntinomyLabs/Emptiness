@@ -182,6 +182,15 @@ impl Accounts {
         found.expect("every model names a provider there is").clone()
     }
 
+    pub fn providers(&self) -> &[Arc<dyn Provider>] {
+        &self.providers
+    }
+
+    /// The first model there is a sign-in for.
+    pub fn first_model(&self) -> Option<Model> {
+        provider::models().into_iter().find(|m| self.source(&*self.provider(m)).is_some())
+    }
+
     /// Where the sign-in comes from that a request would use now.
     pub fn source(&self, provider: &dyn Provider) -> Option<String> {
         match self.store.read(provider.id()) {

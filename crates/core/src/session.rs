@@ -28,6 +28,8 @@ pub struct Meta {
     pub cwd: PathBuf,
     /// The beginning of the first message, to tell sessions apart.
     pub title: String,
+    /// Who wrote the last replies.
+    pub provider: String,
     pub round: u64,
     pub context: u64,
     /// The whole session, and its last round.

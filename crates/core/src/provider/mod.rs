@@ -5,15 +5,18 @@
 //! and questions go through [`Person`]. To add one, implement [`Provider`] and name it in [`all`].
 
 pub mod claude;
+pub mod deepseek;
+mod messages;
 
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::ask::Person;
-use crate::auth::{Auth, Credential, OAuth};
+use crate::auth::{Auth, Credential, OAuth, Secret};
 use crate::bash;
 use crate::transcript::Raw;
 
@@ -63,31 +66,57 @@ pub enum SignIn {
     Cancelled,
 }
 
+async fn ask_for_key(person: &Person, title: &str, text: &str) -> SignIn {
+    match person.secret(title, text).await {
+        Some(key) if key.chars().any(char::is_whitespace) => {
+            SignIn::Failed("an API key is one word; nothing was stored".into())
+        }
+        Some(key) => SignIn::Done(Credential::ApiKey { key: Secret::new(key) }),
+        None => SignIn::Cancelled,
+    }
+}
+
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    vec![Arc::new(claude::Claude::default())]
+    vec![Arc::new(claude::Claude::default()), Arc::new(deepseek::DeepSeek::default())]
 }
 
 pub fn models() -> Vec<Model> {
-    claude::MODELS.to_vec()
+    [claude::MODELS.as_slice(), &deepseek::MODELS].concat()
 }
 
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// What differs between models: context window, dollars per million tokens, and what a request may contain.
+/// What the thinking blocks in a reply are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Thinking {
+    /// Signed and valid only after the messages they were written for. Their text, if any, is meant for the person.
+    Signed,
+    /// The model's thoughts in plain text. They have to be sent back.
+    Plain,
+}
+
+/// What differs between models.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Model {
     pub id: &'static str,
     /// The [`Provider`] that serves it.
     pub provider: &'static str,
+    /// The size of the context in tokens.
     pub window: u64,
+    /// Dollars per million tokens.
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    /// The hours in UTC, Monday to Friday, in which everything costs twice as much.
+    pub peak_hours: &'static [Range<u64>],
+    /// How long an entry of the prompt cache lives that nobody reads. `None` when that is hours.
+    pub cache_life: Option<Duration>,
+    /// Those of [`EFFORTS`] that it knows.
+    pub efforts: &'static [&'static str],
+    pub thinking: Thinking,
     /// Takes system messages inside the conversation.
     pub system_notes: bool,
-    /// Returns what it says between commands as thinking blocks, which `display: "updates"` makes readable.
-    pub updates: bool,
 }
 
 impl Model {
@@ -99,6 +128,11 @@ impl Model {
         exact.or_else(|| all.iter().find(|m| !name.is_empty() && m.id.contains(&name))).copied()
     }
 
+    /// `wanted`, or "high" if it does not know that one.
+    pub fn effort<'a>(&self, wanted: &'a str) -> &'a str {
+        if self.efforts.contains(&wanted) { wanted } else { "high" }
+    }
+
     /// What it costs to read `tokens` from the cache, and what it costs to write them again.
     pub fn cache_cost(&self, tokens: u64) -> (f64, f64) {
         let read = Usage { cache_read: tokens, ..Usage::default() };
@@ -106,12 +140,20 @@ impl Model {
         (self.cost(&read), self.cost(&write))
     }
 
+    /// In dollars, at the prices of this moment.
     pub fn cost(&self, u: &Usage) -> f64 {
+        self.cost_at(u, SystemTime::now())
+    }
+
+    fn cost_at(&self, u: &Usage, when: SystemTime) -> f64 {
         let dollars = u.input as f64 * self.input
             + u.cache_write as f64 * self.cache_write
             + u.cache_read as f64 * self.cache_read
             + u.output as f64 * self.output;
-        dollars / 1e6
+        let hours = when.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 3600;
+        let weekday = (hours / 24 + 3) % 7; // Monday is 0; 1970 began on a Thursday
+        let peak = weekday < 5 && self.peak_hours.iter().any(|h| h.contains(&(hours % 24)));
+        dollars / 1e6 * if peak { 2.0 } else { 1.0 }
     }
 }
 
@@ -181,6 +223,8 @@ pub enum Delta {
     Text(String),
     /// A piece of what the model says between commands.
     Update(String),
+    /// A piece of what it thinks.
+    Thought(String),
     /// The model has begun to write a command.
     Command,
 }
@@ -204,8 +248,8 @@ impl Failure {
 
     /// The history itself was refused, which an edit can cause.
     pub fn rejects_history(&self) -> bool {
-        let names = ["messages", "tool_", "image"];
-        self.status == 400 && !self.context_full() && names.iter().any(|n| self.text.contains(n))
+        let names = ["messages", "tool_", "image", "thinking", "reasoning"];
+        matches!(self.status, 400 | 422) && !self.context_full() && names.iter().any(|n| self.text.contains(n))
     }
 
     pub fn rejects_thinking(&self) -> bool {
@@ -213,7 +257,8 @@ impl Failure {
     }
 
     pub fn context_full(&self) -> bool {
-        self.status == 413 || self.text.contains("prompt is too long") || self.text.contains("exceed context limit")
+        let names = ["prompt is too long", "exceed context limit", "maximum context length"];
+        self.status == 413 || names.iter().any(|n| self.text.contains(n))
     }
 }
 
@@ -227,4 +272,29 @@ pub struct Request<'a> {
     pub items: &'a [Raw],
     /// How many messages each of the last requests had.
     pub ends: &'a [usize],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_costs_twice_as_much_at_peak_hours() {
+        let (flash, opus) = (Model::find("deepseek").unwrap(), Model::find("opus").unwrap());
+        let million = Usage { input: 1_000_000, ..Usage::default() };
+        let cost = |m: &Model, hours: u64| m.cost_at(&million, UNIX_EPOCH + Duration::from_secs(hours * 3600));
+        let friday = 24; // 2 January 1970
+        assert_eq!([0, 1, 3, 4, 6, 10].map(|h| cost(&flash, friday + h)), [0.15, 0.3, 0.3, 0.15, 0.3, 0.15]);
+        assert_eq!(cost(&flash, friday + 24 + 1), 0.15, "not on a Saturday");
+        assert_eq!(cost(&opus, friday + 1), 4.0);
+    }
+
+    #[test]
+    fn models_are_found_across_providers_and_know_their_efforts() {
+        let flash = Model::find("flash").unwrap();
+        assert_eq!((flash.id, flash.provider), ("deepseek-flash", "deepseek"));
+        assert_eq!(Model::find("pro").unwrap().id, "deepseek-v4-pro");
+        assert_eq!(["low", "medium", "xhigh", "max"].map(|e| flash.effort(e)), ["low", "high", "high", "max"]);
+        assert_eq!(Model::find("opus").unwrap().effort("xhigh"), "xhigh");
+    }
 }

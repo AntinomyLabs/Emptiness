@@ -20,8 +20,6 @@ use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, Transcript, message, said};
 
 const ATTEMPTS: u32 = 6;
-/// How long the API keeps a cache entry that nobody reads.
-const CACHE_LIFE: Duration = Duration::from_secs(300);
 /// When an entry is refreshed, counted from the last time it was read.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
 
@@ -57,6 +55,8 @@ pub enum Event {
     Text(String),
     /// Something the model says between commands.
     Update(String),
+    /// A piece of what the model thinks.
+    Thought(String),
     /// The model is writing a command.
     Writing,
     Started {
@@ -179,6 +179,10 @@ impl Agent {
         let started = Instant::now();
         self.cancel.reset();
         self.adopt(true)?;
+        if self.meta.provider != self.model.provider {
+            self.transcript.hand_over();
+            self.meta.provider = self.model.provider.into();
+        }
         let limits = self.sandbox.describe();
         if self.meta.title.is_empty() {
             self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
@@ -295,7 +299,7 @@ impl Agent {
     }
 
     fn adopt(&mut self, by_person: bool) -> io::Result<()> {
-        match self.transcript.adopt_edit(self.meta.context as usize)? {
+        match self.transcript.adopt_edit(self.meta.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
                 self.notes.push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
@@ -462,10 +466,10 @@ impl Agent {
     /// Without this, a command that runs longer than the entry lives makes the next request write the whole context
     /// again. A refresh only reads it, which is far cheaper, until many of them together cost what they save.
     fn refresh_in(&self) -> Option<Duration> {
-        let (after, warm) = (self.refresh_after?, self.warm.as_ref()?);
+        let (after, warm, life) = (self.refresh_after?, self.warm.as_ref()?, self.model.cache_life?);
         let (read, write) = self.model.cache_cost(warm.tokens);
         let age = warm.read_at.elapsed().unwrap_or_default();
-        (age < CACHE_LIFE && warm.spent + read < write - read).then(|| after.saturating_sub(age))
+        (age < life && warm.spent + read < write - read).then(|| after.saturating_sub(age))
     }
 
     async fn refresh(&mut self) {
@@ -477,7 +481,7 @@ impl Agent {
         let read_at = SystemTime::now();
         let request = Request {
             model: self.model,
-            effort: &self.effort,
+            effort: self.model.effort(&self.effort),
             prompt: &self.prompt,
             items: &self.transcript.items()[..warm.sent],
             ends: &warm.ends,
@@ -529,7 +533,7 @@ impl Agent {
             let outcome = {
                 let request = Request {
                     model: self.model,
-                    effort: &self.effort,
+                    effort: self.model.effort(&self.effort),
                     prompt: &self.prompt,
                     items: self.transcript.items(),
                     ends: &self.ends,
@@ -542,6 +546,7 @@ impl Agent {
                             Event::Text(t)
                         }
                         Delta::Update(t) => Event::Update(t),
+                        Delta::Thought(t) => Event::Thought(t),
                         Delta::Command => Event::Writing,
                     });
                 };
@@ -682,6 +687,9 @@ mod tests {
         agent.warm = warm(100, 0.47);
         assert!(agent.refresh_in().is_none(), "more refreshes would cost what they save");
         agent.warm = warm(100, 0.0);
+        agent.model = Model::find("deepseek").unwrap();
+        assert!(agent.refresh_in().is_none(), "its cache lives for hours");
+        agent.model = Model::find("opus").unwrap();
         agent.refresh_after = None;
         assert!(agent.refresh_in().is_none());
     }

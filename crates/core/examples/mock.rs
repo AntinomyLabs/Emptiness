@@ -3,6 +3,8 @@
 //!     cargo run --example mock -- 8123
 //!     ANTHROPIC_BASE_URL=http://127.0.0.1:8123 ANTHROPIC_API_KEY=test emptiness
 //!
+//! or, as DeepSeek, with `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY`.
+//!
 //! It plays one scripted task, in which the "model" shortens its own context. A message `run COMMAND` runs a command,
 //! `net COMMAND` and `full COMMAND` run one that asks for the network or for no sandbox.
 
@@ -11,7 +13,7 @@ mod mock;
 
 use std::time::Duration;
 
-use mock::{Answer, Mock, bash, say, think};
+use mock::{Answer, Mock, bash, say};
 
 const EDIT: &str = r#"python3 - <<'PY'
 import json, os
@@ -38,6 +40,8 @@ fn main() {
                 messages.iter().rposition(|m| m["role"] == "user" && m["content"][0]["type"] == "text").unwrap_or(0);
             let round = messages[start..].iter().filter(|m| m["role"] == "assistant").count();
             let slow = Duration::from_millis(12);
+            let signed = !body["model"].as_str().unwrap_or_default().starts_with("deepseek");
+            let think = |text| if signed { mock::think(text) } else { mock::thought(text) };
             let said = messages[start]["content"][0]["text"].as_str().unwrap_or_default();
             if let Some((_, command)) = said.split_once("run ") {
                 let step = if round == 0 { bash("r", "", command) } else { say("Done.") };

@@ -52,6 +52,8 @@ pub const KEYS: [(&str, &str); 11] = [
 
 /// The most rows a list takes.
 const LIST: usize = 12;
+/// How much of a thought is kept to show the end of it, in bytes.
+const THOUGHT: usize = 2000;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -110,6 +112,8 @@ enum Last {
 
 struct Work {
     label: &'static str,
+    /// The end of what the model is thinking right now. It is shown while it lasts and not printed.
+    thought: String,
     since: Instant,
     running: Option<Running>,
 }
@@ -211,7 +215,7 @@ impl<W: Write> App<W> {
             shown: meter.context as f64,
             meter,
             model: agent.model.id.to_string(),
-            effort: agent.effort.clone(),
+            effort: agent.model.effort(&agent.effort).to_string(),
             limits: limits(agent),
             turns: 0,
             hint: None,
@@ -226,7 +230,7 @@ impl<W: Write> App<W> {
     /// The agent was replaced or changed.
     pub fn follow(&mut self, agent: &Agent) {
         (self.inbox, self.cancel, self.meter) = (agent.inbox.clone(), agent.cancel.clone(), agent.meter());
-        (self.model, self.effort) = (agent.model.id.to_string(), agent.effort.clone());
+        (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
         (self.limits, self.dirty) = (limits(agent), true);
     }
 
@@ -389,7 +393,7 @@ impl<W: Write> App<W> {
     pub fn begin(&mut self, text: &str) {
         self.input.keep(text);
         self.person(text);
-        self.work = Some(Work { label: "THINKING", since: Instant::now(), running: None });
+        self.work = Some(Work { label: "THINKING", thought: String::new(), since: Instant::now(), running: None });
     }
 
     pub fn end(&mut self, end: End) {
@@ -426,6 +430,7 @@ impl<W: Write> App<W> {
         let label = |app: &mut Self, label| {
             if let Some(w) = &mut app.work {
                 w.label = label;
+                w.thought.clear();
             }
         };
         match event {
@@ -436,6 +441,13 @@ impl<W: Write> App<W> {
                 self.write(&text, false);
             }
             Event::Update(text) => self.write(&text, true),
+            Event::Thought(text) => {
+                if let Some(w) = &mut self.work {
+                    w.thought.push_str(&text);
+                    let start = w.thought.floor_char_boundary(w.thought.len().saturating_sub(THOUGHT));
+                    w.thought.drain(..start);
+                }
+            }
             Event::Started { command, description, output } => {
                 self.end_stream();
                 if let Some(w) = &mut self.work {
@@ -667,7 +679,7 @@ impl<W: Write> App<W> {
         if let Some(rate) = m.usage.hit_rate() {
             right = right.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
         }
-        right = right.with(format!("   ${:.2}", m.cost), Ink::Mute);
+        right = right.with(format!("   {}", dollars(m.cost)), Ink::Mute);
         vec![left.and_right(right, self.width)]
     }
 
@@ -704,6 +716,9 @@ impl<W: Write> App<W> {
                 lines.push(
                     Line::of(format!("{square} {}", work.label), Ink::Full).and_right(stop(work.since), self.width),
                 );
+                let thought = work.thought.lines().filter(|l| !l.trim().is_empty());
+                let thought: Vec<Line> = thought.flat_map(|l| indented(l, Ink::Dim, self.width)).collect();
+                lines.extend_from_slice(&thought[thought.len().saturating_sub(3)..]);
             }
         }
         for text in self.inbox.lock().unwrap().iter() {
@@ -1102,6 +1117,11 @@ pub fn short(n: u64) -> String {
     }
 }
 
+/// Small amounts with one more digit: a round can cost less than a cent.
+pub fn dollars(amount: f64) -> String {
+    if amount > 0.0 && amount < 0.1 { format!("${amount:.3}") } else { format!("${amount:.2}") }
+}
+
 fn seconds(d: Duration) -> String {
     match d.as_secs() {
         s @ 0..60 => format!("{s}S"),
@@ -1184,6 +1204,8 @@ mod tests {
             ]
             .map(|s| s.replace("                                    0S", "                                   0S"))
         );
+        r.app.event(Event::Thought("First the tests, ".repeat(200) + "then the code."));
+        assert!(r.shown().iter().any(|l| l.ends_with("then the code.")), "a thought is shown while it lasts");
         r.app.event(Event::Update("Looking at the tests.".into()));
         r.command(false, &["test x ... FAILED"]);
         r.command(true, &[]);
@@ -1574,5 +1596,6 @@ mod tests {
     fn numbers() {
         assert_eq!([999, 1000, 48_249, 999_949, 1_000_000].map(short), ["999", "1K", "48.2K", "999.9K", "1M"]);
         assert_eq!(seconds(Duration::from_secs(65)), "1M 05S");
+        assert_eq!([0.0, 0.0042, 0.15, 4.0].map(dollars), ["$0.00", "$0.004", "$0.15", "$4.00"]);
     }
 }

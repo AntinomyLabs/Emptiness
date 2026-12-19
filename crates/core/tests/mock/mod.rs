@@ -16,6 +16,8 @@ pub enum Answer {
     Cut(&'static str),
     /// Streams these words and then nothing more.
     Hang(&'static str),
+    /// Gives up with an error that has no type, as DeepSeek does when it is too busy to begin.
+    GivesUp(&'static str),
 }
 
 pub type Script = Box<dyn FnMut(usize, &Value) -> Answer + Send>;
@@ -36,6 +38,11 @@ pub fn say(text: &str) -> Value {
 
 pub fn think(text: &str) -> Value {
     json!({"type": "thinking", "thinking": text, "signature": "c2lnbmF0dXJl"})
+}
+
+/// Thinking in plain text, without a signature.
+pub fn thought(text: &str) -> Value {
+    json!({"type": "thinking", "thinking": text})
 }
 
 pub fn bash(id: &str, description: &str, command: &str) -> Value {
@@ -146,6 +153,11 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
             );
         }
         Answer::Reply(blocks, pause) => (blocks, pause, true),
+        Answer::GivesUp(why) => {
+            let error = json!({"error": {"message": why}});
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close";
+            return write!(s, "{head}\r\n\r\n: keep-alive\n\ndata: {error}\n\n");
+        }
         Answer::Cut(text) | Answer::Hang(text) if text.is_empty() => (vec![], Duration::ZERO, false),
         Answer::Cut(text) => (vec![say(text)], Duration::ZERO, false),
         Answer::Hang(text) => {
@@ -174,8 +186,12 @@ fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value) ->
             "text" => (json!({"type": "text", "text": ""}), split(&block["text"], "text_delta", "text")),
             "thinking" => {
                 let mut p = split(&block["thinking"], "thinking_delta", "thinking");
-                p.push(json!({"type": "signature_delta", "signature": block["signature"]}));
-                (json!({"type": "thinking", "thinking": "", "signature": ""}), p)
+                let mut empty = json!({"type": "thinking", "thinking": ""});
+                if let Some(signature) = block.get("signature") {
+                    p.push(json!({"type": "signature_delta", "signature": signature}));
+                    empty["signature"] = "".into();
+                }
+                (empty, p)
             }
             _ => {
                 let mut b = block.clone();

@@ -11,11 +11,13 @@ mod theme;
 use std::io::{self, IsTerminal, Read, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, EventStream};
 use crossterm::{execute, terminal};
 use emptiness_core::agent::REFRESH_AFTER;
+use emptiness_core::provider::Provider;
 use emptiness_core::session::home;
 use emptiness_core::transcript::{role, text_of};
 use emptiness_core::{
@@ -25,7 +27,7 @@ use futures_util::StreamExt;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use app::{Action, App, COMMANDS, KEYS, Then, short};
+use app::{Action, App, COMMANDS, KEYS, Then, dollars, short};
 use line::{Ink, Line};
 use menu::Item;
 use screen::Screen;
@@ -38,7 +40,7 @@ usage: emptiness [options] [message]
   -c, --continue        resume the last session in this directory
   -r, --resume          choose an earlier session of this directory
   -p, --print           print the answer to the message (or standard input) and exit
-      --model NAME      opus (default), sonnet, fable, or a full model ID
+      --model NAME      opus (default), sonnet, fable, deepseek, or a full model ID
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
                         read-only: they change nothing   off: no limits
@@ -49,7 +51,7 @@ usage: emptiness [options] [message]
 
 Inside the sandbox commands run without asking. What needs more is asked about first.
 
-sign in:  /login, or set ANTHROPIC_API_KEY
+sign in:  /login, or set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY
 also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
           EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
           EMPTINESS_KEEP_CACHE=off (or seconds, 240)";
@@ -101,14 +103,17 @@ fn options() -> Result<Option<Options>, String> {
     if print && choose {
         return Err("--resume asks which session; with --print use --continue".into());
     }
-    // What was chosen the last time, unless it is gone.
+    // What was chosen the last time, or else a model there is a sign-in for.
     let model = match model {
         Some(name) => pick_model(&name)?,
-        None => setting("model").and_then(|m| Model::find(&m)).map_or_else(|| pick_model("opus"), Ok)?,
+        None => setting("model")
+            .and_then(|m| Model::find(&m))
+            .or_else(|| Accounts::new(&home()).first_model())
+            .unwrap_or(models()[0]),
     };
     let effort = match effort {
-        Some(level) => pick_effort(&level)?,
-        None => setting("effort").and_then(|e| pick_effort(&e).ok()).unwrap_or("high".into()),
+        Some(level) => pick_effort(&level, &EFFORTS)?,
+        None => setting("effort").and_then(|e| pick_effort(&e, &EFFORTS).ok()).unwrap_or("high".into()),
     };
     Ok(Some(Options {
         message: message.join(" "),
@@ -176,9 +181,9 @@ fn pick_model(name: &str) -> Result<Model, String> {
     Model::find(name).ok_or(format!("there is no model {name:?} here. These are:\n{all}"))
 }
 
-fn pick_effort(level: &str) -> Result<String, String> {
+fn pick_effort(level: &str, known: &[&str]) -> Result<String, String> {
     let level = level.trim().to_lowercase();
-    if EFFORTS.contains(&level.as_str()) { Ok(level) } else { Err(format!("effort is one of: {}", EFFORTS.join(", "))) }
+    if known.contains(&level.as_str()) { Ok(level) } else { Err(format!("effort is one of: {}", known.join(", "))) }
 }
 
 fn main() -> ExitCode {
@@ -298,7 +303,7 @@ async fn headless(mut start: Start, mut message: String) -> Result<(), String> {
         End::Done => {
             println!("{}", answer.unwrap_or_default());
             let m = start.agent.meter();
-            eprintln!("[{} rounds, {} tokens of context, ${:.2}]", m.round, short(m.context), m.cost);
+            eprintln!("[{} rounds, {} tokens of context, {}]", m.round, short(m.context), dollars(m.cost));
             Ok(())
         }
         End::Interrupted => Err("interrupted".into()),
@@ -417,15 +422,19 @@ async fn converse(start: &mut Start, options: Options) -> io::Result<()> {
                 })?;
                 keys = EventStream::new();
             }
-            Action::Command("/login", _) => {
-                if login(&mut app, start, &mut keys).await? {
+            Action::Command("/login", name) => {
+                if login(&mut app, start, &mut keys, &name).await? {
                     break;
                 }
             }
-            Action::Command("/logout", _) => {
+            Action::Command("/logout", name) => logout(&mut app, start, &name).await,
+            Action::Command("/model", name) if !name.is_empty() => {
+                model(&mut app, start, &name);
                 let provider = start.accounts.provider(&start.agent.model);
-                match start.accounts.sign_out(&*provider).await {
-                    Ok(said) | Err(said) => app.notice("sign-in", &said),
+                if start.accounts.source(&*provider).is_none()
+                    && login(&mut app, start, &mut keys, provider.id()).await?
+                {
+                    break;
                 }
             }
             Action::Command(name, rest) => command(&mut app, start, name, &rest)?,
@@ -512,15 +521,52 @@ async fn turn(app: &mut Ui, start: &mut Start, keys: &mut EventStream, text: &st
     Ok(leave)
 }
 
-async fn login(app: &mut Ui, start: &mut Start, keys: &mut EventStream) -> io::Result<bool> {
-    let provider = start.accounts.provider(&start.agent.model);
+/// Signs in to the provider of this name, or shows which there are. Returns whether the person wants to leave.
+async fn login(app: &mut Ui, start: &mut Start, keys: &mut EventStream, name: &str) -> io::Result<bool> {
+    let Some(provider) = find_provider(&start.accounts, name) else {
+        pick_provider(app, start, "/login");
+        return Ok(false);
+    };
     let cancel = start.agent.cancel.clone();
     let signing = start.accounts.sign_in(&*provider, &start.person);
     let (outcome, leave) = attend(app, keys, &mut start.feed, &cancel, signing).await?;
-    if let Some(Ok(said) | Err(said)) = outcome {
-        app.notice("sign-in", &said);
+    if let Some(Ok(said) | Err(said)) = &outcome {
+        app.notice("sign-in", said);
+    }
+    // Whoever signs in for the first time wants to use it.
+    let current = start.accounts.provider(&start.agent.model);
+    if start.accounts.source(&*current).is_none()
+        && start.accounts.source(&*provider).is_some()
+        && let Some(first) = models().into_iter().find(|m| m.provider == provider.id())
+    {
+        model(app, start, first.id);
     }
     Ok(leave)
+}
+
+/// Forgets the sign-in to the provider of this name, or shows which there are.
+async fn logout(app: &mut Ui, start: &Start, name: &str) {
+    match find_provider(&start.accounts, name) {
+        Some(provider) => {
+            let (Ok(said) | Err(said)) = start.accounts.sign_out(&*provider).await;
+            app.notice("sign-in", &said);
+        }
+        None => pick_provider(app, start, "/logout"),
+    }
+}
+
+fn find_provider(accounts: &Accounts, name: &str) -> Option<Arc<dyn Provider>> {
+    accounts.providers().iter().find(|p| p.id().eq_ignore_ascii_case(name.trim())).cloned()
+}
+
+fn pick_provider(app: &mut Ui, start: &Start, command: &'static str) {
+    let current = start.agent.model.provider;
+    let item = |p: &Arc<dyn Provider>| {
+        let source = start.accounts.source(&**p);
+        Item::new(p.name(), source.unwrap_or("not signed in".into()), p.id()).current(p.id() == current)
+    };
+    let items = start.accounts.providers().iter().map(item).collect();
+    app.pick(command.trim_start_matches('/'), items, false, Then::Run(command));
 }
 
 /// Keeps the screen and the keys going until `work` is done. Returns what came of it, and whether the person wants to
@@ -589,24 +635,17 @@ fn command(app: &mut Ui, start: &mut Start, name: &str, rest: &str) -> io::Resul
         "/workspace" => workspace(app, start, rest),
         "/sandbox" => sandbox(app, start, rest),
         "/model" if rest.is_empty() => {
-            let price = |m: &Model| format!("${} in, ${} out per million tokens", m.input, m.output);
             let item = |m: &Model| Item::new(m.id, price(m), m.id).current(*m == start.agent.model);
             app.pick("model", models().iter().map(item).collect(), false, Then::Run("/model"));
         }
-        "/model" => match pick_model(rest) {
-            Ok(model) => {
-                start.agent.model = model;
-                remember("model", model.id);
-                app.follow(&start.agent);
-            }
-            Err(why) => app.notice("model", &why),
-        },
         "/effort" if rest.is_empty() => {
             let notes = ["for simple tasks", "for most tasks", "thinks longer", "for hard tasks", "slow and expensive"];
-            let item = |(e, note): (&&str, &str)| Item::new(*e, note, *e).current(**e == start.agent.effort);
-            app.pick("effort", EFFORTS.iter().zip(notes).map(item).collect(), false, Then::Run("/effort"));
+            let (known, now) = (start.agent.model.efforts, start.agent.model.effort(&start.agent.effort));
+            let item = |(e, note): (&&str, &str)| Item::new(*e, note, *e).current(*e == now);
+            let levels = EFFORTS.iter().zip(notes).filter(|(e, _)| known.contains(e));
+            app.pick("effort", levels.map(item).collect(), false, Then::Run("/effort"));
         }
-        "/effort" => match pick_effort(rest) {
+        "/effort" => match pick_effort(rest, start.agent.model.efforts) {
             Ok(effort) => {
                 remember("effort", &effort);
                 start.agent.effort = effort;
@@ -623,6 +662,22 @@ fn command(app: &mut Ui, start: &mut Start, name: &str, rest: &str) -> io::Resul
         }
     }
     Ok(())
+}
+
+fn model(app: &mut Ui, start: &mut Start, name: &str) {
+    match pick_model(name) {
+        Ok(model) => {
+            start.agent.model = model;
+            remember("model", model.id);
+            app.follow(&start.agent);
+        }
+        Err(why) => app.notice("model", &why),
+    }
+}
+
+fn price(m: &Model) -> String {
+    let peak = if m.peak_hours.is_empty() { "" } else { "; twice that at peak hours" };
+    format!("{} in, {} out per million tokens{peak}", dollars(m.input), dollars(m.output))
 }
 
 /// Shows the sessions of this directory, or goes back to one.
@@ -806,7 +861,7 @@ fn context(app: &mut Ui, start: &Start) {
         }
     }
     if m.refreshes > 0 {
-        let text = format!("{} times during long commands, ${:.2}", m.refreshes, m.refresh_cost);
+        let text = format!("{} times during long commands, {}", m.refreshes, dollars(m.refresh_cost));
         lines.push(Line::of("  CACHE KEPT  ", Ink::Full).with(text, Ink::Dim));
     }
     let width = terminal::size().map_or(80, |s| s.0 as usize);

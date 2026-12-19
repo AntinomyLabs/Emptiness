@@ -1,0 +1,353 @@
+//! The Claude Messages format: the raw transcript out, the streamed reply back in. More than one service speaks it. What
+//! is special about each of them is in its own module.
+//!
+//! The official SDK does the transport and errors. The body and the reply stay JSON, because a typed copy of the
+//! conversation would cost memory and could lose a field that has to be sent back unchanged.
+
+use std::sync::Mutex;
+
+use anthropic::error::RequestError;
+use anthropic::streaming::ServerSentEvents;
+use anthropic::{CallError, Client, ClientBuilder, StreamError};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+
+use super::{Call, Delta, Failure, Reply, Stop, Thinking, Usage};
+use crate::auth::{Auth, Key};
+use crate::bash;
+use crate::transcript::message;
+
+/// The client for the sign-in used last, which keeps connections open.
+#[derive(Default)]
+pub struct Connection(Mutex<Option<(Auth, Client)>>);
+
+impl Connection {
+    /// `builder` sets what the service needs; the key comes from `auth`.
+    pub fn client(&self, auth: &Auth, builder: impl FnOnce() -> ClientBuilder) -> Result<Client, Failure> {
+        let mut kept = self.0.lock().unwrap();
+        if let Some((_, client)) = kept.as_ref().filter(|k| k.0 == *auth) {
+            return Ok(client.clone());
+        }
+        // The loop has its own retries, which the person can see.
+        let builder = builder().max_retries(0);
+        let builder = match &auth.key {
+            Key::Api(key) => builder.api_key(key.reveal()),
+            Key::Bearer(token) => builder.auth_token(token.reveal()),
+            Key::Ambient => builder,
+        };
+        let client = builder.build().map_err(|e| Failure::fatal(e.to_string()))?;
+        *kept = Some((auth.clone(), client.clone()));
+        Ok(client)
+    }
+
+    /// Sends a request and reads the reply as it comes.
+    pub async fn send(
+        &self,
+        call: anthropic::Call<Value>,
+        thinking: Thinking,
+        on: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Failure> {
+        match call.raw().await {
+            Ok(reply) => read(reply.into_events(), thinking, on).await,
+            Err(e) => {
+                let failure = Failure::from(e);
+                if failure.status == 401 {
+                    *self.0.lock().unwrap() = None; // the sign-in is looked for again next time
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
+/// A request. `M` is the conversation in the form the service wants it.
+#[derive(Serialize)]
+pub struct Body<'a, M> {
+    pub model: &'a str,
+    pub max_tokens: u32,
+    pub stream: bool,
+    pub system: &'a str,
+    pub tools: [Value; 1],
+    pub thinking: Value,
+    pub output_config: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
+    pub messages: M,
+}
+
+impl From<CallError> for Failure {
+    fn from(e: CallError) -> Self {
+        match &e {
+            CallError::Api(api) => Self {
+                status: api.status().as_u16(),
+                text: api.message().map_or_else(|| api.to_string(), str::to_string),
+                retry: api.is_retryable(),
+                retry_after: api.retry_after(),
+            },
+            CallError::Timeout(_) | CallError::Connection(_) => Self::lost(e.to_string()),
+            CallError::Request(RequestError::MissingCredentials { .. }) => Self {
+                status: 0,
+                text: "the sign-in is no longer there; sign in again with /login".into(),
+                retry: false,
+                retry_after: None,
+            },
+            _ => Self { status: 0, text: e.to_string(), retry: false, retry_after: None },
+        }
+    }
+}
+
+impl From<StreamError> for Failure {
+    fn from(e: StreamError) -> Self {
+        match &e {
+            StreamError::Event(event) => Self {
+                status: if event.is_client_error() { 400 } else { 200 },
+                text: event.message().map_or_else(|| event.to_string(), str::to_string),
+                retry: event.is_retryable(),
+                retry_after: event.retry_after(),
+            },
+            StreamError::Timeout(_) | StreamError::Connection(_) | StreamError::Decode(_) => Self::lost(e.to_string()),
+            _ => Self { status: 0, text: e.to_string(), retry: false, retry_after: None },
+        }
+    }
+}
+
+pub fn parse(item: &RawValue) -> Value {
+    serde_json::from_str(item.get()).unwrap_or_default()
+}
+
+/// The counters in a reply. Later events only repeat what changed.
+pub fn count(usage: &mut Usage, v: &Value) {
+    let set = |slot: &mut u64, key: &str| {
+        if let Some(n) = v[key].as_u64() {
+            *slot = n;
+        }
+    };
+    set(&mut usage.input, "input_tokens");
+    set(&mut usage.cache_read, "cache_read_input_tokens");
+    set(&mut usage.cache_write, "cache_creation_input_tokens");
+    set(&mut usage.output, "output_tokens");
+}
+
+async fn read(mut events: ServerSentEvents, thinking: Thinking, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
+    let mut reply = Assembly::new(thinking);
+    while let Some(event) = events.try_next().await? {
+        if event.data().is_empty() {
+            continue; // a comment that keeps the connection open
+        }
+        let v: Value =
+            serde_json::from_str(event.data()).map_err(|e| Failure::lost(format!("unreadable event: {e}")))?;
+        // DeepSeek reports a timeout with an error that has no type.
+        if v["error"].is_object() {
+            let error = &v["error"];
+            let kind = error["type"].as_str().unwrap_or("timeout_error");
+            return Err(Failure {
+                status: if kind == "invalid_request_error" { 400 } else { 200 },
+                text: error["message"].as_str().unwrap_or(kind).to_string(),
+                retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"),
+                retry_after: None,
+            });
+        }
+        reply.event(&v, on);
+        if reply.finished {
+            return Ok(reply.finish());
+        }
+    }
+    Err(Failure::lost("the stream ended before the reply did"))
+}
+
+struct Assembly {
+    thinking: Thinking,
+    blocks: Vec<Value>,
+    /// The input of the tool call being written, as JSON text.
+    input: String,
+    calls: Vec<Call>,
+    usage: Usage,
+    stop: String,
+    refusal: String,
+    finished: bool,
+}
+
+impl Assembly {
+    fn new(thinking: Thinking) -> Self {
+        Self {
+            thinking,
+            blocks: Vec::new(),
+            input: String::new(),
+            calls: Vec::new(),
+            usage: Usage::default(),
+            stop: String::new(),
+            refusal: String::new(),
+            finished: false,
+        }
+    }
+
+    fn event(&mut self, v: &Value, on: &mut dyn FnMut(Delta)) {
+        match v["type"].as_str().unwrap_or_default() {
+            "message_start" => count(&mut self.usage, &v["message"]["usage"]),
+            "content_block_start" => {
+                let mut block = v["content_block"].clone();
+                if let Some(fields) = block.as_object_mut() {
+                    fields.retain(|_, v| !v.is_null());
+                }
+                if block["type"] == "tool_use" {
+                    self.input.clear();
+                    on(Delta::Command);
+                }
+                self.blocks.push(block);
+            }
+            "content_block_delta" => {
+                let (delta, Some(block)) = (&v["delta"], self.blocks.last_mut()) else { return };
+                let mut append = |key: &str| {
+                    let piece = delta[key].as_str().unwrap_or_default();
+                    match &mut block[key] {
+                        Value::String(s) => s.push_str(piece),
+                        other => *other = piece.into(),
+                    }
+                    piece.to_string()
+                };
+                match delta["type"].as_str().unwrap_or_default() {
+                    "text_delta" => on(Delta::Text(append("text"))),
+                    "thinking_delta" => {
+                        let piece = append("thinking");
+                        if !piece.is_empty() {
+                            on(match self.thinking {
+                                Thinking::Signed => Delta::Update(piece),
+                                Thinking::Plain => Delta::Thought(piece),
+                            });
+                        }
+                    }
+                    "signature_delta" => drop(append("signature")),
+                    "input_json_delta" => self.input.push_str(delta["partial_json"].as_str().unwrap_or_default()),
+                    _ => {}
+                }
+            }
+            "content_block_stop" => self.close_call(),
+            "message_delta" => {
+                count(&mut self.usage, &v["usage"]);
+                self.stop = v["delta"]["stop_reason"].as_str().unwrap_or_default().to_string();
+                self.refusal = v["delta"]["stop_details"]["category"].as_str().unwrap_or("unspecified").to_string();
+            }
+            "message_stop" => self.finished = true,
+            _ => {}
+        }
+    }
+
+    fn close_call(&mut self) {
+        let Some(block) = self.blocks.last_mut().filter(|b| b["type"] == "tool_use") else { return };
+        let json = if self.input.is_empty() { "{}" } else { &self.input };
+        let name = block["name"].as_str().unwrap_or_default();
+        let input = if name == "bash" { bash::Input::parse(json) } else { Err(format!("there is no tool {name}")) };
+        block["input"] = serde_json::from_str(json).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+        self.calls.push(Call { id: block["id"].as_str().unwrap_or_default().to_string(), input });
+        self.input.clear();
+    }
+
+    fn finish(mut self) -> Reply {
+        let stop = match self.stop.as_str() {
+            "refusal" => Stop::Refusal(self.refusal),
+            "max_tokens" => Stop::MaxTokens,
+            "model_context_window_exceeded" => Stop::ContextFull,
+            _ => Stop::Done,
+        };
+        if stop != Stop::Done {
+            for call in &mut self.calls {
+                call.input = Err("not run: the reply ended in the middle of this call".into());
+            }
+        }
+        // An empty text block is refused, and so is a signed thinking block that was cut off before its signature.
+        self.blocks.retain(|b| match b["type"].as_str() {
+            Some("text") => b["text"] != "",
+            Some("thinking") if self.thinking == Thinking::Signed => {
+                b["signature"].as_str().is_some_and(|s| !s.is_empty())
+            }
+            _ => true,
+        });
+        // Thoughts alone are no message, as after a cut in the middle of them.
+        if self.thinking == Thinking::Plain && self.blocks.iter().all(|b| b["type"] == "thinking") {
+            self.blocks.clear();
+        }
+        let text = self.blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+        let message = (!self.blocks.is_empty()).then(|| message("assistant", Value::Array(self.blocks)));
+        Reply { message, calls: self.calls, text, stop, usage: self.usage }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assemble(thinking: Thinking, events: &[Value]) -> (Reply, Vec<Delta>) {
+        let (mut a, mut seen) = (Assembly::new(thinking), Vec::new());
+        events.iter().for_each(|e| a.event(e, &mut |d| seen.push(d)));
+        (a.finish(), seen)
+    }
+
+    fn start(block: Value) -> Value {
+        json!({"type": "content_block_start", "content_block": block})
+    }
+
+    fn delta(d: Value) -> Value {
+        json!({"type": "content_block_delta", "delta": d})
+    }
+
+    #[test]
+    fn a_reply_is_put_together_with_fields_it_does_not_know() {
+        let (reply, seen) = assemble(
+            Thinking::Signed,
+            &[
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 90}}}),
+                start(json!({"type": "thinking", "thinking": "", "signature": ""})),
+                delta(json!({"type": "thinking_delta", "thinking": "Checking."})),
+                delta(json!({"type": "signature_delta", "signature": "sig"})),
+                json!({"type": "content_block_stop"}),
+                start(
+                    json!({"type": "tool_use", "id": "t1", "name": "bash", "input": {}, "caller": {"type": "direct"}, "x": null}),
+                ),
+                delta(json!({"type": "input_json_delta", "partial_json": "{\"command\": \"l"})),
+                delta(json!({"type": "input_json_delta", "partial_json": "s\", \"description\": \"list\"}"})),
+                json!({"type": "content_block_stop"}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 7}}),
+            ],
+        );
+        assert_eq!(seen, [Delta::Update("Checking.".into()), Delta::Command]);
+        assert_eq!(reply.calls[0].input.as_ref().unwrap().command, "ls");
+        assert_eq!(reply.usage.context(), 102);
+        let m = reply.message.unwrap();
+        assert!(m.get().contains(r#""caller":{"type":"direct"}"#) && m.get().contains(r#""signature":"sig""#));
+        assert!(!m.get().contains("\"x\""));
+    }
+
+    #[test]
+    fn a_call_that_was_cut_off_is_not_run() {
+        let (reply, _) = assemble(
+            Thinking::Signed,
+            &[
+                start(json!({"type": "tool_use", "id": "t1", "name": "bash", "input": {}})),
+                delta(json!({"type": "input_json_delta", "partial_json": "{\"command\": \"rm -rf bui"})),
+                json!({"type": "content_block_stop"}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {}}),
+            ],
+        );
+        assert_eq!(reply.stop, Stop::MaxTokens);
+        assert!(reply.calls[0].input.is_err());
+        assert!(reply.message.unwrap().get().contains(r#""input":{}"#));
+    }
+
+    #[test]
+    fn plain_thoughts_are_kept_unless_there_is_nothing_else() {
+        let thought = [
+            start(json!({"type": "thinking", "thinking": ""})),
+            delta(json!({"type": "thinking_delta", "thinking": "Hm."})),
+            json!({"type": "content_block_stop"}),
+        ];
+        let (alone, seen) = assemble(Thinking::Plain, &thought);
+        assert_eq!(seen, [Delta::Thought("Hm.".into())]);
+        assert!(alone.message.is_none());
+
+        let call = start(json!({"type": "tool_use", "id": "t1", "name": "bash", "input": {}}));
+        let events: Vec<Value> = thought.into_iter().chain([call]).collect();
+        let reply = assemble(Thinking::Plain, &events).0.message.unwrap();
+        assert!(reply.get().contains(r#"{"type":"thinking","thinking":"Hm."}"#), "{reply}");
+    }
+}

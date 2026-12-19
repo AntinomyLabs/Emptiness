@@ -12,6 +12,8 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::provider::Thinking;
+
 pub type Raw = Box<RawValue>;
 type Sha = [u8; 32];
 
@@ -191,7 +193,7 @@ impl Transcript {
 
     /// Takes the file if someone changed it since it was written. The round under way is not in the file yet; it is
     /// kept after the edited messages. `tokens` is the size of the context as last measured.
-    pub fn adopt_edit(&mut self, tokens: usize) -> io::Result<Adopted> {
+    pub fn adopt_edit(&mut self, tokens: usize, thinking: Thinking) -> io::Result<Adopted> {
         let sha = match hash_file(&self.path) {
             Ok(sha) => sha,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Adopted::Unchanged),
@@ -229,7 +231,10 @@ impl Transcript {
         self.saved_len = after;
         items.extend(tail.iter().cloned());
         self.items = items;
-        let thinking_dropped = self.strip_thinking(first);
+        let thinking_dropped = match thinking {
+            Thinking::Signed => self.strip_thinking(first),
+            Thinking::Plain => 0,
+        };
         self.pending = true;
 
         let text_tokens = tokens.saturating_sub(old_images * IMAGE_TOKENS);
@@ -271,6 +276,19 @@ impl Transcript {
         });
         self.saved_len -= emptied;
         dropped
+    }
+
+    /// Prepares the conversation for another provider: thinking and extra fields mean nothing outside the one they are
+    /// from, or are refused there.
+    pub fn hand_over(&mut self) {
+        self.strip_thinking(0);
+        for item in self.items.iter_mut().filter(|i| i.get().contains("\"tool_use\"")) {
+            let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
+            for call in v["content"].as_array_mut().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                call.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "type" | "id" | "name" | "input"));
+            }
+            *item = raw(&v);
+        }
     }
 
     fn record(&self, old: &[Raw], new: &[Raw]) -> io::Result<()> {
@@ -481,7 +499,7 @@ mod tests {
         let mut t = three_rounds("edit");
         let first = t.items()[1].get().to_string();
         edit(&t, |m| m[4]["content"][0]["content"] = "shorter".into());
-        let Adopted::Edited(e) = t.adopt_edit(1000).unwrap() else { panic!() };
+        let Adopted::Edited(e) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
         assert_eq!((e.messages_before, e.messages_after), (5, 5));
         assert!(e.tokens_after > 400 && e.tokens_after < 600, "{e:?}");
         assert_eq!(t.items().len(), 7);
@@ -494,7 +512,7 @@ mod tests {
     fn only_thinking_after_the_edit_is_stripped() {
         let mut t = three_rounds("thinking");
         edit(&t, |m| m[2]["content"][0]["content"] = "shorter".into());
-        let Adopted::Edited(e) = t.adopt_edit(1000).unwrap() else { panic!() };
+        let Adopted::Edited(e) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
         assert_eq!(e.thinking_dropped, 2);
         assert!(t.items()[1].get().contains("signature"), "before the edit: still valid");
         assert!(!t.items()[3].get().contains("signature"));
@@ -502,10 +520,20 @@ mod tests {
     }
 
     #[test]
+    fn thoughts_in_plain_text_survive_an_edit() {
+        let mut t = three_rounds("plain");
+        let thinking = |t: &Transcript| t.items().iter().filter(|m| m.get().contains("\"thinking\"")).count();
+        let before = thinking(&t);
+        edit(&t, |m| m[0]["content"][0]["text"] = "shorter".into());
+        let Adopted::Edited(e) = t.adopt_edit(1000, Thinking::Plain).unwrap() else { panic!() };
+        assert_eq!((e.thinking_dropped, thinking(&t)), (0, before));
+    }
+
+    #[test]
     fn reformatting_alone_is_not_an_edit() {
         let mut t = three_rounds("format");
         edit(&t, |_| {});
-        assert_eq!(t.adopt_edit(1000).unwrap(), Adopted::Unchanged);
+        assert_eq!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Unchanged);
         assert!(!t.edit_pending());
     }
 
@@ -513,11 +541,11 @@ mod tests {
     fn a_broken_file_or_an_orphaned_result_is_refused_once() {
         let mut t = three_rounds("broken");
         fs::write(t.path(), "not json").unwrap();
-        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Ignored(_)));
-        assert_eq!(t.adopt_edit(1000).unwrap(), Adopted::Unchanged);
+        assert!(matches!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Ignored(_)));
+        assert_eq!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Unchanged);
         t.save().unwrap();
         edit(&t, |m| drop(m.remove(1)));
-        let Adopted::Ignored(why) = t.adopt_edit(1000).unwrap() else { panic!() };
+        let Adopted::Ignored(why) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
         assert!(why.contains("tool_result for a"), "{why}");
         assert_eq!(t.items().len(), 7);
     }
@@ -526,9 +554,9 @@ mod tests {
     fn two_edits_in_one_round_keep_the_round() {
         let mut t = three_rounds("twice");
         edit(&t, |m| m.truncate(3));
-        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Edited(_)));
+        assert!(matches!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Edited(_)));
         edit(&t, |m| m.truncate(1));
-        assert!(matches!(t.adopt_edit(1000).unwrap(), Adopted::Edited(_)));
+        assert!(matches!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Edited(_)));
         assert_eq!(t.items().len(), 3);
         assert!(t.items()[2].get().contains("edited"));
     }
@@ -537,7 +565,7 @@ mod tests {
     fn a_rollback_keeps_what_the_person_said() {
         let mut t = three_rounds("rollback");
         edit(&t, |m| m.truncate(1));
-        t.adopt_edit(1000).unwrap();
+        t.adopt_edit(1000, Thinking::Signed).unwrap();
         t.push_user("one more thing");
         t.save().unwrap();
         assert!(t.rollback().unwrap());
@@ -550,11 +578,11 @@ mod tests {
     fn an_accepted_edit_becomes_the_one_to_fall_back_on() {
         let mut t = three_rounds("accepted");
         edit(&t, |m| m.truncate(1));
-        t.adopt_edit(1000).unwrap();
+        t.adopt_edit(1000, Thinking::Signed).unwrap();
         t.save().unwrap();
         t.accepted().unwrap();
         edit(&t, |m| m.truncate(1));
-        t.adopt_edit(100).unwrap();
+        t.adopt_edit(100, Thinking::Signed).unwrap();
         assert!(t.rollback().unwrap());
         assert_eq!(t.items().len(), 3);
     }
@@ -568,7 +596,7 @@ mod tests {
         t.push(result("a", "long"));
         t.save().unwrap();
         edit(&t, |m| m.truncate(1));
-        t.adopt_edit(1000).unwrap();
+        t.adopt_edit(1000, Thinking::Signed).unwrap();
         t.save().unwrap();
         let mut t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
         assert_eq!(t.items().len(), 1);
@@ -582,7 +610,7 @@ mod tests {
     fn what_an_edit_removed_is_recorded_outside_the_session() {
         let mut t = three_rounds("removed");
         edit(&t, |m| m.truncate(3));
-        t.adopt_edit(1000).unwrap();
+        t.adopt_edit(1000, Thinking::Signed).unwrap();
         let log = fs::read_to_string(&t.removed).unwrap();
         assert!(log.contains("\"b\"") && !log.contains("\"a\""));
     }

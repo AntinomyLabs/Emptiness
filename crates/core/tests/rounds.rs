@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emptiness_core::provider::claude::Claude;
+use emptiness_core::provider::deepseek::DeepSeek;
 use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Sandbox, Session};
-use mock::{Answer, Mock, Script, bash, now, say, think};
+use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-/// Everything an agent needs, signed in with a stored key to the stand-in at `url`.
+/// Everything an agent needs, signed in with stored keys to the stand-in at `url`.
 fn agent(
     home: &std::path::Path,
     session: Session,
@@ -18,8 +19,10 @@ fn agent(
     model: &str,
     effort: &str,
 ) -> (Agent, UnboundedReceiver<Event>) {
-    std::fs::write(home.join("auth.json"), r#"{"claude": {"type": "api_key", "key": "test"}}"#).unwrap();
-    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url))]);
+    let keys = r#"{"claude": {"type": "api_key", "key": "c-key"}, "deepseek": {"type": "api_key", "key": "d-key"}}"#;
+    std::fs::write(home.join("auth.json"), keys).unwrap();
+    let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
+    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek)]);
     let sandbox = Sandbox::new(Mode::Workspace, home, &session.cwd);
     let (tx, events) = unbounded_channel();
     (Agent::new(accounts, session, Model::find(model).unwrap(), effort, sandbox, tx).unwrap(), events)
@@ -406,4 +409,66 @@ async fn stopping_at_a_question_ends_the_turn() {
     });
     assert_eq!(end.unwrap(), End::Interrupted);
     assert!(!r.dir.join("x").exists() && !r.dir.join("y").exists());
+}
+
+#[tokio::test]
+async fn deepseek_gets_a_request_of_its_own_and_its_thoughts_back() {
+    let mut r = rig(
+        "deepseek",
+        Box::new(|n, _| match n {
+            0 => now(vec![thought("First the long one."), bash("t1", "count", "seq 1 2000")]),
+            1 => now(vec![
+                thought("Too long."),
+                bash("t2", "shorten", &edit("m[2]['content'][0]['content'] = '1..2000'")),
+            ]),
+            2 => Answer::GivesUp("Request timed out"),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    (r.agent.model, r.agent.effort) = (Model::find("deepseek").unwrap(), "medium".into());
+    assert_eq!(r.agent.turn("count").await.unwrap(), End::Done);
+
+    let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
+    assert!(head.starts_with("post /anthropic/v1/messages "), "{head}");
+    assert!(head.contains("d-key") && !head.contains("c-key") && !head.contains("anthropic-beta"));
+
+    let last = r.sent(3);
+    assert_eq!((&last["model"], &last["thinking"]["type"]), (&"deepseek-flash".into(), &"enabled".into()));
+    assert_eq!(last["output_config"]["effort"], "high", "it knows no medium");
+    assert!(!last.to_string().contains("cache_control"));
+    let m = last["messages"].as_array().unwrap();
+    assert_eq!(m[2]["content"][0]["content"], "1..2000");
+    assert_eq!(m[3]["content"][0], thought("Too long."), "kept after the edit before it");
+    assert!(m[2]["content"][1]["text"].as_str().unwrap().starts_with("[harness] round 1"), "a note is user text");
+
+    let seen = r.seen();
+    assert!(seen.contains(&Event::Thought("First ".into())));
+    let why = seen.iter().find_map(|e| if let Event::Retrying { why, .. } = e { Some(why.as_str()) } else { None });
+    assert_eq!(why, Some("Request timed out"));
+}
+
+#[tokio::test]
+async fn a_conversation_can_change_providers() {
+    let mut call = bash("t1", "look", "ls");
+    call["caller"] = serde_json::json!({"type": "direct"});
+    let mut r = rig(
+        "change",
+        Box::new(move |n, _| match n {
+            0 => now(vec![think("Looking."), call.clone()]),
+            2 => now(vec![thought("Mine."), say("two")]),
+            _ => now(vec![say("one")]),
+        }),
+    );
+    r.agent.turn("first").await.unwrap();
+    r.agent.model = Model::find("deepseek").unwrap();
+    r.agent.turn("second").await.unwrap();
+    let there = r.sent(2);
+    let blocks = there["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(blocks[0], serde_json::json!({"type": "thinking", "thinking": "", "signature": ""}));
+    assert!(blocks[1]["type"] == "tool_use" && blocks[1].get("caller").is_none());
+
+    r.agent.model = Model::find("opus").unwrap();
+    r.agent.turn("third").await.unwrap();
+    let back = r.sent(3)["messages"].to_string();
+    assert!(back.contains("two") && !back.contains("Mine.") && !back.contains("\"thinking\""));
 }

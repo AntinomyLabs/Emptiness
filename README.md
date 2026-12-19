@@ -6,7 +6,7 @@
 
 The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
 
-Written in Rust. Works with Claude models.
+Written in Rust. Works with Claude and DeepSeek models.
 
 > [!NOTE]
 > Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS; other systems are not supported yet.
@@ -26,7 +26,14 @@ cd /path/to/project
 emptiness
 ```
 
-Run `/login` to connect a Claude Console account or an API key, or set `ANTHROPIC_API_KEY`. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
+Run `/login` and choose a provider:
+
+| Provider | Sign in with | Or set |
+|---|---|---|
+| Claude | Claude Console account or API key | `ANTHROPIC_API_KEY` |
+| DeepSeek | API key | `DEEPSEEK_API_KEY` |
+
+Usage is billed at API rates. Signing in with a Claude subscription is not supported.
 
 ## Usage
 
@@ -39,8 +46,8 @@ emptiness -p "explain this repo"     # print the answer and exit
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, or a full model ID |
-| `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max` |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, or a full model ID |
+| `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `workspace` (default), `read-only`, `off` |
 | `--network` | Let sandboxed commands use the network |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
@@ -80,7 +87,8 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_HOME` | Where sessions and sign-ins are kept; `~/.emptiness` by default |
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
-| `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240) |
+| `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
+| `DEEPSEEK_BASE_URL` | Another server for the DeepSeek models; it has to speak the Claude Messages format |
 
 </details>
 
@@ -115,7 +123,9 @@ The conversation is stored in a JSON file that the model can read and edit with 
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`.
 
-Editing history means part of the prompt cache has to be written again. The status line shows the session's cache hit rate, and `/context` has the details. While a long command runs, the cache is refreshed every four minutes, for as long as that is cheaper than writing it again.
+Editing history means part of the prompt cache has to be written again. The status line shows the session's cache hit rate, and `/context` has the details. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
+
+The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
 Sessions are kept in `~/.emptiness/sessions`. They contain command output, which may include sensitive data.
 
@@ -136,7 +146,8 @@ cargo run --example mock -- 8123
 Then, in another terminal:
 
 ```shell
-ANTHROPIC_BASE_URL=http://127.0.0.1:8123 ANTHROPIC_API_KEY=test cargo run
+ANTHROPIC_BASE_URL=http://127.0.0.1:8123 ANTHROPIC_API_KEY=test cargo run -- --model opus
+DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --model deepseek
 ```
 
 | | |
