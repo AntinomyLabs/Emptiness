@@ -8,9 +8,10 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::messages::{Body, Connection, Pictures, count, parse};
+use super::list::PATIENCE;
+use super::messages::{Body, Connection, Pictures, count, parse, takes_note};
 use super::{
-    BoxFuture, Delta, EFFORTS, Failure, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
+    BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
@@ -23,7 +24,6 @@ const ID: &str = "claude";
 /// `mid-conversation-output-config`: the effort can change without a new beginning.
 const BETAS: &str = "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,\
                      mid-conversation-output-config-2026-07-01";
-const MAX_TOKENS: u32 = 64_000;
 /// The API allows four cache breakpoints; the automatic one on the last message is the fourth.
 const CACHE_POINTS: usize = 3;
 
@@ -32,6 +32,7 @@ const CLAUDE: Model = Model {
     id: "",
     provider: ID,
     window: 1_000_000,
+    max_tokens: 64_000,
     input: 0.0,
     output: 0.0,
     cache_read: 0.0,
@@ -39,10 +40,12 @@ const CLAUDE: Model = Model {
     peak_hours: &[],
     cache_life: Some(Duration::from_secs(300)),
     efforts: &EFFORTS,
+    default_effort: "high",
     effort_inside: true,
     thinking: Thinking::Signed,
     system_notes: true,
     sees: true,
+    retires: None,
 };
 
 /// The newest first: a name such as `sonnet` finds the first that fits.
@@ -63,9 +66,9 @@ pub const MODELS: [Model; 5] = [
     },
 ];
 
-/// These say what they do between commands in text blocks. The newer ones do it in thinking blocks, which
-/// `display: "updates"` makes readable.
-const WITHOUT_UPDATES: [&str; 2] = ["claude-opus-5", "claude-sonnet-5"];
+/// These say what they do between commands in thinking blocks, which `display: "updates"` makes readable. The older ones
+/// do it in text blocks, and refuse that.
+const WITH_UPDATES: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"];
 
 /// Signs in with an API key, or with whatever the SDK finds: environment variables, or the Claude Console account that
 /// `ant auth login` signed in to.
@@ -134,6 +137,33 @@ impl Provider for Claude {
         Some(Auth { key: Key::Ambient, source })
     }
 
+    fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
+        Box::pin(async move {
+            let list = self.client(auth)?.get::<Value>("/v1/models?limit=1000").timeout(PATIENCE).await?;
+            let read = |m: &Value| {
+                let can = &m["capabilities"];
+                let efforts = EFFORTS.iter().filter(|level| can["effort"][level]["supported"] == true);
+                let adaptive = can["thinking"]["types"]["adaptive"]["supported"] == true;
+                let usable = adaptive && m["lifecycle"] != "retired";
+                Some(Listed {
+                    id: m["id"].as_str().filter(|_| usable)?.into(),
+                    window: m["max_input_tokens"].as_u64(),
+                    max_tokens: m["max_tokens"].as_u64().map(|most| most as u32),
+                    efforts: efforts.map(|level| level.to_string()).collect(),
+                    sees: can["image_input"]["supported"].as_bool(),
+                    retires: m["retires_at"].as_str().and_then(|time| time.get(..10)).map(str::to_string),
+                    ..Listed::default()
+                })
+            };
+            Ok(list["data"].as_array().into_iter().flatten().filter_map(read).collect())
+        })
+    }
+
+    /// Not every model takes messages of the system and other efforts inside the conversation.
+    fn unknown(&self) -> Model {
+        Model { effort_inside: false, system_notes: false, ..CLAUDE }
+    }
+
     fn send<'a>(
         &'a self,
         auth: &'a Auth,
@@ -141,7 +171,7 @@ impl Provider for Claude {
         on: &'a mut dyn FnMut(Delta),
     ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
-            let body = body(&request, MAX_TOKENS);
+            let body = body(&request, request.model.max_tokens);
             let call = self.client(auth)?.post("/v1/messages").json_body(&body).header("anthropic-beta", BETAS);
             self.connection.send(call, request.model.thinking, on).await
         })
@@ -160,7 +190,7 @@ impl Provider for Claude {
 }
 
 fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>> {
-    let display = if WITHOUT_UPDATES.contains(&request.model.id) { "omitted" } else { "updates" };
+    let display = if WITH_UPDATES.contains(&request.model.id) { "updates" } else { "omitted" };
     let mut tool = bash::spec();
     tool["eager_input_streaming"] = true.into();
     Body {
@@ -198,15 +228,11 @@ impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(None)?;
         for (i, item) in self.items.iter().enumerate() {
-            // After what the person said, and before an answer or at the end: an edit can leave it anywhere.
-            let in_place = || {
-                !next_is("assistant", self.items[..i].iter().rev()) && next_is("assistant", self.items[i + 1..].iter())
-            };
             if effort_in(item).is_some() {
                 if self.model.effort_inside {
                     seq.serialize_element(item)?;
                 }
-            } else if role(item) == "system" && !(self.model.system_notes && in_place()) {
+            } else if role(item) == "system" && !(self.model.system_notes && takes_note(self.items, i)) {
                 let mut v = parse(item);
                 v["role"] = "user".into();
                 seq.serialize_element(&v)?;
@@ -221,11 +247,6 @@ impl Serialize for Conversation<'_> {
         }
         seq.end()
     }
-}
-
-/// Whether the next message that says something is from them, or there is none.
-fn next_is<'a>(who: &str, mut messages: impl Iterator<Item = &'a Raw>) -> bool {
-    messages.find(|m| effort_in(m).is_none()).is_none_or(|m| role(m) == who)
 }
 
 /// Where the last requests ended.

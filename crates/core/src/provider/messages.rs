@@ -20,7 +20,7 @@ use super::{Call, Delta, Failure, Reply, Stop, Thinking, Usage};
 use crate::auth::{Auth, Key};
 use crate::bash;
 use crate::picture::{self, Picture};
-use crate::transcript::{Raw, message};
+use crate::transcript::{Raw, effort_in, message, role};
 
 /// The client for the sign-in used last, which keeps connections open.
 #[derive(Default)]
@@ -68,6 +68,17 @@ impl Connection {
             }
         }
     }
+}
+
+/// Whether a system message can be at `i`: after what the person said, and before an answer or at the end. An edit can
+/// leave it anywhere.
+pub fn takes_note(items: &[Raw], i: usize) -> bool {
+    !next_is("assistant", items[..i].iter().rev()) && next_is("assistant", items[i + 1..].iter())
+}
+
+/// Whether the next message that says something is from them, or there is none.
+fn next_is<'a>(who: &str, mut messages: impl Iterator<Item = &'a Raw>) -> bool {
+    messages.find(|m| effort_in(m).is_none()).is_none_or(|m| role(m) == who)
 }
 
 /// A request. `M` is the conversation in the form the service wants it.

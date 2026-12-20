@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret};
-use emptiness_core::provider::{BoxFuture, Delta, Failure, Provider, Reply, Request, SignIn};
+use emptiness_core::provider::{BoxFuture, Delta, Failure, Listed, Model, Provider, Reply, Request, SignIn};
 use emptiness_core::{Accounts, Person, Question};
 #[cfg(target_os = "macos")]
 use emptiness_core::{auth::Store, keychain::Keychain};
@@ -60,6 +60,12 @@ impl Provider for Other {
             self.renewed.set(self.renewed.get() + 1);
             Ok(token(self.renewed.get(), 3600))
         })
+    }
+    fn list<'a>(&'a self, _: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
+        unimplemented!()
+    }
+    fn unknown(&self) -> Model {
+        unimplemented!()
     }
     fn send<'a>(
         &'a self,

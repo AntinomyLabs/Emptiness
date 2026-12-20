@@ -207,7 +207,9 @@ pub struct Accounts {
 }
 
 impl Accounts {
+    /// Takes the lists of models from the last time too.
     pub fn new(home: &Path) -> Self {
+        provider::load(home);
         let keychain = Keychain::login(&home.display().to_string());
         Self { providers: provider::all(), store: Store::new(home, keychain) }
     }
@@ -224,6 +226,18 @@ impl Accounts {
 
     pub fn providers(&self) -> &[Arc<dyn Provider>] {
         &self.providers
+    }
+
+    /// Asks which models there are now, for [`provider::models`] from here on.
+    pub async fn ask_for_models(&self, provider: &dyn Provider) -> Result<(), Failure> {
+        let list = provider.list(&self.auth(provider).await?).await?;
+        let home = self.store.path.parent().unwrap_or(Path::new("."));
+        provider::keep(home, provider, list).map_err(|e| Failure::fatal(e.to_string()))
+    }
+
+    /// What is left to spend, where the provider tells and can be reached.
+    pub async fn balance(&self, provider: &dyn Provider) -> Option<String> {
+        provider.balance(&self.auth(provider).await.ok()?).await.ok()?
     }
 
     /// The first model there is a sign-in for.

@@ -75,6 +75,11 @@ impl Menu {
         there
     }
 
+    /// Goes to the item with this value, if there is one.
+    pub fn jump_to(&mut self, value: &str) {
+        self.at = self.items.iter().position(|i| i.value == value).unwrap_or(self.at);
+    }
+
     /// Up or down. From one end a single step leads to the other; a page stops there.
     pub fn go(&mut self, by: isize) {
         let last = self.items.len().saturating_sub(1);

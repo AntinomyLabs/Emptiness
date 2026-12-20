@@ -38,6 +38,7 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
     } else {
         commands::show_opening(&mut ui, host);
     }
+    commands::look_for_models(&mut ui, host);
     if options.choose {
         commands::run(&mut ui, host, "/resume", "").await?;
     }

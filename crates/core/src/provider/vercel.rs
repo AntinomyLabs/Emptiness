@@ -1,12 +1,15 @@
 //! The AI Gateway of Vercel, which passes a request on to whoever serves the model. It takes the Claude Messages format.
 //! <https://vercel.com/docs/ai-gateway/sdks-and-apis/anthropic-messages-api>
 
+use std::cmp::Reverse;
+
 use anthropic::ClientBuilder;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::deepseek::{self, DEEPSEEK};
+use super::list::{PATIENCE, words};
 use super::messages::Connection;
-use super::{BoxFuture, Delta, Failure, Model, Provider, Reply, Request, SignIn, ask_for_key};
+use super::{BoxFuture, Delta, Failure, Listed, Model, Prices, Provider, Reply, Request, SignIn, ask_for_key};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
 
@@ -80,6 +83,21 @@ impl Provider for Vercel {
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
     }
 
+    /// Claude models are left out: what they need to find a conversation in the cache is not sent here.
+    fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
+        Box::pin(async move {
+            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
+            let list = self.connection.client(auth, builder)?.get::<Value>("/v1/models").timeout(PATIENCE).await?;
+            let mut all: Vec<&Value> = list["data"].as_array().into_iter().flatten().collect();
+            all.sort_by_key(|m| Reverse(m["released"].as_u64()));
+            Ok(all.into_iter().filter_map(read).collect())
+        })
+    }
+
+    fn unknown(&self) -> Model {
+        HERE
+    }
+
     fn send<'a>(
         &'a self,
         auth: &'a Auth,
@@ -93,4 +111,30 @@ impl Provider for Vercel {
             self.connection.send(call, request.model.thinking, on).await
         })
     }
+}
+
+/// One of the list, if it can use a tool.
+fn read(m: &Value) -> Option<Listed> {
+    let has = |list: &Value, word: &str| list.as_array().map(|list| list.iter().any(|w| w == word));
+    let usable = m["type"] == "language" && has(&m["tags"], "tool-use") == Some(true) && m["owned_by"] != "anthropic";
+    let options = m["reasoning_options"].as_array().into_iter().flatten();
+    let price = |key: &str| m["pricing"][key].as_str()?.parse::<f64>().ok().map(|dollars| dollars * 1e6);
+    let input = price("input")?;
+    Some(Listed {
+        id: m["id"].as_str().filter(|_| usable)?.into(),
+        window: m["context_window"].as_u64(),
+        max_tokens: m["max_tokens"].as_u64().map(|most| most as u32),
+        efforts: options
+            .filter(|option| option["type"] == "effort")
+            .flat_map(|option| words(&option["values"]))
+            .collect(),
+        sees: has(&m["modalities"]["input"], "image"),
+        prices: Some(Prices {
+            input,
+            output: price("output")?,
+            cache_read: price("input_cache_read").unwrap_or(input),
+            cache_write: price("input_cache_write").unwrap_or(input),
+        }),
+        ..Listed::default()
+    })
 }

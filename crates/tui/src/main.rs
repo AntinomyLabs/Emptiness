@@ -40,14 +40,10 @@ fn main() -> ExitCode {
     }
     // SAFETY: there is no other thread yet.
     unsafe { variables::hide_sign_ins() };
-    let options = match options::parse() {
-        Ok(Some(options)) => options,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(why) => return fail(&why),
-    };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let result = runtime.map_err(|e| e.to_string()).and_then(|runtime| {
         let result = runtime.block_on(async {
+            let Some(options) = options::parse().await? else { return Ok(()) };
             let host = Host::new(&options)?;
             if options.print { headless(host, options.message).await } else { interactive(host, options).await }
         });

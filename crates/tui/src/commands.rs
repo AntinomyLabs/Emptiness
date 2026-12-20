@@ -1,24 +1,25 @@
 //! The commands that begin with a slash, and what they do.
 
-use std::io;
+use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::terminal;
 use emptiness_core::agent::{HARNESS, WORTH_A_WORD};
 use emptiness_core::picture;
-use emptiness_core::provider::Provider;
+use emptiness_core::provider::{Provider, old};
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
 use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Job, Mode, Model, Session, models};
+use futures_util::future::join_all;
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
 use crate::format::{ago, dollars, names, program_name, short, tilde};
 use crate::host::{Host, no_session};
 use crate::line::{Ink, Line};
 use crate::menu::Item;
-use crate::options::{pick_effort, pick_mode, pick_model};
+use crate::options::{ask_for_models, pick_effort, pick_mode, pick_model};
 use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
@@ -100,7 +101,28 @@ pub fn show_opening(ui: &mut Ui, host: &Host) {
     if host.accounts.source(&*provider).is_none() {
         notes.push(format!("Not signed in to {}. Type /login.", provider.name()));
     }
+    notes.extend(describe_retirement(&host.agent.model));
     ui.app.show_opening(&tilde(&host.cwd), &notes);
+}
+
+fn describe_retirement(model: &Model) -> Option<String> {
+    Some(format!("{} goes out of service on {}. /model has others.", model.id, model.retires?))
+}
+
+/// Looks for new models beside everything else, once a day. Says so if that was the end of the one in use.
+pub fn look_for_models(ui: &mut Ui, host: &Host) {
+    if old(&home()) {
+        let (accounts, model) = (host.accounts.clone(), host.agent.model);
+        ui.beside(async move {
+            ask_for_models(&accounts).await;
+            let now = Model::find(model.id).filter(|now| now.retires != model.retires);
+            move |app: &mut App<Stdout>| {
+                if let Some(text) = now.as_ref().and_then(describe_retirement) {
+                    app.notice("model", &text);
+                }
+            }
+        });
+    }
 }
 
 /// Goes on with a session: the end of what was said in it.
@@ -108,6 +130,9 @@ pub fn show_session(ui: &mut Ui, host: &Host) {
     ui.app.replay(&host.agent.history(), REPLAYED);
     if let Some(text) = describe_projects(host) {
         ui.app.notice("workspace", &text);
+    }
+    if let Some(text) = describe_retirement(&host.agent.model) {
+        ui.app.notice("model", &text);
     }
 }
 
@@ -118,11 +143,26 @@ fn show_help(ui: &mut Ui) {
 
 async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()> {
     if name.is_empty() {
-        let item = |m: &Model| Item::new(m.id, price(m), m.id).current(*m == host.agent.model);
-        ui.app.show_picker("model", models().iter().map(item).collect(), false, OnPick::RunCommand("/model"));
+        let used = host.agent.model.id;
+        let items = move || {
+            let item = |m: &Model| Item::new(m.id, price(m), m.id).current(m.id == used);
+            models().iter().map(item).collect()
+        };
+        ui.app.show_picker("model", items(), true, OnPick::RunCommand("/model"));
+        // There may be others by now.
+        let accounts = host.accounts.clone();
+        ui.beside(async move {
+            let silent = ask_for_models(&accounts).await;
+            move |app: &mut App<Stdout>| {
+                if app.renew_picker("model", items()) && !silent.is_empty() {
+                    app.notice("model", &format!("The list may be an older one.\n{}", silent.join("\n")));
+                }
+            }
+        });
         return Ok(());
     }
-    match pick_model(name) {
+    let cancel = host.agent.cancel.clone();
+    match ui.drive(&mut host.feed, &cancel, pick_model(name, &host.accounts)).await? {
         Ok(model) => use_model(ui, host, model),
         Err(why) => ui.app.notice("model", &why),
     }
@@ -140,8 +180,12 @@ fn use_model(ui: &mut Ui, host: &mut Host, model: Model) {
 }
 
 fn price(m: &Model) -> String {
+    let end = m.retires.map_or_else(String::new, |day| format!("; out of service on {day}"));
+    if !m.has_price() {
+        return format!("price not known here, so its costs are not counted{end}");
+    }
     let peak = if m.peak_hours.is_empty() { "" } else { "; twice that at peak hours" };
-    format!("{} in, {} out per million tokens{peak}", dollars(m.input), dollars(m.output))
+    format!("{} in, {} out per million tokens{peak}{end}", dollars(m.input), dollars(m.output))
 }
 
 fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
@@ -150,7 +194,9 @@ fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
         let notes = ["for simple tasks", "for most tasks", "thinks longer", "for hard tasks", "slow and expensive"];
         let levels = EFFORTS.iter().zip(notes).filter(|(level, _)| model.efforts.contains(level));
         let now = model.effort(&host.agent.effort);
-        let items = levels.map(|(&level, note)| Item::new(level, note, level).current(level == now));
+        let default = |level| if level == model.default_effort { "; the default" } else { "" };
+        let items = levels
+            .map(|(&level, note)| Item::new(level, format!("{note}{}", default(level)), level).current(level == now));
         return ui.app.show_picker("effort", items.collect(), false, OnPick::RunCommand("/effort"));
     }
     match pick_effort(level, model.efforts) {
@@ -207,8 +253,18 @@ fn list_providers(ui: &mut Ui, host: &Host, command: &'static str) {
         let source = host.accounts.source(&**p).unwrap_or("not signed in".into());
         Item::new(p.name(), source, p.id()).current(p.id() == host.agent.model.provider)
     };
-    let items = host.accounts.providers().iter().map(item).collect();
-    ui.app.show_picker(&command[1..], items, false, OnPick::RunCommand(command));
+    let mut items: Vec<Item> = host.accounts.providers().iter().map(item).collect();
+    ui.app.show_picker(&command[1..], items.clone(), false, OnPick::RunCommand(command));
+    let accounts = host.accounts.clone();
+    ui.beside(async move {
+        let left = join_all(accounts.providers().iter().map(|p| accounts.balance(&**p))).await;
+        for (item, left) in items.iter_mut().zip(left) {
+            item.note.extend(left.map(|left| format!("; {left}")));
+        }
+        move |app: &mut App<Stdout>| {
+            app.renew_picker(&command[1..], items);
+        }
+    });
 }
 
 /// Shows the sessions of this directory, or goes back to one.

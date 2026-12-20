@@ -60,6 +60,24 @@ impl<W: Write> App<W> {
         self.dirty = true;
     }
 
+    /// Puts other items in the list with this title and leaves the choice where it is. `false` if it is closed.
+    pub fn renew_picker(&mut self, title: &str, items: Vec<Item>) -> bool {
+        let Some(picker) = self.picker.as_mut().filter(|p| p.title == title.to_uppercase()) else { return false };
+        let chosen = picker.menu.chosen().map(|i| i.value.clone());
+        match &mut picker.search {
+            Some((_, all)) => {
+                *all = items;
+                self.filter_picker(|_| {});
+            }
+            None => picker.menu.set(items),
+        }
+        if let (Some(picker), Some(chosen)) = (&mut self.picker, chosen) {
+            picker.menu.jump_to(&chosen);
+        }
+        self.dirty = true;
+        true
+    }
+
     /// A key while a list is in the place of the input.
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);

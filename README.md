@@ -38,7 +38,7 @@ Run `/login` and choose a provider:
 
 API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
 
-The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead.
+The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead. `/model` lists the other models your key can use, except for Claude, which needs a sign-in of its own.
 
 ## Usage
 
@@ -63,7 +63,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Command | |
 |---|---|
 | `/new`, `/resume` | Start a new session, or go back to an earlier one |
-| `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time |
+| `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time. The models come from the providers you are signed in to, so a new one is there as soon as they have it |
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
@@ -74,7 +74,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/workspace` | Show, add or remove writable folders |
 | `/sandbox` | Choose what commands may do, and open or close the network |
 | `/yolo` | Turn the sandbox and all questions off, or back on |
-| `/login`, `/logout` | Sign in, or remove the stored sign-in |
+| `/login`, `/logout` | Sign in, or remove the stored sign-in. For DeepSeek the list shows your balance |
 
 | Key | |
 |---|---|

@@ -8,6 +8,7 @@
 mod certificates;
 pub mod claude;
 pub mod deepseek;
+mod list;
 mod messages;
 pub mod vercel;
 
@@ -22,6 +23,8 @@ use crate::ask::Person;
 use crate::auth::{Auth, Credential, OAuth, Secret};
 use crate::bash;
 use crate::transcript::Raw;
+
+pub use list::{Listed, Prices, keep, load, models, old};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -44,6 +47,17 @@ pub trait Provider {
     /// A new access token for one that runs out. Called with the file of sign-ins locked.
     fn renew<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
         Box::pin(async { Err(Failure::fatal("this sign-in cannot be renewed; sign in again with /login")) })
+    }
+
+    /// The models it has now and that this program can talk to, the newest first.
+    fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>>;
+
+    /// What to assume of a listed model that this program does not know, where the list says nothing.
+    fn unknown(&self) -> Model;
+
+    /// What is left to spend, where the provider tells.
+    fn balance<'a>(&'a self, _auth: &'a Auth) -> BoxFuture<'a, Result<Option<String>, Failure>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn send<'a>(
@@ -87,10 +101,6 @@ pub fn all() -> Vec<Arc<dyn Provider>> {
     ]
 }
 
-pub fn models() -> Vec<Model> {
-    [claude::MODELS.as_slice(), &deepseek::MODELS, &vercel::MODELS].concat()
-}
-
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// What the thinking blocks in a reply are.
@@ -110,7 +120,9 @@ pub struct Model {
     pub provider: &'static str,
     /// The size of the context in tokens.
     pub window: u64,
-    /// Dollars per million tokens.
+    /// How long a reply may be, thoughts included.
+    pub max_tokens: u32,
+    /// Dollars per million tokens. Nothing where the price is not known.
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
@@ -121,6 +133,8 @@ pub struct Model {
     pub cache_life: Option<Duration>,
     /// Those of [`EFFORTS`] that it knows.
     pub efforts: &'static [&'static str],
+    /// The effort to use as long as nobody chose one.
+    pub default_effort: &'static str,
     /// Takes a change of the effort inside the conversation. Elsewhere it is at the beginning of every request, and a
     /// change costs the whole cache.
     pub effort_inside: bool,
@@ -129,6 +143,8 @@ pub struct Model {
     pub system_notes: bool,
     /// Can look at pictures.
     pub sees: bool,
+    /// The day it goes out of service, such as `2027-02-05`, once that is known.
+    pub retires: Option<&'static str>,
 }
 
 impl Model {
@@ -141,9 +157,13 @@ impl Model {
         exact.or_else(part).copied()
     }
 
-    /// `wanted`, or "high" if it does not know that one.
+    /// `wanted`, if it knows that one.
     pub fn effort<'a>(&self, wanted: &'a str) -> &'a str {
-        if self.efforts.contains(&wanted) { wanted } else { "high" }
+        if self.efforts.contains(&wanted) { wanted } else { self.default_effort }
+    }
+
+    pub fn has_price(&self) -> bool {
+        self.input > 0.0 || self.output > 0.0
     }
 
     /// What it costs to read `tokens` from the cache, and what it costs to write them again.

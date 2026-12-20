@@ -6,6 +6,7 @@ use std::time::Duration;
 use emptiness_core::agent::REFRESH_AFTER;
 use emptiness_core::session::home;
 use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, models};
+use futures_util::future::join_all;
 
 use crate::settings;
 
@@ -50,7 +51,7 @@ pub struct Options {
 }
 
 /// Reads the command line. `None` when it only asked for a text that is printed already.
-pub fn parse() -> Result<Option<Options>, String> {
+pub async fn parse() -> Result<Option<Options>, String> {
     let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
     let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
@@ -85,16 +86,19 @@ pub fn parse() -> Result<Option<Options>, String> {
         return Err("--resume asks which session; with --print use --continue".into());
     }
     // What was chosen the last time, or else a model there is a sign-in for.
+    let accounts = Accounts::new(&home());
     let model = match model {
-        Some(name) => pick_model(&name)?,
+        Some(name) => pick_model(&name, &accounts).await?,
         None => settings::get("model")
             .and_then(|m| Model::find(&m))
-            .or_else(|| Accounts::new(&home()).first_model())
+            .or_else(|| accounts.first_model())
             .unwrap_or(models()[0]),
     };
     let effort = match effort {
         Some(level) => pick_effort(&level, &EFFORTS)?,
-        None => settings::get("effort").and_then(|e| pick_effort(&e, &EFFORTS).ok()).unwrap_or("high".into()),
+        None => {
+            settings::get("effort").and_then(|e| pick_effort(&e, &EFFORTS).ok()).unwrap_or(model.default_effort.into())
+        }
     };
     Ok(Some(Options {
         message: message.join(" "),
@@ -134,10 +138,25 @@ pub fn pick_mode(name: Option<&str>) -> Result<Mode, String> {
     Ok(mode)
 }
 
-pub fn pick_model(name: &str) -> Result<Model, String> {
+/// Asks everyone there is a sign-in for which models they have now. Says who did not answer, and why.
+pub async fn ask_for_models(accounts: &Accounts) -> Vec<String> {
+    let signed_in = accounts.providers().iter().filter(|p| accounts.source(&***p).is_some());
+    let asked = signed_in.map(|p| async {
+        let why = accounts.ask_for_models(&**p).await.err()?;
+        Some(format!("{}: {}", p.name(), why.text))
+    });
+    join_all(asked).await.into_iter().flatten().collect()
+}
+
+/// A name that means nothing yet may be that of a new model, so the providers are asked.
+pub async fn pick_model(name: &str, accounts: &Accounts) -> Result<Model, String> {
+    if let Some(model) = Model::find(name) {
+        return Ok(model);
+    }
+    let silent = ask_for_models(accounts).await;
     Model::find(name).ok_or_else(|| {
-        let all: Vec<&str> = models().iter().map(|m| m.id).collect();
-        format!("there is no model {name:?} here. These are:\n{}", all.join("\n"))
+        let none = format!("there is no model {name:?} here; /model shows those there are");
+        [vec![none], silent].concat().join("\n")
     })
 }
 

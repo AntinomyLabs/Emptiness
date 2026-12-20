@@ -46,6 +46,9 @@ impl Drop for Raw {
     }
 }
 
+/// What to change on the screen once some work is done.
+type News = Box<dyn FnOnce(&mut App<Stdout>)>;
+
 pub struct Ui {
     pub app: App<Stdout>,
     /// The person asked to leave while something was under way.
@@ -53,6 +56,8 @@ pub struct Ui {
     /// Whom to ask something on the side while the agent is at work, and the answers on their way.
     pub aside: Option<Aside>,
     asides: FuturesUnordered<Pin<Box<dyn Future<Output = Answer>>>>,
+    /// Other work beside the conversation.
+    beside: FuturesUnordered<Pin<Box<dyn Future<Output = News>>>>,
     /// The title the terminal has now.
     title: String,
     /// `None` while something else has the terminal: two readers would take keys from each other.
@@ -70,7 +75,15 @@ impl Ui {
         if settings::get("mouse").as_deref() == Some("on") {
             app.take_mouse();
         }
-        Ok(Self { app, leaving: false, aside: None, asides: FuturesUnordered::new(), title: String::new(), keys: None })
+        Ok(Self {
+            app,
+            leaving: false,
+            aside: None,
+            asides: FuturesUnordered::new(),
+            beside: FuturesUnordered::new(),
+            title: String::new(),
+            keys: None,
+        })
     }
 
     /// Waits until the person wants something, or there is `news` for the model.
@@ -86,6 +99,7 @@ impl Ui {
                     }
                 }
                 Some(answer) = self.asides.next() => self.app.answer_aside(answer),
+                Some(news) = self.beside.next() => news(&mut self.app),
                 text = &mut news => return Ok(Action::Send(text)),
                 _ = sleep_until(due) => {}
             }
@@ -119,6 +133,7 @@ impl Ui {
                 }
                 Some(question) = feed.questions.recv() => self.app.ask(question),
                 Some(answer) = self.asides.next() => self.app.answer_aside(answer),
+                Some(news) = self.beside.next() => news(&mut self.app),
                 done = &mut work => break done,
                 _ = sleep_until(due) => {}
             }
@@ -130,6 +145,11 @@ impl Ui {
     fn leave(&mut self, cancel: &Cancel) {
         self.leaving = true;
         cancel.cancel();
+    }
+
+    /// Does something without anybody having to wait for it. Its result is what to change on the screen then.
+    pub fn beside<F: FnOnce(&mut App<Stdout>) + 'static>(&mut self, work: impl Future<Output = F> + 'static) {
+        self.beside.push(Box::pin(async { Box::new(work.await) as News }));
     }
 
     /// Asks something on the side. The answer is shown when it is there, whatever goes on until then.

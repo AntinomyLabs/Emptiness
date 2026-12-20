@@ -320,6 +320,16 @@ fn a_list_is_put_up_and_chosen_from() {
     assert!(r.press(KeyCode::Esc).is_none() && r.app.picker.is_none());
     assert!(r.shown().join("").contains("Describe a task"));
 
+    // The same list with more in it, while somebody is choosing.
+    r.app.show_picker("model", items(), true, OnPick::RunCommand("/model"));
+    r.write("l");
+    let more = || vec![Item::new("flash", "new", "flash"), Item::new("low", "quicker", "low"), Item::new("x", "", "x")];
+    assert!(!r.app.renew_picker("login", more()) && r.app.renew_picker("model", more()));
+    let shown = r.shown();
+    assert!(shown.iter().any(|l| l.contains("quicker")) && !shown.contains(&"  x".to_string()), "{shown:#?}");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/model", "low".into())), "the choice stays");
+    assert!(!r.app.renew_picker("model", more()), "it is closed");
+
     r.app.show_picker("resume", items(), true, OnPick::RunCommand("/resume"));
     r.write("nothing like it");
     assert!(r.shown().contains(&"  Nothing found".to_string()));

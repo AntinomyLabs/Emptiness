@@ -5,24 +5,24 @@ use anthropic::ClientBuilder;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
-use super::messages::{Body, Connection, Pictures, parse};
-use super::{BoxFuture, Delta, Failure, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
+use super::list::{PATIENCE, words};
+use super::messages::{Body, Connection, Pictures, parse, takes_note};
+use super::{BoxFuture, Delta, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
 use crate::bash;
-use crate::transcript::{Raw, role};
+use crate::transcript::{Raw, effort_in, role};
 
 const ID: &str = "deepseek";
 const VARIABLE: &str = "DEEPSEEK_API_KEY";
 const URL: &str = "https://api.deepseek.com/anthropic";
-/// Its thoughts count too, and they can be long.
-const MAX_TOKENS: u32 = 128_000;
 
 /// What the models have in common.
 pub(super) const DEEPSEEK: Model = Model {
     id: "",
     provider: ID,
     window: 1_000_000,
+    max_tokens: 128_000,
     input: 0.0,
     output: 0.0,
     cache_read: 0.0,
@@ -31,11 +31,13 @@ pub(super) const DEEPSEEK: Model = Model {
     peak_hours: &[1..4, 6..10],
     cache_life: None,
     efforts: &["low", "high", "max"],
+    default_effort: "high",
     effort_inside: false,
     thinking: Thinking::Plain,
-    // There a system message would take the place of the prompt.
+    // Only the list says which models take them; to the others they would be a new prompt.
     system_notes: false,
     sees: true,
+    retires: None,
 };
 
 /// The prices are those outside the peak hours. Writing to the cache costs nothing extra.
@@ -71,6 +73,15 @@ impl DeepSeek {
     }
 }
 
+impl DeepSeek {
+    /// What the server says about the account. That is not under the address for the Messages format.
+    async fn beside(&self, auth: &Auth, path: &str) -> Result<Value, Failure> {
+        let base = self.base_url.trim_end_matches("/anthropic");
+        let builder = || ClientBuilder::new().base_url(base).max_redirects(0);
+        Ok(Connection::default().client(auth, builder)?.get::<Value>(path).timeout(PATIENCE).await?)
+    }
+}
+
 impl Provider for DeepSeek {
     fn id(&self) -> &'static str {
         ID
@@ -92,6 +103,40 @@ impl Provider for DeepSeek {
     fn ambient(&self) -> Option<Auth> {
         let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
+    }
+
+    fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
+        Box::pin(async move {
+            let list = self.beside(auth, "/models").await?;
+            let read = |m: &Value| {
+                let notes = m["api_capabilities"]["anthropic_messages"]["system_prompt_update"].as_str();
+                Some(Listed {
+                    id: m["id"].as_str()?.into(),
+                    window: m["context_window"].as_u64(),
+                    max_tokens: m["max_output_tokens"].as_u64().map(|most| most as u32),
+                    efforts: words(&m["effort"]["supported_levels"]),
+                    default_effort: m["effort"]["default_level"].as_str().map(str::to_string),
+                    sees: m["input_modalities"].as_array().map(|kinds| kinds.iter().any(|kind| kind == "image")),
+                    system_notes: notes.map(|how| how == "in-history"),
+                    ..Listed::default()
+                })
+            };
+            Ok(list["data"].as_array().into_iter().flatten().filter_map(read).collect())
+        })
+    }
+
+    fn balance<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Option<String>, Failure>> {
+        Box::pin(async move {
+            let answer = self.beside(auth, "/user/balance").await?;
+            let read = |v: &Value| Some(format!("{} {}", v["total_balance"].as_str()?, v["currency"].as_str()?));
+            let sums: Vec<String> = answer["balance_infos"].as_array().into_iter().flatten().filter_map(read).collect();
+            let short = if answer["is_available"] == false { ", too little for a request" } else { "" };
+            Ok((!sums.is_empty()).then(|| format!("{} left{short}", sums.join(" and "))))
+        })
+    }
+
+    fn unknown(&self) -> Model {
+        DEEPSEEK
     }
 
     fn send<'a>(
@@ -117,36 +162,51 @@ impl Provider for DeepSeek {
 pub(super) fn body<'a>(request: &Request<'a>, thinking: Value) -> Body<'a, Conversation<'a>> {
     Body {
         model: request.model.id,
-        max_tokens: MAX_TOKENS,
+        max_tokens: request.model.max_tokens,
         stream: true,
         system: request.prompt,
         tools: [bash::spec()],
         thinking,
         output_config: json!({"effort": request.effort}),
         cache_control: None, // it caches by itself, for hours
-        messages: Conversation { items: request.items, pictures: Pictures::of(request.items, request.model.sees) },
+        messages: Conversation {
+            items: request.items,
+            pictures: Pictures::of(request.items, request.model.sees),
+            system_notes: request.model.system_notes,
+        },
     }
 }
 
-/// The conversation as it goes out: no system messages, never two messages of one side in a row, and thoughts in every
-/// reply, because a reply without any is refused. Those that came from somewhere else get empty ones.
+/// The conversation as it goes out: never two messages of one side in a row, and thoughts in every reply, because a
+/// reply without any is refused. Those that came from somewhere else get empty ones. System messages become user text
+/// where the model does not take them.
 pub(super) struct Conversation<'a> {
     items: &'a [Raw],
     /// For a model that sees none, this service has words of its own, which would not say where the image is.
     pictures: Pictures,
+    system_notes: bool,
 }
 
 impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let is_reply = |item: &Raw| role(item) == "assistant";
+        let items = self.items.iter().enumerate().filter(|(_, item)| effort_in(item).is_none());
+        let sides: Vec<(&str, &Raw)> = items
+            .map(|(i, item)| match role(item).as_str() {
+                "assistant" => ("assistant", item),
+                "system" if self.system_notes && takes_note(self.items, i) => ("system", item),
+                _ => ("user", item),
+            })
+            .collect();
         let mut seq = s.serialize_seq(None)?;
-        for turn in self.items.chunk_by(|a, b| is_reply(a) == is_reply(b)) {
+        for turn in sides.chunk_by(|a, b| a.0 == b.0) {
             match turn {
-                [item] if has_thoughts(item) || role(item) == "user" => match self.pictures.put_in(item) {
-                    Some(v) => seq.serialize_element(&v)?,
-                    None => seq.serialize_element(item)?,
-                },
-                _ => seq.serialize_element(&joined(turn, is_reply(&turn[0]), &self.pictures))?,
+                [(side, item)] if has_thoughts(item) || role(item) == *side && *side != "assistant" => {
+                    match self.pictures.put_in(item) {
+                        Some(v) => seq.serialize_element(&v)?,
+                        None => seq.serialize_element(item)?,
+                    }
+                }
+                _ => seq.serialize_element(&joined(turn, &self.pictures))?,
             }
         }
         seq.end()
@@ -158,24 +218,35 @@ fn has_thoughts(item: &Raw) -> bool {
     item.get().contains("\"thinking\"")
 }
 
-fn joined(turn: &[Raw], is_reply: bool, pictures: &Pictures) -> Value {
+/// The messages of one side as one.
+fn joined(turn: &[(&str, &Raw)], pictures: &Pictures) -> Value {
     let mut blocks = Vec::new();
-    if is_reply && !turn.iter().any(has_thoughts) {
+    let side = turn[0].0;
+    if side == "assistant" && !turn.iter().any(|(_, item)| has_thoughts(item)) {
         blocks.push(json!({"type": "thinking", "thinking": "", "signature": ""}));
     }
-    for item in turn {
+    for (_, item) in turn {
         match pictures.put_in(item).unwrap_or_else(|| parse(item))["content"].take() {
             Value::Array(content) => blocks.extend(content),
             text => blocks.push(json!({"type": "text", "text": text})),
         }
     }
-    json!({"role": if is_reply { "assistant" } else { "user" }, "content": blocks})
+    json!({"role": side, "content": blocks})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transcript::{message, said};
+
+    fn sent(items: &[Raw], system_notes: bool) -> Value {
+        let pictures = Pictures::of(items, true);
+        serde_json::to_value(Conversation { items, pictures, system_notes }).unwrap()
+    }
+
+    fn roles(v: &Value) -> Vec<&str> {
+        v.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect()
+    }
 
     #[test]
     fn a_conversation_from_elsewhere_is_put_in_order() {
@@ -187,12 +258,25 @@ mod tests {
             message("user", "and?".into()),
             message("assistant", json!([thought])),
         ];
-        let v = serde_json::to_value(Conversation { items: &items, pictures: Pictures::of(&items, true) }).unwrap();
-        let roles: Vec<&str> = v.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        let v = sent(&items, false);
+        assert_eq!(roles(&v), ["user", "assistant", "user", "assistant"]);
         assert_eq!(v[0]["content"][0]["type"], "tool_result", "results come before any text");
         assert_eq!(v[0]["content"][1], json!({"type": "text", "text": "a note"}));
         assert_eq!(v[1]["content"][0], json!({"type": "thinking", "thinking": "", "signature": ""}));
         assert_eq!((&v[2]["content"], &v[3]["content"][0]), (&"and?".into(), &thought), "the rest goes out as it is");
+    }
+
+    #[test]
+    fn a_note_stays_one_where_the_model_takes_it() {
+        let items = [
+            message("user", "go".into()),
+            message("system", "a note".into()),
+            said("Done."),
+            message("system", "lost its place in an edit".into()),
+            message("user", "and?".into()),
+        ];
+        let v = sent(&items, true);
+        assert_eq!(roles(&v), ["user", "system", "assistant", "user"]);
+        assert_eq!((&v[1]["content"], &v[3]["content"][1]["text"]), (&"a note".into(), &"and?".into()));
     }
 }
