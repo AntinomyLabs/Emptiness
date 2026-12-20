@@ -181,6 +181,8 @@ To build programs for Linux that run on any distribution, for `x86_64` and `aarc
 
 They end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
 
+[`scripts/harbor_agent.py`](scripts/harbor_agent.py) runs them on the tasks of a benchmark with [Harbor](https://docs.harborframework.com). It says how.
+
 To try the interface without an account, start the mock server:
 
 ```shell

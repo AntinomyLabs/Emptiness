@@ -1,0 +1,169 @@
+"""Runs Emptiness on the tasks of a benchmark with Harbor, <https://docs.harborframework.com>.
+
+Build the programs for Linux first, with scripts/build-linux.sh. Then, in the root of this repository:
+
+    export DEEPSEEK_API_KEY=...
+    export DEEPSEEK_BASE_URL=https://ai-gateway.vercel.sh    # only for a gateway
+    PYTHONPATH=scripts uvx --python 3.12 harbor run -a harbor_agent:Emptiness \\
+        -m deepseek/deepseek-v4.1-flash-1017 --effort max -d frontier-harness-eval/frontier-harness-eval-lite
+
+`-i '*/fix-git'` picks a task, `-k 4` runs each of them four times. The containers run on this computer, or at Runta with
+RUNTA_TOKEN set, `uvx --from 'harbor[runta]'` and `-e runta`. The results are in `jobs`, with every session, and
+`harbor view jobs` shows them step by step.
+
+`--ak prompt_template_path=scripts/arena_rules.md.j2` tells the model the rules of FrontierHarness Arena.
+"""
+
+import json
+import shlex
+from datetime import datetime, timezone
+from pathlib import Path
+
+from harbor.agents.capabilities import AgentCapabilities
+from harbor.agents.installed.base import BaseInstalledAgent, CliFlag, with_prompt_template
+from harbor.models.trajectories import Trajectory
+
+PROGRAMS = Path(__file__).resolve().parent.parent / "target" / "linux"
+LONGEST_TEXT = 20_000
+
+
+class Emptiness(BaseInstalledAgent):
+    capabilities = AgentCapabilities(reasoning_effort=True, atif=True)
+    CLI_FLAGS = [CliFlag("reasoning_effort", "--effort")]
+
+    @staticmethod
+    def name():
+        return "emptiness"
+
+    def get_version_command(self):
+        return "emptiness --version"
+
+    def parse_version(self, stdout):
+        return stdout.split()[-1]
+
+    async def install(self, environment):
+        machine = await self.exec_as_root(environment, "uname -m")
+        program = "/usr/local/bin/emptiness"
+        await environment.upload_file(PROGRAMS / f"emptiness-{machine.stdout.strip()}", program)
+        await self.exec_as_root(environment, f"chmod 755 {program}")
+
+    @with_prompt_template
+    async def run(self, instruction, environment, context):
+        logs = self.environment_logs_dir
+        # The session is written where Harbor collects it, so that it is there after a timeout too.
+        folders = f"~/.emptiness {logs}/trace {logs}/sessions"
+        prepare = f"mkdir -p {folders} && ln -sfn {logs}/trace {logs}/sessions ~/.emptiness/"
+        # The container is the sandbox.
+        options = f"-p --yolo --model {shlex.quote(self.model_name)} {self.build_cli_flags()}"
+        await self.exec_as_agent(
+            environment,
+            f"{prepare} && emptiness {options} -- {shlex.quote(instruction)} 2>&1 </dev/null | tee {logs}/answer.txt",
+            env=self.sign_in(),
+        )
+
+    def sign_in(self):
+        """The key and the server of the model's provider, and of no other."""
+        values = {name: self._get_env(name) for name in (f"{self.owner()}_API_KEY", f"{self.owner()}_BASE_URL")}
+        return {name: value for name, value in values.items() if value}
+
+    def owner(self):
+        return "DEEPSEEK" if "deepseek" in self.model_name else "ANTHROPIC"
+
+    def populate_context_post_run(self, context):
+        journals = [path.read_text().splitlines() for path in self.logs_dir.glob("trace/*/journal.jsonl")]
+        records = [json.loads(line) for journal in journals for line in journal if line.endswith("}")]
+        rounds = [record for record in records if record["kind"] == "round"]
+        total = {key: sum(r["usage"][key] for r in rounds) for key in ("input", "cache_read", "cache_write", "output")}
+        context.n_input_tokens = total["input"] + total["cache_read"] + total["cache_write"]
+        context.n_cache_tokens = total["cache_read"]
+        context.n_output_tokens = total["output"]
+        context.cost_usd = sum(r["cost"] for r in rounds)
+        context.metadata = {"rounds": len(rounds)}
+        if steps := self.steps(records):
+            agent = {
+                "name": self.name(),
+                "version": self.version() or "unknown",
+                "model_name": self.model_name,
+                "extra": {"server": self._get_env(f"{self.owner()}_BASE_URL") or "the provider's own"},
+            }
+            metrics = {
+                "total_prompt_tokens": context.n_input_tokens,
+                "total_cached_tokens": context.n_cache_tokens,
+                "total_completion_tokens": context.n_output_tokens,
+                "total_cost_usd": context.cost_usd,
+                "total_steps": len(steps),
+            }
+            session = next(self.logs_dir.glob("trace/*")).name
+            record = {"session_id": session, "agent": agent, "steps": steps, "final_metrics": metrics}
+            trajectory = Trajectory.model_validate(record)
+            (self.logs_dir / "trajectory.json").write_text(json.dumps(trajectory.to_json_dict(), ensure_ascii=False))
+
+    def steps(self, records):
+        """What happened, the way Harbor shows it: a step for every message of the person and every answered request."""
+        steps, thoughts, said = [], [], []
+
+        def add(record, **step):
+            at = datetime.fromtimestamp(record["at"], timezone.utc).isoformat()
+            steps.append({"step_id": len(steps) + 1, "timestamp": at, **step})
+
+        for meta in self.logs_dir.glob("sessions/*/.state/meta.json"):
+            add(records[0], source="system", message=json.loads(meta.read_text())["prompt"])
+        for record in records:
+            match record["kind"]:
+                case "message":
+                    add(record, source="user", message=record["text"])
+                case "thought":
+                    thoughts.append(record["text"])
+                case "update" | "answer":
+                    said.append(record["text"])
+                case "round":
+                    step = {
+                        "model_name": record.get("model"),  # The one that answered, by the server's account.
+                        "reasoning_effort": self._resolved_flags.get("reasoning_effort"),
+                        "llm_call_count": 1,
+                        "message": "\n\n".join(said),
+                        "reasoning_content": "\n\n".join(thoughts) or None,
+                        "metrics": {
+                            "prompt_tokens": sum(
+                                record["usage"][key] for key in ("input", "cache_read", "cache_write")
+                            ),
+                            "cached_tokens": record["usage"]["cache_read"],
+                            "completion_tokens": record["usage"]["output"],
+                            "cost_usd": record["cost"],
+                        },
+                    }
+                    add(record, source="agent", **step)
+                    reply, thoughts, said = steps[-1], [], []
+                case "command":
+                    calls = reply.setdefault("tool_calls", [])
+                    call = f"{reply['step_id']}.{len(calls) + 1}"
+                    arguments = {key: record[key] for key in ("command", "description")}
+                    calls.append({"tool_call_id": call, "function_name": "bash", "arguments": arguments})
+                    results = reply.setdefault("observation", {"results": []})["results"]
+                    results.append({"source_call_id": call, "content": self.output(record)})
+                    # The model did not see these, so they belong to no call.
+                    changes = [f"{c['kind']} {c['path']}\n{shortened(c['patch'])}" for c in record.get("changes", [])]
+                    results.extend({"content": change} for change in changes)
+                case "edited":
+                    before, after = (
+                        f"{record['edit'][f'messages_{when}']} messages, {record['edit'][f'tokens_{when}']} tokens"
+                        for when in ("before", "after")
+                    )
+                    message = f"The model edited its context: {before} -> {after}"
+                    add(record, source="system", message=message, extra=record)
+                case "edit_refused" | "missed" | "stopped":
+                    add(record, source="system", message=f"{record['kind']}: {record.get('why', '')}", extra=record)
+        return steps
+
+    def output(self, command):
+        """How a command ended and what it printed, without the middle if that is long."""
+        # Such as ~/.emptiness/sessions/<id>/outputs/r0001_1.txt.
+        file = self.logs_dir.joinpath("sessions", *Path(command.get("output") or "-").parts[-3:])
+        text = file.read_text(errors="replace") if file.is_file() else "\n".join(command.get("last", []))
+        return f"[{command['result']}, {command['seconds']:.1f}s]\n{shortened(text)}"
+
+
+def shortened(text):
+    if len(text) <= LONGEST_TEXT:
+        return text
+    return text[: LONGEST_TEXT // 2] + "\n…\n" + text[-LONGEST_TEXT // 2 :]
