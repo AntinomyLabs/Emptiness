@@ -212,6 +212,9 @@ fn typing_while_it_works_waits_and_stopping_gives_it_back() {
     r.write("/new");
     assert_eq!(r.press(KeyCode::Enter), None);
     assert!(r.shown().last().unwrap().contains("/new is not available"));
+    r.app.end_turn(End::Done);
+    assert!(!r.shown().join("\n").contains("not available"));
+    r.app.begin_turn("go on");
     r.press(KeyCode::Backspace);
     (0..3).for_each(|_| drop(r.press(KeyCode::Backspace)));
     r.press(KeyCode::Esc);

@@ -93,11 +93,19 @@ pub fn home() -> PathBuf {
 
 impl Session {
     pub fn create(home: &Path, cwd: &Path) -> io::Result<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let id = format!("{:010}-{:06x}", now.as_secs(), now.subsec_nanos() & 0xff_ffff);
-        let session = Self::at(home, &id, cwd);
         // What commands print ends up here, secrets included.
         fs::DirBuilder::new().recursive(true).mode(0o700).create(home)?;
+        fs::create_dir_all(home.join("sessions"))?;
+        let session = loop {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let id = format!("{:010}-{:06x}", now.as_secs(), now.subsec_nanos() & 0xff_ffff);
+            let session = Self::at(home, &id, cwd);
+            match fs::create_dir(&session.dir) {
+                // Another one began at the same moment.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                made => break made.map(|()| session)?,
+            }
+        };
         fs::create_dir_all(session.dir.join("outputs"))?;
         fs::create_dir_all(session.dir.join(".state"))?;
         session.save(&Meta { cwd: cwd.to_path_buf(), ..Meta::default() })?;
@@ -214,6 +222,19 @@ fn first_words(session: &Session) -> String {
 mod tests {
     use super::*;
     use crate::sandbox::Mode;
+
+    #[test]
+    fn sessions_that_begin_at_the_same_moment_are_not_the_same() {
+        let home = std::env::temp_dir().join(format!("emptiness-moment-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let begin = || (0..50).map(|_| Session::create(&home, Path::new("/")).unwrap().dir).collect::<Vec<_>>();
+        let all: Vec<PathBuf> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(begin)).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 400);
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn the_last_session_is_the_one_of_this_directory() {

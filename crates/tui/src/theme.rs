@@ -1,10 +1,14 @@
 //! Greys on near black, and their inverse for a light terminal. A few quiet hues for code.
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use crate::line::Ink;
+
+/// For a terminal that does not answer. One that is far away may take a moment.
+const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 type Rgb = (u8, u8, u8);
 /// A colour, and the one of the 256 that takes its place where a terminal has no more.
@@ -135,16 +139,11 @@ pub fn ask() -> String {
 }
 
 fn answer() -> Option<String> {
-    let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty").ok()?;
+    let mut tty = File::options().read(true).write(true).open("/dev/tty").ok()?;
     tty.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
-    let (mut answer, until) = (Vec::new(), Instant::now() + Duration::from_millis(200));
+    let (mut answer, until) = (Vec::new(), Instant::now() + LONGEST_WAIT);
     while !(answer.ends_with(b"c") && answer.windows(3).any(|w| w == b"\x1b[?")) {
-        let Some(left) = until.checked_duration_since(Instant::now()).map(|left| left.as_millis() as i32) else {
-            break;
-        };
-        let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd, which outlives the call.
-        if unsafe { libc::poll(&mut fd, 1, left) } <= 0 {
+        if !has_more(&tty, until.saturating_duration_since(Instant::now())) {
             break;
         }
         let mut buf = [0; 128];
@@ -154,6 +153,19 @@ fn answer() -> Option<String> {
         }
     }
     Some(String::from_utf8_lossy(&answer).into_owned())
+}
+
+/// Whether there is something to read before the time is over. With `select`, because `poll` does not wait for `/dev/tty`
+/// on macOS.
+fn has_more(tty: &File, wait: Duration) -> bool {
+    let mut wait = libc::timeval { tv_sec: wait.as_secs() as _, tv_usec: wait.subsec_micros() as _ };
+    let (fd, null) = (tty.as_raw_fd(), std::ptr::null_mut());
+    // SAFETY: an empty set is all zeros, the file is open and among the first few, and all of it outlives the call.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut set);
+        libc::select(fd + 1, &mut set, null, null, &mut wait) > 0
+    }
 }
 
 fn parse(answer: &str) -> Option<Rgb> {

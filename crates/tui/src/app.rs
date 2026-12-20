@@ -264,6 +264,7 @@ impl<W: Write> App<W> {
         self.end_stream();
         self.end_thought(Block::Other);
         self.work = None;
+        self.hint = None; // it may say what cannot be done during the work
         self.notify(if end == End::Done { "Emptiness is done" } else { "Emptiness has stopped" });
         match end {
             End::Done => {}
