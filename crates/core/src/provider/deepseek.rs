@@ -43,6 +43,15 @@ pub const MODELS: [Model; 2] = [
     Model { id: "deepseek-v4-pro", input: 0.66, output: 1.98, cache_read: 0.022, cache_write: 0.66, ..DEEPSEEK },
 ];
 
+/// One under the name that a gateway has for it, such as `deepseek/deepseek-v4.1-flash-1214`. The gateway is the server
+/// in `DEEPSEEK_BASE_URL`.
+pub fn at_gateway(name: &str) -> Option<Model> {
+    let (_, id) = name.split_once('/').filter(|(maker, _)| *maker == ID)?;
+    let like = MODELS[usize::from(id.contains("-pro"))];
+    // The other names live as long as the program too. The peak hours are those of DeepSeek's own server.
+    Some(Model { id: String::leak(name.into()), peak_hours: &[], ..like })
+}
+
 pub struct DeepSeek {
     base_url: String,
     connection: Connection,

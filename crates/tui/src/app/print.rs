@@ -214,7 +214,7 @@ impl<W: Write> App<W> {
                 Record::Command(done) => self.print_command(done.clone()),
                 Record::Edited { edit, by_person } => self.print_edit(edit, *by_person),
                 Record::EditRefused { why } => self.print_refused_edit(why),
-                Record::Round { round, usage, cost } => {
+                Record::Round { round, usage, cost, .. } => {
                     let cached = usage.hit_rate().unwrap_or_default();
                     let text =
                         format!("  round {round}   {} context   {cached}% cached   ${cost:.4}", short(usage.context()));

@@ -90,7 +90,7 @@ impl From<CallError> for Failure {
                 retry: api.is_retryable(),
                 retry_after: api.retry_after(),
             },
-            CallError::Timeout(_) | CallError::Connection(_) => Self::lost(e.to_string()),
+            CallError::Timeout(_) | CallError::Connection(_) => Self::unreached(e.to_string()),
             CallError::Request(RequestError::MissingCredentials { .. }) => Self {
                 status: 0,
                 text: "the sign-in is no longer there; sign in again with /login".into(),
@@ -168,6 +168,7 @@ struct Assembly {
     input: String,
     calls: Vec<Call>,
     usage: Usage,
+    model: String,
     stop: String,
     refusal: String,
     finished: bool,
@@ -181,6 +182,7 @@ impl Assembly {
             input: String::new(),
             calls: Vec::new(),
             usage: Usage::default(),
+            model: String::new(),
             stop: String::new(),
             refusal: String::new(),
             finished: false,
@@ -189,7 +191,10 @@ impl Assembly {
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(Delta)) {
         match v["type"].as_str().unwrap_or_default() {
-            "message_start" => count(&mut self.usage, &v["message"]["usage"]),
+            "message_start" => {
+                count(&mut self.usage, &v["message"]["usage"]);
+                self.model = v["message"]["model"].as_str().unwrap_or_default().to_string();
+            }
             "content_block_start" => {
                 let mut block = v["content_block"].clone();
                 if let Some(fields) = block.as_object_mut() {
@@ -280,7 +285,7 @@ impl Assembly {
         }
         let text = self.blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
         let message = (!self.blocks.is_empty()).then(|| message("assistant", Value::Array(self.blocks)));
-        Reply { message, calls: self.calls, text, stop, usage: self.usage }
+        Reply { message, calls: self.calls, text, stop, usage: self.usage, model: self.model }
     }
 }
 
@@ -307,7 +312,7 @@ mod tests {
         let (reply, seen) = assemble(
             Thinking::Signed,
             &[
-                json!({"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 90}}}),
+                json!({"type": "message_start", "message": {"model": "m-1", "usage": {"input_tokens": 5, "cache_read_input_tokens": 90}}}),
                 start(json!({"type": "thinking", "thinking": "", "signature": ""})),
                 delta(json!({"type": "thinking_delta", "thinking": "Checking."})),
                 delta(json!({"type": "signature_delta", "signature": "sig"})),
@@ -325,7 +330,7 @@ mod tests {
         assert_eq!(seen[0], Delta::Update("Checking.".into()));
         assert_eq!(seen[1..], pieces);
         assert_eq!(reply.calls[0].input.as_ref().unwrap().command, "ls");
-        assert_eq!(reply.usage.context(), 102);
+        assert_eq!((reply.usage.context(), reply.model.as_str()), (102, "m-1"));
         let m = reply.message.unwrap();
         assert!(m.get().contains(r#""caller":{"type":"direct"}"#) && m.get().contains(r#""signature":"sig""#));
         assert!(!m.get().contains("\"x\""));

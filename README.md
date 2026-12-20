@@ -48,7 +48,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, or a full model ID |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, a full model ID, or the name of a DeepSeek model at a gateway |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
@@ -103,7 +103,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
-| `DEEPSEEK_BASE_URL` | Another server for the DeepSeek models; it has to speak the Claude Messages format |
+| `DEEPSEEK_BASE_URL` | Another server for the DeepSeek models, such as a gateway; it has to speak the Claude Messages format |
 
 </details>
 

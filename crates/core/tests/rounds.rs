@@ -200,6 +200,24 @@ async fn a_lost_connection_and_an_overload_are_retried() {
 }
 
 #[tokio::test]
+async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
+    let back = |n: usize, _: &Value| if n < 12 { Answer::Away } else { now(vec![say("Hello.")]) };
+    let mut r = rig("network", Box::new(back));
+    r.agent.retry_after = Duration::from_millis(1);
+    assert_eq!(r.agent.turn("hi").await.unwrap(), End::Done);
+
+    let failing = |n: usize, _: &Value| if n < 4 { Answer::Away } else { Answer::Error(529, "Overloaded") };
+    for (name, script, tried) in
+        [("failing", Box::new(failing) as Script, 4 + 6), ("away", Box::new(|_, _: &Value| Answer::Away) as Script, 30)]
+    {
+        let mut r = rig(name, script);
+        r.agent.retry_after = Duration::from_millis(1);
+        assert!(matches!(r.agent.turn("hi").await.unwrap(), End::Stopped(_)));
+        assert_eq!(r.mock.requests.lock().unwrap().len(), tried, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn an_error_that_cannot_pass_ends_the_turn_and_says_why() {
     let mut r = rig("error", Box::new(|_, _| Answer::Error(400, "Your credit balance is too low")));
     let End::Stopped(why) = r.agent.turn("hi").await.unwrap() else { panic!() };
@@ -273,6 +291,7 @@ async fn a_round_that_a_crash_cut_off_is_known_afterwards() {
     let cut_off = tokio::time::timeout(Duration::from_millis(1500), r.agent.turn("go")).await;
     assert!(cut_off.is_err());
     let mut r = r.restarted("opus", "high");
+    assert!(r.agent.session.load().told.prompt.starts_with("You are"));
     r.agent.turn("what happened?").await.unwrap();
     let sent = r.sent(1)["messages"].to_string();
     assert!(sent.contains("sleep 3") && sent.matches("the program ended during this round").count() == 2, "{sent}");

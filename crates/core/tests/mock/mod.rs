@@ -14,6 +14,8 @@ pub enum Answer {
     /// Content blocks, and the pause between two pieces of them.
     Reply(Vec<Value>, Duration),
     Error(u16, &'static str),
+    /// Drops the connection without an answer.
+    Away,
     /// Starts to stream these words and drops the connection.
     Cut(&'static str),
     /// Streams these words and then nothing more.
@@ -196,6 +198,7 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
             );
         }
         Answer::Reply(blocks, pause) => (blocks, pause, true),
+        Answer::Away => return Ok(()),
         Answer::GivesUp(why) => {
             let error = json!({"error": {"message": why}});
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close";
@@ -223,7 +226,7 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
 
 fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value) -> std::io::Result<()> {
     s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
-    event(s, json!({"type": "message_start", "message": {"usage": usage}}))?;
+    event(s, json!({"type": "message_start", "message": {"model": "mock", "usage": usage}}))?;
     for (i, block) in blocks.iter().enumerate() {
         let (empty, pieces) = match block["type"].as_str().unwrap() {
             "text" => (json!({"type": "text", "text": ""}), split(&block["text"], "text_delta", "text")),

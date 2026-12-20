@@ -125,12 +125,13 @@ pub struct Model {
 }
 
 impl Model {
-    /// By its ID, or by a part of it such as `sonnet`: the first match is the newest.
+    /// By its ID, by a part of it such as `sonnet`, or by the name it has at a gateway. The first match is the newest.
     pub fn find(name: &str) -> Option<Self> {
         let name = name.trim().to_lowercase();
         let all = models();
         let exact = all.iter().find(|m| m.id == name);
-        exact.or_else(|| all.iter().find(|m| !name.is_empty() && m.id.contains(&name))).copied()
+        let part = || all.iter().find(|m| !name.is_empty() && m.id.contains(&name));
+        exact.or_else(part).copied().or_else(|| deepseek::at_gateway(&name))
     }
 
     /// `wanted`, or "high" if it does not know that one.
@@ -219,6 +220,8 @@ pub struct Reply {
     pub text: String,
     pub stop: Stop,
     pub usage: Usage,
+    /// The one that answered, by the server's account. Empty when it does not say.
+    pub model: String,
 }
 
 /// What arrives while the reply is being written.
@@ -236,6 +239,7 @@ pub enum Delta {
 
 #[derive(Debug, Clone)]
 pub struct Failure {
+    /// 0 when no answer came.
     pub status: u16,
     pub text: String,
     pub retry: bool,
@@ -247,8 +251,14 @@ impl Failure {
         Self { status: 0, text: text.into(), retry: false, retry_after: None }
     }
 
-    pub fn lost(text: impl Into<String>) -> Self {
+    /// The service could not be reached.
+    pub fn unreached(text: impl Into<String>) -> Self {
         Self { status: 0, text: text.into(), retry: true, retry_after: None }
+    }
+
+    /// It began to answer, and the rest did not come.
+    pub fn lost(text: impl Into<String>) -> Self {
+        Self { status: 200, ..Self::unreached(text) }
     }
 
     /// The history itself was refused, which an edit can cause.
@@ -302,5 +312,15 @@ mod tests {
         assert_eq!(Model::find("pro").unwrap().id, "deepseek-v4-pro");
         assert_eq!(["low", "medium", "xhigh", "max"].map(|e| flash.effort(e)), ["low", "high", "high", "max"]);
         assert_eq!(Model::find("opus").unwrap().effort("xhigh"), "xhigh");
+    }
+
+    #[test]
+    fn a_model_can_have_the_name_it_has_at_a_gateway() {
+        let flash = Model::find("deepseek/deepseek-v4.1-flash-1214").unwrap();
+        assert_eq!((flash.id, flash.provider), ("deepseek/deepseek-v4.1-flash-1214", "deepseek"));
+        assert_eq!((flash.input, flash.effort("max")), (Model::find("deepseek-flash").unwrap().input, "max"));
+        let pro = Model::find("deepseek/deepseek-v4-pro").unwrap();
+        assert_eq!((pro.id, pro.output), ("deepseek/deepseek-v4-pro", 1.98));
+        assert!(Model::find("openai/gpt-6").is_none());
     }
 }

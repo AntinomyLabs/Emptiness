@@ -51,6 +51,9 @@ pub enum Record {
         round: u64,
         usage: Usage,
         cost: f64,
+        /// The one that answered, by the server's account.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
     },
     /// The cache did not have what the request before had sent.
     Missed(Miss),
@@ -227,7 +230,7 @@ mod tests {
         let records = [
             Record::Message { text: "two\nlines".into() },
             Record::Command(Finished { command: "ls".into(), changes: vec![change], ..Finished::default() }),
-            Record::Round { round: 1, usage: Usage::default(), cost: 0.1 },
+            Record::Round { round: 1, usage: Usage::default(), cost: 0.1, model: "m-1".into() },
             Record::Interrupted,
         ];
         let journal = Journal::open(&dir, &[], Thinking::Plain).unwrap();

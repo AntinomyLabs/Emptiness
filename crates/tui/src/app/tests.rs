@@ -618,7 +618,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
 
     let message = |text: &str| Record::Message { text: text.into() };
     let thought = |text: &str| Record::Thought { text: text.into(), seconds: 0.1 };
-    let round = || Record::Round { round: 1, usage: Usage::default(), cost: 0.0 };
+    let round = || Record::Round { round: 1, usage: Usage::default(), cost: 0.0, model: String::new() };
     let records = [
         message("fix it"),
         thought("First the tests."),

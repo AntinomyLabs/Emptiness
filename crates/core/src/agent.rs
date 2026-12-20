@@ -31,8 +31,10 @@ pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
 
 /// What a session is told at the beginning.
 const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
-/// How often a request is tried.
+/// How often a request is tried when the service answers with an error.
 const ATTEMPTS: u32 = 6;
+/// How often it is tried when no answer comes: for about a quarter of an hour.
+const REACHES: u32 = 30;
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
 /// How many files the model is told about by name at once.
 const NAMED: usize = 20;
@@ -106,6 +108,8 @@ pub struct Agent {
     pub inbox: Inbox,
     /// Keeps the prompt cache alive during long commands, this long after it was last read. `None` lets it expire.
     pub refresh_after: Option<Duration>,
+    /// The wait before a failed request is tried again. It doubles each time, five times at most.
+    pub retry_after: Duration,
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
@@ -153,6 +157,7 @@ impl Agent {
             cancel: Cancel::new(),
             inbox: Inbox::default(),
             refresh_after: Some(REFRESH_AFTER),
+            retry_after: Duration::from_secs(1),
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
@@ -231,6 +236,7 @@ impl Agent {
         self.note_stale();
         self.flush_notes();
         self.transcript.save()?;
+        self.session.save(&self.meta)?; // what it was told is known even if the turn never ends
         let before = self.meta.seconds;
         let end = self.rounds(started, before).await;
         self.meta.seconds = before + started.elapsed().as_secs_f64();
@@ -426,7 +432,7 @@ impl Agent {
         let cost = self.model.cost(u);
         m.cost += cost;
         let round = m.round;
-        self.log(Record::Round { round, usage: *u, cost });
+        self.log(Record::Round { round, usage: *u, cost, model: reply.model.clone() });
         self.emit(Event::Meter(self.meter()));
         if let Some(miss) = miss {
             self.log(Record::Missed(miss.clone()));
@@ -436,7 +442,7 @@ impl Agent {
 
     /// One reply, through retries and through an edit that the API does not accept.
     async fn request_reply(&mut self) -> io::Result<Result<Reply, End>> {
-        let (mut attempt, mut stripped) = (0, false);
+        let (mut failed, mut unreached, mut stripped) = (0, 0, false);
         loop {
             self.emit(Event::Thinking);
             let failure = match self.send().await {
@@ -456,11 +462,12 @@ impl Agent {
             if failure.rejects_history() && self.roll_back(&failure)? {
                 continue;
             }
-            attempt += 1;
-            if !failure.retry || attempt == ATTEMPTS || failure.context_full() {
+            let (tried, most) = if failure.status == 0 { (&mut unreached, REACHES) } else { (&mut failed, ATTEMPTS) };
+            *tried += 1;
+            if !failure.retry || *tried == most || failure.context_full() {
                 return Ok(Err(End::Stopped(explain(&failure))));
             }
-            let wait = failure.retry_after.unwrap_or(Duration::from_secs(1 << (attempt - 1).min(5)));
+            let wait = failure.retry_after.unwrap_or(self.retry_after * (1 << (*tried - 1).min(5)));
             self.emit(Event::Retrying { why: failure.text, wait });
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
