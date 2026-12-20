@@ -9,7 +9,8 @@ use emptiness_core::Person;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
 use emptiness_core::session::{Meta, Told};
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session};
+use emptiness_core::transcript::{self, SAID};
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session, picture};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -343,13 +344,13 @@ async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
     );
     assert_eq!(r.agent.meter().usage.hit_rate(), None);
     r.agent.turn("go").await.unwrap();
-    let rates: Vec<u64> =
+    let rates: Vec<f64> =
         r.seen().iter().filter_map(|e| if let Event::Meter(m) = e { m.last.hit_rate() } else { None }).collect();
     let [first, second, third, edited, last] = rates[..] else { panic!("{rates:?}") };
-    assert!(first == 0 && second < 30 && third > 90, "{rates:?}");
+    assert!(first == 0.0 && second < 30.0 && third > 90.0, "{rates:?}");
     assert!(edited == third && last < third, "the edit changed what comes after it: {rates:?}");
     let all = r.agent.meter().usage;
-    assert!(all.hit_rate().unwrap() > 30 && all.hit_rate().unwrap() < 90, "{all:?}");
+    assert!(all.hit_rate().unwrap() > 30.0 && all.hit_rate().unwrap() < 90.0, "{all:?}");
     let told = r.sent(3)["messages"].to_string();
     assert!(told.contains("(cached "), "the model sees it too");
 }
@@ -371,7 +372,7 @@ async fn an_edit_far_back_leaves_what_is_before_it_in_the_cache() {
     );
     r.agent.turn("go").await.unwrap();
     let last = r.agent.meter().last;
-    assert!((45..60).contains(&last.hit_rate().unwrap()), "half of it comes before the change: {last:?}");
+    assert!((45.0..60.0).contains(&last.hit_rate().unwrap()), "half of it comes before the change: {last:?}");
 }
 
 #[tokio::test]
@@ -406,7 +407,7 @@ async fn a_newer_program_leaves_the_cache_as_it_is() {
     assert!(r.sent(2)["system"].to_string().contains("Old words.") && r.sent(3)["system"] == r.sent(0)["system"]);
     let told = |n: usize| r.sent(n)["messages"].to_string().matches("this program is newer now").count();
     assert_eq!((told(1), told(2), told(3)), (0, 1, 1), "once, and at the end");
-    assert!(after.meter().last.hit_rate().unwrap() > 80, "{:?}", after.meter());
+    assert!(after.meter().last.hit_rate().unwrap() > 80.0, "{:?}", after.meter());
     assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Missed(_))));
 
     // With another provider nothing is lost by beginning anew.
@@ -474,7 +475,7 @@ async fn the_effort_can_change_and_the_cache_stays() {
         assert_eq!((&last[*change]["role"], &last[*change]["content"]), (&"system".into(), &serde_json::json!([])));
         assert!(last[change + 1]["content"].to_string().contains(text), "it goes before the message: {last:?}");
     }
-    assert!(r.agent.meter().last.hit_rate().unwrap() > 95, "{:?}", r.agent.meter());
+    assert!(r.agent.meter().last.hit_rate().unwrap() > 95.0, "{:?}", r.agent.meter());
     assert!(!r.seen().iter().any(|e| matches!(e, Event::Missed(_))));
 
     // These take it only at the beginning.
@@ -782,7 +783,7 @@ async fn the_person_takes_back_a_turn() {
     let sent = r.sent(4)["messages"].as_array().unwrap().clone();
     assert!(sent.len() == items + 1 && !sent.last().unwrap().to_string().contains("change it"), "{sent:?}");
     assert_eq!(sent[0]["content"][0]["text"], r.sent(0)["messages"][0]["content"][0]["text"]);
-    assert!(r.agent.meter().last.hit_rate().unwrap() > 90, "{:?}", r.agent.meter());
+    assert!(r.agent.meter().last.hit_rate().unwrap() > 90.0, "{:?}", r.agent.meter());
     assert!(r.agent.redo().unwrap().is_none(), "a new message leaves what was taken back behind");
 
     // Back to the beginning, which is told again where it runs.
@@ -946,4 +947,180 @@ async fn the_effort_stays_when_the_model_takes_it_out_of_its_context() {
     }
     r.agent.turn("three").await.unwrap();
     assert_eq!(r.sent(4)["messages"].to_string().matches("output_config").count(), 1);
+}
+
+/// A small PNG.
+fn draw(file: &std::path::Path) -> Vec<u8> {
+    image::RgbImage::new(30, 20).save(file).unwrap();
+    std::fs::read(file).unwrap()
+}
+
+#[tokio::test]
+async fn the_model_sees_the_picture_a_message_names() {
+    let mut r = rig("picture", Box::new(|_, _| now(vec![say("A point.")])));
+    let images = r.agent.transcript().path().with_file_name("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let (file, said) = (images.join("1.png"), format!("what is this? {}", picture::name(&images.join("1.png"))));
+    let bytes = draw(&file);
+    r.agent.turn(&said).await.unwrap();
+
+    let content = r.sent(0)["messages"][0]["content"].clone();
+    assert!(content[0]["text"].as_str().unwrap().ends_with(&said), "commands find the file by its path");
+    assert_eq!(content[0].as_object().unwrap().len(), 2, "nothing is added that a service could refuse: {content}");
+    assert_eq!((&content[1]["type"], &content[1]["source"]["media_type"]), (&"image".into(), &"image/png".into()));
+    assert_eq!(content[1]["source"]["data"], picture::base64(&bytes));
+    let kept: Value = serde_json::from_str(r.agent.transcript().items()[0].get()).unwrap();
+    assert_eq!(kept["content"][1], picture::block(&file), "the context belongs to no provider");
+    // It is something the person said, also for a program that has only the context to go by.
+    assert!(r.agent.history().contains(&Record::Message { text: said.clone() }));
+    let _ = std::fs::remove_dir_all(r.home.join("trace"));
+    let mut r = r.restarted("deepseek-flash", "high");
+    assert!(r.agent.history().contains(&Record::Message { text: said }), "{:?}", r.agent.history());
+    let parts = transcript::parts(&r.agent.transcript().items()[0]);
+    assert!(parts[0].kind == SAID && parts[0].text.ends_with("what is this? [Image 1]"), "{parts:?}");
+
+    // Another provider gets it as well, and one whose model is blind is told so.
+    r.agent.turn("and now?").await.unwrap();
+    assert_eq!(r.sent(1)["messages"][0]["content"][1], content[1]);
+    r.agent.model = Model::find("deepseek-v4-pro").unwrap();
+    r.agent.turn("and now?").await.unwrap();
+    let text = r.sent(2)["messages"][0]["content"][1]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("[you cannot see images") && text.contains("1.png"), "{text}");
+    std::fs::remove_file(file).unwrap();
+    r.agent.model = Model::find("deepseek-flash").unwrap();
+    r.agent.turn("and now?").await.unwrap();
+    assert!(r.sent(3)["messages"][0]["content"][1]["text"].as_str().unwrap().contains("any more"));
+}
+
+/// What `look` prints, without the program, which is not built for this test.
+#[tokio::test]
+async fn the_model_looks_at_an_image_with_a_command() {
+    let look = "mkdir -p $EMPTINESS_SESSION/images && cp shot.png $EMPTINESS_SESSION/images/1.png && \
+                echo \"shot.png: [image $EMPTINESS_SESSION/images/1.png] 30 x 20\"";
+    for model in ["opus", "deepseek-flash"] {
+        let mut r = rig(
+            &format!("look-{model}"),
+            Box::new(move |n, _| match n {
+                0 => now(vec![thought("Hm."), bash("t1", "look at it", look)]),
+                1 => now(vec![thought("Hm."), bash("t2", "read it again", "cat $EMPTINESS_SESSION/transcript.json")]),
+                _ => now(vec![say("Seen.")]),
+            }),
+        );
+        r.agent.model = Model::find(model).unwrap();
+        let bytes = draw(&r.dir.join("shot.png"));
+        r.agent.turn("look at shot.png").await.unwrap();
+        let result = |v: &Value, id: &str| {
+            let blocks = v["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array()).flatten();
+            blocks.clone().find(|b| b["tool_use_id"] == id).unwrap()["content"].clone()
+        };
+        let seen = result(&r.sent(1), "t1");
+        assert!(seen[0]["text"].as_str().unwrap().contains("30 x 20"), "{model}: {seen}");
+        assert_eq!((&seen[1]["type"], &seen[1]["source"]["data"]), (&"image".into(), &picture::base64(&bytes).into()));
+        assert_eq!(result(&r.sent(2), "t1"), seen, "what was sent stays the same, so it is in the cache");
+        assert!(result(&r.sent(2), "t2").is_string(), "a name in an output shows nothing again");
+        let shown = r.agent.history().into_iter().filter_map(|h| match h {
+            Record::Command(done) => Some(done.pictures.len()),
+            _ => None,
+        });
+        assert_eq!(shown.collect::<Vec<_>>(), [1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn the_model_reads_about_a_command_of_the_person_with_the_next_message() {
+    let mut r = rig("own", Box::new(|_, _| now(vec![say("I see.")])));
+    r.agent.turn("hello").await.unwrap();
+    r.seen();
+    // It writes where a command of the model cannot.
+    let outside = r.home.parent().unwrap().join("outside");
+    let command = format!("echo mine | tee '{}'; seq 1 50; exit 3", outside.display());
+    assert_eq!(r.agent.run_for_person(&command).await.unwrap(), End::Done);
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "mine\n");
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 1, "nothing is sent for it");
+    let seen = r.seen();
+    let Some(Event::Finished(done)) = seen.iter().find(|e| matches!(e, Event::Finished(_))) else { panic!("{seen:?}") };
+    assert_eq!((done.result.as_str(), done.last.last().unwrap().as_str()), ("exit 3", "50"));
+    assert!(done.last[0].starts_with("… all of it is in "), "{:?}", done.last);
+
+    // Also when the program is started again before it.
+    let mut r = r.restarted("opus", "high");
+    r.agent.turn("what does that mean?").await.unwrap();
+    let messages = r.sent(1)["messages"].clone();
+    let (said, ran) = (&messages[2]["content"], &messages[3]);
+    assert_eq!(said[0]["text"], "what does that mean?");
+    assert_eq!(ran["role"], "user", "what a command prints does not speak for the harness");
+    let ran = ran["content"][0]["text"].as_str().unwrap();
+    assert!(ran.contains("ran a command themself:\n$ echo mine") && ran.contains("mine\n1\n2\n"), "{ran}");
+    assert!(ran.ends_with("s]") && ran.contains("[exit 3"));
+
+    r.agent.turn("and now?").await.unwrap();
+    assert!(!r.sent(2)["messages"].as_array().unwrap().last().unwrap().to_string().contains("ran a command"), "once");
+}
+
+#[tokio::test]
+async fn a_command_of_the_person_can_be_stopped() {
+    let mut r = rig("own-stop", Box::new(|_, _| now(vec![say("I see.")])));
+    let cancel = r.agent.cancel.clone();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    };
+    let (end, ()) = tokio::join!(r.agent.run_for_person("sleep 30"), stop);
+    assert_eq!(end.unwrap(), End::Interrupted);
+    r.agent.turn("hello").await.unwrap();
+    assert!(r.sent(0)["messages"].to_string().contains("[stopped by the person]"));
+}
+
+#[tokio::test]
+async fn a_question_on_the_side_can_have_a_picture_and_go_to_another_provider() {
+    let mut r = rig("aside-other", Box::new(|_, _| now(vec![thought("Hm."), say("Yes.")])));
+    r.agent.model = Model::find("deepseek-flash").unwrap();
+    r.agent.turn("hello").await.unwrap();
+    let images = r.agent.transcript().path().with_file_name("images");
+    std::fs::create_dir_all(&images).unwrap();
+    draw(&images.join("1.png"));
+    r.agent.model = Model::find("opus").unwrap();
+    let question = format!("what is {}?", picture::name(&images.join("1.png")));
+    r.agent.on_the_side().ask(question).await;
+    let messages = r.sent(1)["messages"].clone();
+    assert!(!messages.to_string().contains("\"thinking\""), "only the one they are from can read them: {messages}");
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["content"][1]["source"]["media_type"], "image/png");
+}
+
+#[tokio::test]
+async fn a_question_on_the_side_leaves_nothing_behind() {
+    let mut r = rig(
+        "aside",
+        Box::new(|_, body| {
+            let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+            match last.contains("which file was it?") {
+                true => now(vec![say("parse.rs")]),
+                false => now(vec![bash("t1", "wait", "sleep 1"), say("Working.")]),
+            }
+        }),
+    );
+    r.agent.run_for_person("true").await.unwrap();
+    let aside = r.agent.on_the_side();
+    let cancel = r.agent.cancel.clone();
+    let ask = async {
+        tokio::time::sleep(Duration::from_millis(500)).await; // a command is running
+        let answer = aside.ask("which file was it?".into()).await;
+        cancel.cancel();
+        answer
+    };
+    let (_, answer) = tokio::join!(r.agent.turn("fix the bug"), ask);
+    assert_eq!((answer.text, answer.question.as_str()), (Ok("parse.rs".into()), "which file was it?"));
+
+    let (first, aside) = (r.sent(0), r.sent(1));
+    assert_eq!((&first["system"], &first["tools"]), (&aside["system"], &aside["tools"]), "the cache has them");
+    let text = |v: &Value| v["messages"][0]["content"][0]["text"].clone();
+    assert_eq!(text(&first), text(&aside), "it is asked with everything that was said");
+    assert!(!r.agent.transcript().items().iter().any(|m| m.get().contains("which file")));
+    let rounds = r
+        .agent
+        .history()
+        .iter()
+        .filter_map(|h| if let Record::Round { cost, .. } = h { Some(*cost) } else { None })
+        .sum::<f64>();
+    assert!(answer.cost > 0.0 && (r.agent.meter().cost - rounds - answer.cost).abs() < 1e-9, "but it is paid for");
 }

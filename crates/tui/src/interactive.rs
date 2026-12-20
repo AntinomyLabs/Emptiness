@@ -53,13 +53,15 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
             Action::Quit => {}
             Action::Send(text) => {
                 run_turn(&mut ui, host, &text).await?;
-                // A message can arrive while the last reply is being written.
-                let waiting: Vec<String> = host.agent.inbox.lock().unwrap().drain(..).collect();
-                message = Some(waiting.join("\n\n")).filter(|m| !m.is_empty());
+                message = waiting(host);
+            }
+            Action::Run(command) => {
+                run_command(&mut ui, host, &command).await?;
+                message = waiting(host);
             }
             Action::Command(name, rest) => commands::run(&mut ui, host, name, &rest).await?,
             Action::Compose => {
-                let draft = ui.app.draft().to_string();
+                let draft = ui.app.draft();
                 match ui.release(|| editor::compose(&host.agent, &draft))? {
                     Ok(text) => ui.app.set_draft(&text),
                     Err(e) => ui.app.notice("editor", &e.to_string()),
@@ -71,15 +73,35 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
             })?,
         }
     }
-    ui.app.screen.clear()?;
+    ui.app.screen.leave_window()?;
     if !host.agent.transcript().is_empty() {
         print!("To continue this session, run emptiness -c\r\n");
     }
     Ok(())
 }
 
+/// What was said too late for the turn, as when its last reply was being written, or while a command of the person ran.
+fn waiting(host: &Host) -> Option<String> {
+    let waiting: Vec<String> = host.agent.inbox.lock().unwrap().drain(..).collect();
+    Some(waiting.join("\n\n")).filter(|m| !m.is_empty())
+}
+
+async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<()> {
+    ui.app.begin_command(command);
+    ui.aside = Some(host.agent.on_the_side());
+    let cancel = host.agent.cancel.clone();
+    let end = ui.drive(&mut host.feed, &cancel, host.agent.run_for_person(command)).await??;
+    if end == End::Interrupted {
+        ui.app.restore_queued();
+    }
+    ui.app.sync(&host.agent);
+    ui.app.end_turn(end);
+    Ok(())
+}
+
 async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<()> {
     ui.app.begin_turn(text);
+    ui.aside = Some(host.agent.on_the_side());
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.turn(text)).await??;
     if end == End::Interrupted {

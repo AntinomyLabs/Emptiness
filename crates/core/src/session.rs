@@ -71,6 +71,8 @@ pub struct Told {
     pub limits: String,
     /// What the model is told with the next message.
     pub notes: Vec<String>,
+    /// The commands the person ran, with what they printed. The model reads them with the next message.
+    pub ran: Vec<String>,
     /// Files that are not as this context says. The model is told with the next message.
     pub stale: Vec<String>,
 }

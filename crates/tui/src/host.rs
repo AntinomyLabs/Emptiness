@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use emptiness_core::session::{Past, home};
-use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session, edit};
+use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session, helpers};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::format::{ago, tilde};
@@ -41,7 +41,7 @@ impl Host {
         } else {
             Session::create(&home(), &cwd).map_err(|e| format!("{}: {e}", home().display()))?
         };
-        edit::install(&home()).map_err(|e| format!("{}: {e}", home().display()))?;
+        helpers::install(&home()).map_err(|e| format!("{}: {e}", home().display()))?;
         let mut sandbox = Sandbox::new(options.sandbox, &home(), &cwd);
         sandbox.network = options.network;
         for folder in &options.folders {

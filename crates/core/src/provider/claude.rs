@@ -8,7 +8,7 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::messages::{Body, Connection, count, parse};
+use super::messages::{Body, Connection, Pictures, count, parse};
 use super::{
     BoxFuture, Delta, EFFORTS, Failure, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
 };
@@ -42,6 +42,7 @@ const CLAUDE: Model = Model {
     effort_inside: true,
     thinking: Thinking::Signed,
     system_notes: true,
+    sees: true,
 };
 
 /// The newest first: a name such as `sonnet` finds the first that fits.
@@ -177,6 +178,7 @@ fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>
         messages: Conversation {
             items: request.items,
             marked: cache_points(request.ends, request.items),
+            pictures: Pictures::of(request.items, request.model.sees),
             model: request.model,
         },
     }
@@ -188,6 +190,7 @@ struct Conversation<'a> {
     items: &'a [Raw],
     /// The messages that get a mark.
     marked: Vec<usize>,
+    pictures: Pictures,
     model: Model,
 }
 
@@ -207,10 +210,13 @@ impl Serialize for Conversation<'_> {
                 let mut v = parse(item);
                 v["role"] = "user".into();
                 seq.serialize_element(&v)?;
-            } else if self.marked.contains(&i) {
-                seq.serialize_element(&with_mark(item))?;
             } else {
-                seq.serialize_element(item)?;
+                let pictured = self.pictures.put_in(item);
+                match (pictured, self.marked.contains(&i)) {
+                    (pictured, true) => seq.serialize_element(&with_mark(pictured.unwrap_or_else(|| parse(item))))?,
+                    (Some(v), false) => seq.serialize_element(&v)?,
+                    (None, false) => seq.serialize_element(item)?,
+                }
             }
         }
         seq.end()
@@ -251,8 +257,7 @@ fn cacheable(item: &RawValue) -> bool {
         })
 }
 
-fn with_mark(item: &RawValue) -> Value {
-    let mut v = parse(item);
+fn with_mark(mut v: Value) -> Value {
     if let Some(last) = v["content"].as_array_mut().and_then(|c| c.last_mut()) {
         last["cache_control"] = json!({"type": "ephemeral"});
     }
@@ -278,7 +283,7 @@ mod tests {
         ];
         let send = |name: &str, items: &[Raw]| {
             let (marked, model) = (cache_points(&[2, 4], items), Model::find(name).unwrap());
-            serde_json::to_value(Conversation { items, marked, model }).unwrap()
+            serde_json::to_value(Conversation { items, marked, pictures: Pictures::of(items, true), model }).unwrap()
         };
         let roles = |v: &Value| {
             v.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect::<Vec<_>>()

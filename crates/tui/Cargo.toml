@@ -16,6 +16,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json.workspace = true
+image.workspace = true
 libc.workspace = true
 
 [dev-dependencies]

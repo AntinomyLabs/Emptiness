@@ -1,17 +1,21 @@
 //! The terminal while the program has it: raw mode, the keys, and when to draw.
 
 use std::io::{self, Stdout, Write};
+use std::pin::Pin;
 use std::time::Instant;
 
 use crossterm::event::{self, EventStream};
 use crossterm::{execute, terminal};
-use emptiness_core::{Agent, Cancel};
+use emptiness_core::{Agent, Answer, Aside, Cancel};
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 use crate::app::{Action, App, Unfolded};
+use crate::graphics::Graphics;
 use crate::host::Feed;
 use crate::screen::Screen;
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
+use crate::{clipboard, settings, window};
 
 /// The terminal in raw mode, and back as it was when this goes away.
 pub struct Raw;
@@ -20,22 +24,18 @@ impl Raw {
     pub fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         execute!(io::stdout(), event::EnableBracketedPaste, event::EnableFocusChange)?;
-        // Lets a terminal tell Shift+Enter from Enter. Apple's has no such thing.
-        if std::env::var("TERM_PROGRAM").as_deref() != Ok("Apple_Terminal") {
-            execute!(
-                io::stdout(),
-                event::PushKeyboardEnhancementFlags(event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
-        }
+        io::stdout().write_all(b"\x1b[22;2t")?; // keeps the title
+        window::tell_keys_apart(&mut io::stdout(), true)?;
+        io::stdout().flush()?;
         Ok(Self)
     }
 
     pub fn leave() {
-        if std::env::var("TERM_PROGRAM").as_deref() != Ok("Apple_Terminal") {
-            let _ = execute!(io::stdout(), event::PopKeyboardEnhancementFlags);
-        }
+        window::close();
+        let _ = window::tell_keys_apart(&mut io::stdout(), false);
         let _ = execute!(io::stdout(), event::DisableBracketedPaste, event::DisableFocusChange);
-        let _ = io::stdout().write_all(b"\x1b[?25h");
+        // The title as it was, or none where the terminal has not kept it.
+        let _ = io::stdout().write_all(b"\x1b]2;\x07\x1b[23;2t\x1b[?25h");
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -50,6 +50,11 @@ pub struct Ui {
     pub app: App<Stdout>,
     /// The person asked to leave while something was under way.
     pub leaving: bool,
+    /// Whom to ask something on the side while the agent is at work, and the answers on their way.
+    pub aside: Option<Aside>,
+    asides: FuturesUnordered<Pin<Box<dyn Future<Output = Answer>>>>,
+    /// The title the terminal has now.
+    title: String,
     /// `None` while something else has the terminal: two readers would take keys from each other.
     keys: Option<EventStream>,
 }
@@ -57,10 +62,15 @@ pub struct Ui {
 impl Ui {
     pub fn new(agent: &Agent) -> io::Result<Self> {
         let (width, height) = terminal::size().map(|(w, h)| (w as usize, h as usize))?;
-        let screen = Screen::new(io::stdout(), Theme::detect(), width);
+        let answer = theme::ask();
+        let mut screen = Screen::new(io::stdout(), Theme::detect(&answer), width);
+        screen.graphics = Graphics::detect(&answer);
         let mut app = App::new(screen, (width, height), agent);
         app.unfolded = Unfolded::saved();
-        Ok(Self { app, leaving: false, keys: None })
+        if settings::get("mouse").as_deref() == Some("on") {
+            app.take_mouse();
+        }
+        Ok(Self { app, leaving: false, aside: None, asides: FuturesUnordered::new(), title: String::new(), keys: None })
     }
 
     /// Waits until the person wants something.
@@ -74,6 +84,7 @@ impl Ui {
                         return Ok(action);
                     }
                 }
+                Some(answer) = self.asides.next() => self.app.answer_aside(answer),
                 _ = sleep_until(due) => {}
             }
         }
@@ -87,10 +98,17 @@ impl Ui {
             tokio::select! {
                 biased;
                 event = next(&mut self.keys) => {
-                    let action = event?.map(|e| self.handle(e)).transpose()?;
-                    if matches!(action, None | Some(Some(Action::Quit))) {
-                        self.leaving = true;
-                        cancel.cancel();
+                    let Some(event) = event? else {
+                        self.leave(cancel);
+                        continue;
+                    };
+                    match self.handle(event)? {
+                        Some(Action::Quit) => self.leave(cancel),
+                        Some(Action::Command("/btw", question)) => {
+                            let aside = self.aside.clone();
+                            aside.into_iter().for_each(|aside| self.ask_aside(aside, &question));
+                        }
+                        _ => {}
                     }
                 }
                 Some(event) = feed.events.recv() => {
@@ -98,6 +116,7 @@ impl Ui {
                     self.catch_up(feed);
                 }
                 Some(question) = feed.questions.recv() => self.app.ask(question),
+                Some(answer) = self.asides.next() => self.app.answer_aside(answer),
                 done = &mut work => break done,
                 _ = sleep_until(due) => {}
             }
@@ -106,11 +125,25 @@ impl Ui {
         Ok(done)
     }
 
+    fn leave(&mut self, cancel: &Cancel) {
+        self.leaving = true;
+        cancel.cancel();
+    }
+
+    /// Asks something on the side. The answer is shown when it is there, whatever goes on until then.
+    pub fn ask_aside(&mut self, aside: Aside, question: &str) {
+        self.app.asked.push(question.into());
+        self.asides.push(Box::pin(aside.ask(question.into())));
+    }
+
     fn handle(&mut self, event: event::Event) -> io::Result<Option<Action>> {
         let before = self.app.unfolded;
         let action = self.app.handle_terminal(event)?;
         if self.app.unfolded != before {
             self.app.unfolded.save();
+        }
+        if let Some(text) = self.app.marked.take() {
+            self.app.say_copied(&text, clipboard::copy(&text));
         }
         Ok(action)
     }
@@ -119,6 +152,7 @@ impl Ui {
     pub fn release<T>(&mut self, work: impl FnOnce() -> T) -> io::Result<T> {
         self.app.screen.clear()?;
         self.keys = None;
+        self.title.clear();
         Raw::leave();
         let done = work();
         std::mem::forget(Raw::enter()?);
@@ -138,6 +172,12 @@ impl Ui {
     fn draw(&mut self) -> io::Result<Option<Instant>> {
         if self.app.next_draw().is_some_and(|due| due <= Instant::now()) {
             self.app.draw()?;
+            let title = self.app.title();
+            if title != self.title {
+                write!(io::stdout(), "\x1b]2;{title}\x07")?;
+                io::stdout().flush()?;
+                self.title = title;
+            }
         }
         Ok(self.app.next_draw())
     }

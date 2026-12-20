@@ -1,17 +1,20 @@
 //! What has been printed since the person's last message, kept so that it can be printed again folded or unfolded.
 
+use std::path::Path;
 use std::time::Duration;
 
-use emptiness_core::{Access, Finished};
+use emptiness_core::{Access, Finished, picture};
 
 use crate::diff::Diff;
-use crate::format::{indented, seconds, tenths};
+use crate::format::{indented, seconds, tenths, tilde};
 use crate::highlight;
-use crate::line::{Ink, Line, Style};
+use crate::line::{Ink, Line, Picture, Style};
 use crate::settings;
 
 /// How many rows of changes are shown under a command that is folded.
 const CHANGED_ROWS: usize = 12;
+/// The same for a message of the person, who knows what they pasted.
+const SAID_ROWS: usize = 20;
 
 /// What is shown whole.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -38,6 +41,8 @@ pub(super) enum Entry {
     /// The person said something new. What was printed before stays as it is from here on.
     Turn,
     Lines(Vec<Line>),
+    /// What the person said.
+    Said(String),
     /// Lines that are only seen when commands are shown whole.
     Details(Vec<Line>),
     /// Seen only unfolded.
@@ -55,6 +60,12 @@ impl Entry {
     pub(super) fn lines(&self, unfolded: Unfolded, width: usize) -> Vec<Line> {
         match self {
             Self::Lines(lines) => lines.clone(),
+            Self::Said(text) => {
+                let lines = picture::shown(text).lines().flat_map(|l| indented(l, Ink::Full, width)).collect();
+                let mut lines = if unfolded.commands { lines } else { shorten(lines, SAID_ROWS, width) };
+                lines.extend(picture::named_in(text).iter().flat_map(|path| image_lines(path, width)));
+                lines
+            }
             Self::Thought { text, took, between_commands } if unfolded.thoughts => {
                 let mut lines = vec![Line::new(), thought_head(*took)];
                 let text = text.trim().lines();
@@ -94,13 +105,25 @@ fn command_lines(done: &Finished, diffs: &[Diff], whole: bool, width: usize) -> 
     let mut lines = head(&done.command, &done.description, right, width);
     lines.extend(done.stopped.iter().map(|l| Line::of(format!("  {l}"), Ink::Dim).cut(width)));
     lines.extend(done.last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
-    let mut changes: Vec<Line> = diffs.iter().flat_map(|d| d.lines(width)).collect();
-    if !whole && changes.len() > CHANGED_ROWS + 1 {
-        let more = format!("  +{} LINES", changes.len() - CHANGED_ROWS);
-        changes.truncate(CHANGED_ROWS);
-        changes.push(Line::of(more, Ink::Dim).and_right(Line::of("(CTRL+O) SHOW", Ink::Dim), width));
+    lines.extend(done.pictures.iter().flat_map(|path| image_lines(path, width)));
+    let changes = diffs.iter().flat_map(|d| d.lines(width)).collect();
+    lines.extend(if whole { changes } else { shorten(changes, CHANGED_ROWS, width) });
+    lines
+}
+
+/// Where an image is, and below that the image itself.
+fn image_lines(path: &Path, width: usize) -> [Line; 2] {
+    let name = Line::of(format!("  {}", picture::label(path)), Ink::Mute);
+    [name.with(format!("  {}", tilde(path)), Ink::Dim).cut(width), Line::new().with_picture(Picture::In(path.into()))]
+}
+
+/// The first `rows` of the lines, and how many there are after them.
+fn shorten(mut lines: Vec<Line>, rows: usize, width: usize) -> Vec<Line> {
+    if lines.len() > rows + 1 {
+        let more = format!("  +{} LINES", lines.len() - rows);
+        lines.truncate(rows);
+        lines.push(Line::of(more, Ink::Dim).and_right(Line::of("(CTRL+O) SHOW", Ink::Dim), width));
     }
-    lines.extend(changes);
     lines
 }
 

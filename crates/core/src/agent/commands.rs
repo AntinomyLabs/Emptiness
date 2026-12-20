@@ -2,14 +2,15 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::{Agent, Event};
+use super::{Agent, End, Event};
 use crate::bash;
 use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
+use crate::picture;
 use crate::ports;
 use crate::provider::Call;
 use crate::sandbox::Access;
@@ -18,10 +19,13 @@ const INTERRUPTED: &str = "[not run: interrupted by the person]";
 const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
                              command needs to leave it too, send the same command again, and the person is asked]";
 
+/// How much the person sees of the output of their own command.
+const PERSONS_ROWS: usize = 30;
+
 /// What became of a call, with the text the model reads about it.
 enum Outcome {
-    /// The command ran. Whether it did well is in the text.
-    Ran(String),
+    /// The command ran. Whether it did well is in the text. The images are those it was to show.
+    Ran(String, Vec<PathBuf>),
     NotRun(String),
     /// The person stopped it, and with it everything after it.
     Stopped(&'static str),
@@ -39,15 +43,19 @@ impl Agent {
                 Ok(input) => self.run_command(input, i + 1).await,
                 Err(why) => Outcome::NotRun(why.clone()),
             };
-            let (text, failed) = match outcome {
-                Outcome::Ran(text) => (text, false),
-                Outcome::NotRun(why) => (why, true),
+            let (content, failed) = match outcome {
+                Outcome::Ran(text, pictures) if pictures.is_empty() => (text.into(), false),
+                Outcome::Ran(text, pictures) => {
+                    let shown = pictures.iter().map(|path| picture::block(path));
+                    ([json!({"type": "text", "text": text})].into_iter().chain(shown).collect(), false)
+                }
+                Outcome::NotRun(why) => (why.into(), true),
                 Outcome::Stopped(why) => {
                     stopped = true;
-                    (why.into(), true)
+                    (Value::from(why), true)
                 }
             };
-            let mut result = json!({"type": "tool_result", "tool_use_id": call.id, "content": text});
+            let mut result = json!({"type": "tool_result", "tool_use_id": call.id, "content": content});
             if failed {
                 result["is_error"] = true.into();
             }
@@ -71,46 +79,8 @@ impl Agent {
         self.keep_files(&input.command).await;
         self.look_at_ports(&input.command).await;
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
-        self.emit(Event::Started {
-            command: input.command.clone(),
-            description: input.description.clone(),
-            output: path.clone(),
-        });
-        let before = Snapshot::take(&input.command, &self.session.cwd, &self.unseen());
-        let started = Instant::now();
-        let line = with_programs(self.session.home(), &input.command);
-        let result = match self.sandbox.command(&line, access, &self.session.dir) {
-            Ok(mut command) => {
-                command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
-                let cancel = self.cancel.clone();
-                self.keeping_cache(bash::run(command, input.timeout_s, &path, &cancel)).await
-            }
-            Err(e) => Err(e),
-        };
-        let finish = |result: String, ok: bool, took: Duration| {
-            let done = Finished {
-                command: input.command.clone(),
-                description: input.description.clone(),
-                result,
-                ok,
-                access: input.access.and(access),
-                seconds: took.as_secs_f64(),
-                last: if ok { Vec::new() } else { bash::last_lines(&path, 3) },
-                changes: before.changes(),
-                output: Some(path.clone()),
-                stopped: stopped.clone(),
-            };
-            self.log(Record::Command(done.clone()));
-            self.emit(Event::Finished(done));
-        };
-        match result {
-            Ok(Some(mut out)) => {
-                let label = match (out.timed_out, out.code) {
-                    (true, _) => "timeout".into(),
-                    (_, Some(code)) => format!("exit {code}"),
-                    (_, None) => "signal".into(),
-                };
-                finish(label, out.code == Some(0) && !out.timed_out, out.took);
+        match self.execute(input, access, &path, &stopped, false).await {
+            Ok(Some((mut out, pictures))) => {
                 if !stopped.is_empty() {
                     out.text = format!("[{}]\n{}", stopped.join("; "), out.text);
                 }
@@ -121,17 +91,107 @@ impl Agent {
                     out.text += &self.why_blocked(&input.command, &out.text);
                 }
                 let left = self.remember_job(&input.command, out.session).await;
-                Outcome::Ran(out.text + &left.unwrap_or_default())
+                Outcome::Ran(out.text + &left.unwrap_or_default(), pictures)
             }
-            Ok(None) => {
-                finish("stopped".into(), false, started.elapsed());
-                Outcome::Stopped("[interrupted by the person before this finished]")
-            }
-            Err(e) => {
-                finish("not run".into(), false, Duration::ZERO);
-                Outcome::NotRun(format!("bash could not be started: {e}"))
-            }
+            Ok(None) => Outcome::Stopped("[interrupted by the person before this finished]"),
+            Err(e) => Outcome::NotRun(format!("bash could not be started: {e}")),
         }
+    }
+
+    /// Runs a command of the person: it needs no permission, and no sandbox. The model reads about it with their next
+    /// message.
+    pub async fn run_for_person(&mut self, command: &str) -> io::Result<End> {
+        self.cancel.reset();
+        let input = bash::Input {
+            command: command.into(),
+            description: "run by you".into(),
+            timeout_s: Some(bash::MAX_TIMEOUT_S),
+            ..bash::Input::default()
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let path = self.session.dir.join("outputs").join(format!("person_{now}.txt"));
+        let (said, end) = match self.execute(&input, Some(Access::Full), &path, &[], true).await {
+            Ok(Some((out, _))) => {
+                let left = self.remember_job(command, out.session).await;
+                (out.text + &left.unwrap_or_default(), End::Done)
+            }
+            Ok(None) => ("[stopped by the person]".into(), End::Interrupted),
+            Err(e) => return Ok(End::Stopped(format!("bash could not be started: {e}"))),
+        };
+        let ran = format!("[harness] before this message the person ran a command themself:\n$ {command}\n{said}");
+        self.meta.told.ran.push(ran);
+        self.session.save(&self.meta)?;
+        Ok(end)
+    }
+
+    /// Runs a command that may run, and reports its beginning and its end. Returns the pictures it added to the session
+    /// too, and `None` when the person stopped it.
+    async fn execute(
+        &mut self,
+        input: &bash::Input,
+        access: Option<Access>,
+        path: &Path,
+        stopped: &[String],
+        by_person: bool,
+    ) -> io::Result<Option<(bash::Output, Vec<PathBuf>)>> {
+        self.emit(Event::Started {
+            command: input.command.clone(),
+            description: input.description.clone(),
+            output: path.to_path_buf(),
+        });
+        let before = Snapshot::take(&input.command, &self.session.cwd, &self.unseen());
+        let images = self.session.dir.join(picture::FOLDER);
+        let had = picture::in_folder(&images);
+        let started = Instant::now();
+        let line = with_programs(self.session.home(), &input.command);
+        let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
+            Ok(mut command) => {
+                command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
+                let cancel = self.cancel.clone();
+                self.keeping_cache(bash::run(command, input.timeout_s, path, &cancel)).await
+            }
+            Err(e) => Err(e),
+        };
+        let (result, ok, took) = match &outcome {
+            Ok(Some(out)) => {
+                let result = match (out.timed_out, out.code) {
+                    (true, _) => "timeout".into(),
+                    (_, Some(code)) => format!("exit {code}"),
+                    (_, None) => "signal".into(),
+                };
+                (result, out.code == Some(0) && !out.timed_out, out.took)
+            }
+            Ok(None) => ("stopped".into(), false, started.elapsed()),
+            Err(_) => ("not run".into(), false, Duration::ZERO),
+        };
+        let mut last = match (by_person, ok) {
+            (true, _) => bash::last_lines(path, PERSONS_ROWS),
+            (false, true) => Vec::new(),
+            (false, false) => bash::last_lines(path, 3),
+        };
+        if let (true, Ok(Some(out))) = (by_person, &outcome)
+            && out.text.lines().filter(|l| !l.trim().is_empty()).count() > last.len() + 1
+        {
+            last.insert(0, format!("… all of it is in {}", path.display()));
+        }
+        let text = outcome.as_ref().ok().and_then(Option::as_ref).map_or("", |out| &out.text);
+        let pictures = picture::added(text, &images, &had);
+        let done = Finished {
+            command: input.command.clone(),
+            description: input.description.clone(),
+            result,
+            ok,
+            access: input.access.and(access),
+            seconds: took.as_secs_f64(),
+            last,
+            changes: before.changes(),
+            output: Some(path.to_path_buf()),
+            pictures: pictures.clone(),
+            stopped: stopped.to_vec(),
+        };
+        self.log(Record::Command(done.clone()));
+        self.emit(Event::Finished(done));
+        Ok(outcome?.map(|out| (out, pictures)))
     }
 
     /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.

@@ -122,6 +122,8 @@ pub struct Model {
     pub thinking: Thinking,
     /// Takes system messages inside the conversation.
     pub system_notes: bool,
+    /// Can look at pictures.
+    pub sees: bool,
 }
 
 impl Model {
@@ -178,9 +180,10 @@ impl Usage {
         self.input + self.cache_read + self.cache_write
     }
 
-    /// The percentage of what was sent that came from the cache. `None` before the first request.
-    pub fn hit_rate(&self) -> Option<u64> {
-        (self.cache_read * 100).checked_div(self.sent())
+    /// The percentage of what was sent that came from the cache, to one decimal. It is rounded down: 100 means all of
+    /// it. `None` before the first request.
+    pub fn hit_rate(&self) -> Option<f64> {
+        (self.cache_read * 1000).checked_div(self.sent()).map(|rate| rate as f64 / 10.0)
     }
 
     pub fn add(&mut self, other: &Usage) {

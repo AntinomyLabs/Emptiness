@@ -14,6 +14,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::picture;
 use crate::provider::Thinking;
 
 pub type Raw = Box<RawValue>;
@@ -152,8 +153,9 @@ impl Transcript {
         self.items.push(item);
     }
 
+    /// What the person says, with the pictures that are named in it.
     pub fn push_user(&mut self, text: &str) {
-        let item = message("user", json!([{"type": "text", "text": text}]));
+        let item = from_person(text, &self.path);
         self.since_good.push(item.clone());
         self.items.push(item);
     }
@@ -360,18 +362,10 @@ impl Transcript {
             if index <= first || !item.get().contains("thinking") || role(item) != "assistant" {
                 return true;
             }
-            let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
-            let Some(blocks) = v["content"].as_array_mut() else { return true };
-            let had = blocks.len();
-            blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
-            if blocks.len() == had {
-                return true;
-            }
-            dropped += had - blocks.len();
-            let keep = !blocks.is_empty();
-            emptied += usize::from(!keep && index <= saved);
-            *item = raw(&v);
-            keep
+            let (count, left) = without_thinking(item);
+            dropped += count;
+            emptied += usize::from(!left && index <= saved);
+            left
         });
         self.saved_len -= emptied;
         dropped
@@ -382,13 +376,7 @@ impl Transcript {
     pub fn hand_over(&mut self) {
         self.strip_thinking(0);
         self.items.retain(|m| effort_in(m).is_none());
-        for item in self.items.iter_mut().filter(|i| i.get().contains("\"tool_use\"")) {
-            let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
-            for call in v["content"].as_array_mut().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
-                call.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "type" | "id" | "name" | "input"));
-            }
-            *item = raw(&v);
-        }
+        self.items.iter_mut().for_each(without_extras);
     }
 
     /// Keeps what an edit removed, and says what it was.
@@ -413,6 +401,46 @@ impl Transcript {
         file.write_all(b"\n")?;
         Ok(described)
     }
+}
+
+/// Takes the thinking out of a message. Returns how many blocks that were, and whether anything is left.
+fn without_thinking(item: &mut Raw) -> (usize, bool) {
+    let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
+    let Some(blocks) = v["content"].as_array_mut() else { return (0, true) };
+    let had = blocks.len();
+    blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+    let (gone, left) = (had - blocks.len(), !blocks.is_empty());
+    if gone > 0 {
+        *item = raw(&v);
+    }
+    (gone, left || gone == 0)
+}
+
+/// Takes the fields out of the calls in a message that only one provider knows.
+fn without_extras(item: &mut Raw) {
+    if !item.get().contains("\"tool_use\"") {
+        return;
+    }
+    let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
+    for call in v["content"].as_array_mut().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+        call.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "type" | "id" | "name" | "input"));
+    }
+    *item = raw(&v);
+}
+
+/// The same as [`Transcript::hand_over`], for messages that are only sent once.
+pub fn handed_over(mut items: Vec<Raw>) -> Vec<Raw> {
+    items.retain_mut(|item| effort_in(item).is_none() && (role(item) != "assistant" || without_thinking(item).1));
+    items.iter_mut().for_each(without_extras);
+    items
+}
+
+/// What the person says, with the pictures that are named in it. `path` is the file of the context.
+pub fn from_person(text: &str, path: &Path) -> Raw {
+    let sessions = path.ancestors().nth(2).unwrap_or(path);
+    let mut content = vec![json!({"type": "text", "text": text})];
+    content.extend(picture::blocks(text, sessions));
+    message("user", content.into())
 }
 
 pub fn raw(v: &Value) -> Raw {
@@ -461,7 +489,12 @@ pub fn effort_in(m: &RawValue) -> Option<String> {
 /// The text a person would read in a message: its text blocks.
 pub fn text_of(m: &RawValue) -> String {
     let v: Value = serde_json::from_str(m.get()).unwrap_or_default();
-    match &v["content"] {
+    text_in(&v["content"])
+}
+
+/// The text in the content of a message or of a result.
+pub fn text_in(content: &Value) -> String {
+    match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
@@ -489,13 +522,15 @@ pub fn parts(m: &RawValue) -> Vec<Part> {
                 let input = |name: &str| b["input"][name].as_str().filter(|t| !t.trim().is_empty());
                 ("command", input("description").or(input("command")).unwrap_or_default().to_string())
             }
-            "tool_result" => ("output", field("content").to_string()),
+            "tool_result" => ("output", text_in(&b["content"])),
             "image" => ("image", String::new()),
             // What the model wrote beside an image.
-            _ if blocks.iter().any(|b| b["type"] == "image") => ("image", field("text").to_string()),
+            _ if blocks.iter().any(|b| b["type"] == "image") && picture::named_in(field("text")).is_empty() => {
+                ("image", field("text").to_string())
+            }
             _ if role == "assistant" => ("answer", field("text").to_string()),
             _ if role == "system" || field("text").starts_with("[harness]") => ("harness", field("text").to_string()),
-            _ => (SAID, field("text").rsplit("</environment>").next().unwrap_or_default().to_string()),
+            _ => (SAID, picture::shown(field("text").rsplit("</environment>").next().unwrap_or_default())),
         };
         let (mut size, mut images) = (0, 0);
         weigh_value(b, &mut size, &mut images);
@@ -503,6 +538,11 @@ pub fn parts(m: &RawValue) -> Vec<Part> {
         Part { kind, text, size: size + images * IMAGE_TOKENS * TOKEN_CHARS }
     };
     blocks.iter().map(part).collect()
+}
+
+/// The messages in a file as they are now. None when it cannot be read.
+pub fn read(path: &Path) -> Vec<Raw> {
+    fs::read(path).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_default()
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<Raw>, String> {

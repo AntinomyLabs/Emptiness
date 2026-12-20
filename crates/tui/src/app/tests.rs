@@ -1,15 +1,16 @@
-use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use emptiness_core::changes::{Change, Kind};
 use emptiness_core::{Access, Finished, Miss, Question, Record};
 
 use super::question::TYPING_GUARD;
 use super::*;
 use crate::commands::COMMANDS;
+use crate::graphics::Graphics;
 use crate::menu::Item;
 use crate::theme::Theme;
 use emptiness_core::provider::Usage;
 use emptiness_core::transcript::Edit;
-use emptiness_core::{Accounts, Mode, Model, Sandbox, Session};
+use emptiness_core::{Accounts, Mode, Model, Sandbox, Session, picture};
 
 struct Rig {
     app: App<Vec<u8>>,
@@ -42,6 +43,10 @@ impl Rig {
     fn press(&mut self, code: KeyCode) -> Option<Action> {
         self.app.handle_terminal(Terminal::Key(code.into())).unwrap()
     }
+    /// Key by key. `write` pastes it.
+    fn enter(&mut self, text: &str) {
+        text.chars().for_each(|c| drop(self.press(KeyCode::Char(c))));
+    }
     fn write(&mut self, text: &str) {
         self.app.handle_terminal(Terminal::Paste(text.into())).unwrap();
     }
@@ -62,6 +67,56 @@ fn finished(ok: bool) -> Finished {
         seconds: 1.234,
         ..Finished::default()
     }
+}
+
+#[test]
+fn the_mouse_scrolls_marks_and_clicks() {
+    use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind as Mouse};
+    let mut r = rig("mouse", 14, 60);
+    r.app.notice("before", "It stays in the terminal.");
+    r.draw();
+    r.app.screen.clear().unwrap();
+    r.app.take_mouse();
+    r.app.begin_turn("run the tests");
+    for _ in 0..4 {
+        r.command(true, &["12 passed"]);
+    }
+    r.app.handle_event(Event::Text("All green.".into()));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    assert!(r.term.screen().alternate_screen());
+    assert!(shown[13].contains("WORKSPACE") && !shown.join("\n").contains("YOU"));
+    let mouse = |r: &mut Rig, kind, row, column| {
+        let event = MouseEvent { kind, row, column, modifiers: KeyModifiers::NONE };
+        r.app.handle_terminal(Terminal::Mouse(event)).unwrap();
+    };
+
+    let answer = shown.iter().position(|l| l == "All green.").unwrap() as u16;
+    mouse(&mut r, Mouse::Down(Left), answer, 0);
+    mouse(&mut r, Mouse::Drag(Left), answer, 30);
+    mouse(&mut r, Mouse::Up(Left), answer, 30);
+    assert_eq!(r.app.marked.take().as_deref(), Some("All green."));
+    r.app.say_copied("All green.", Ok(()));
+    assert_eq!(r.shown()[13], "  Copied 10 characters");
+
+    for _ in 0..5 {
+        mouse(&mut r, Mouse::ScrollUp, 3, 3);
+    }
+    assert!(r.shown().iter().any(|l| l.starts_with("■ YOU")));
+    let command = r.shown().iter().position(|l| l.contains("cargo test")).unwrap() as u16;
+    mouse(&mut r, Mouse::Down(Left), command, 5);
+    mouse(&mut r, Mouse::Up(Left), command, 5);
+    assert!(!r.app.unfolded.commands, "that line names no key");
+    r.write("x");
+    r.press(KeyCode::Backspace);
+    assert!(r.shown()[12].starts_with("› Describe"), "a key goes back to the input");
+
+    r.app.give_mouse_back().unwrap();
+    let shown = r.shown();
+    assert!(!r.term.screen().alternate_screen());
+    assert!(shown.iter().any(|l| l == "All green.") && shown[13].contains("WORKSPACE"));
+    r.term.screen_mut().set_scrollback(1000);
+    assert!(r.term.screen().contents().contains("It stays in the terminal."));
 }
 
 #[test]
@@ -358,7 +413,7 @@ fn an_idle_screen_is_not_drawn() {
         window: 1_000_000,
         cost: 1.0,
         usage: Usage::default(),
-        last: Usage { input: 1_000, cache_read: 460_000, cache_write: 39_000, output: 100 },
+        last: Usage { input: 1_000, cache_read: 462_300, cache_write: 36_700, output: 100 },
         refreshes: 0,
         refresh_cost: 0.0,
     }));
@@ -368,7 +423,7 @@ fn an_idle_screen_is_not_drawn() {
         frames += 1;
     }
     assert!((3..40).contains(&frames), "{frames}");
-    assert!(r.shown().last().unwrap().ends_with("500K / 1M   CACHE 92%   $1.00"));
+    assert!(r.shown().last().unwrap().ends_with("500K / 1M   CACHE 92.4%   $1.00"));
 }
 
 #[test]
@@ -697,9 +752,212 @@ fn what_commands_may_do_is_not_cut_off_in_a_narrow_window() {
         r.shown().pop().unwrap()
     };
     sandbox.network = true;
-    assert_eq!(last(&sandbox), "  DEEPSEEK-FLA…   WORKSPACE + NETWORK  120.2K   CACHE 95%   $0.10");
+    assert_eq!(last(&sandbox), "  DEEPSEEK-F…   WORKSPACE + NETWORK  120.2K   CACHE 95.0%   $0.10");
     sandbox.outside.push("/Applications/Google Chrome".into());
-    assert_eq!(last(&sandbox), "  WORKSPACE + NETWORK + GOOGLE CHROME  120.2K   CACHE 95%   $0.10");
+    assert_eq!(last(&sandbox), "  WORKSPACE + NETWORK + GOOGLE CHROME         CACHE 95.0%   $0.10");
     sandbox.mode = Mode::Yolo;
-    assert_eq!(last(&sandbox), "  DEEPSEEK-FLASH / HIGH    YOLO   120.2K / 1M   CACHE 95%   $0.10");
+    assert_eq!(last(&sandbox), "  DEEPSEEK-FLASH / HIGH    YOLO      120.2K   CACHE 95.0%   $0.10");
+}
+
+#[test]
+fn a_long_paste_is_folded_and_sent_whole() {
+    let mut r = rig("fold", 30, 60);
+    let long: String = (1..=120).map(|n| format!("line {n}\n")).collect();
+    r.write("look: ");
+    r.write(&long);
+    r.write("why?");
+    assert!(r.shown().contains(&"› look: [Pasted 120 lines]why?".to_string()), "{:#?}", r.shown());
+    // It is one character for the keys.
+    (0..5).for_each(|_| drop(r.press(KeyCode::Left)));
+    r.press(KeyCode::Delete);
+    assert!(r.shown().contains(&"› look: why?".to_string()));
+    r.write(&long);
+    let whole = format!("look: {long}why?");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Send(whole.clone())));
+
+    r.app.begin_turn(&whole);
+    let shown = r.shown();
+    assert!(shown.iter().any(|l| l.contains("+101 LINES") && l.contains("(CTRL+O) SHOW")), "{shown:#?}");
+    assert!(shown.contains(&"  line 20".to_string()) && !shown.contains(&"  line 21".to_string()));
+    r.write(&"x".repeat(1500));
+    assert!(r.shown().contains(&"› [Pasted 1500 characters]".to_string()));
+    r.app.input.clear();
+    r.write("two\nlines");
+    assert_eq!(r.app.input.text(), "two\nlines", "a short one stays to be read");
+}
+
+#[test]
+fn a_picture_that_is_dropped_goes_with_the_message() {
+    let mut r = rig("drop", 30, 60);
+    let file = r.app.cwd.join("my shot.png");
+    let draw = || image::RgbImage::from_pixel(30, 20, image::Rgb([200, 0, 0])).save(&file).unwrap();
+    draw();
+    r.write("what is ");
+    r.write(&format!("{} ", file.display().to_string().replace(' ', "\\ ")));
+    r.write("?");
+    assert!(r.shown().contains(&"› what is [Image 1]?".to_string()), "{:#?}", r.shown());
+    let kept = r.app.images.join("1.png");
+    let said = format!("what is [image {}]?", kept.display());
+    assert!(kept.is_file() && r.app.draft() == said);
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Send(said.clone())));
+    r.app.begin_turn(&said);
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l.starts_with("  [Image 1]  ")).unwrap_or_else(|| panic!("{shown:#?}"));
+    assert_eq!((shown[at - 1].as_str(), shown[at + 1].as_str()), ("  what is [Image 1]?", "  ▀▀"), "{shown:#?}");
+    // Back from the history it is one character again.
+    r.press(KeyCode::Up);
+    r.press(KeyCode::Backspace);
+    r.press(KeyCode::Backspace);
+    assert_eq!(r.app.draft(), "what is ");
+
+    // Not every file with such a name is one, and not every model can see.
+    std::fs::write(&file, "text").unwrap();
+    r.write(&format!("'{}'", file.display()));
+    assert!(r.shown().last().unwrap().contains("no PNG"));
+    assert_eq!(r.app.draft(), format!("what is '{}'", file.display()), "its path may still be of use");
+    r.app.input.clear();
+    r.enter("!open ");
+    draw();
+    r.write(&format!("'{}'", file.display()));
+    assert_eq!(r.app.draft(), format!("!open '{}'", file.display()), "a command needs the path");
+    r.app.input.clear();
+    r.app.model = "deepseek-v4-pro".into();
+    r.write(&format!("'{}'", file.display()));
+    assert!(r.shown().last().unwrap().contains("cannot see images"), "{:#?}", r.shown());
+}
+
+#[test]
+fn a_text_is_put_aside_and_comes_back() {
+    let mut r = rig("aside", 30, 60);
+    let ctrl = |c| Terminal::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    r.write("half a thought");
+    r.app.handle_terminal(ctrl('s')).unwrap();
+    assert!(r.app.input.is_empty() && r.shown().last().unwrap().contains("Put aside"));
+    r.write("first this");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Send("first this".into())));
+    assert_eq!(r.app.draft(), "half a thought");
+    r.app.handle_terminal(ctrl('s')).unwrap();
+    assert!(r.app.input.is_empty());
+    r.app.handle_terminal(ctrl('s')).unwrap();
+    assert_eq!(r.app.draft(), "half a thought");
+}
+
+#[test]
+fn the_person_runs_a_command_themself() {
+    let mut r = rig("run", 30, 60);
+    r.enter("! cargo test");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Run("cargo test".into())));
+    r.app.begin_command("cargo test");
+    r.command(true, &["41 passed"]);
+    r.app.end_turn(End::Done);
+    assert!(r.shown().contains(&"  41 passed".to_string()));
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.draft(), "!cargo test");
+    r.app.begin_turn("go");
+    assert!(r.press(KeyCode::Enter).is_none() && r.shown().last().unwrap().contains("when it is done"));
+    r.app.input.clear();
+    r.write("!");
+    assert!(r.press(KeyCode::Enter).is_none() && r.app.inbox.lock().unwrap().len() == 1, "only a message");
+    r.app.inbox.lock().unwrap().clear();
+    r.app.end_turn(End::Done);
+
+    // What was pasted is to be read, not run, also when it comes back from the history.
+    for text in ["!function(e){}", &"!x\n".repeat(40)] {
+        r.write(text);
+        let sent = Some(Action::Send(format!(" {text}")));
+        assert_eq!(r.press(KeyCode::Enter), sent);
+        r.press(KeyCode::Up);
+        assert_eq!(r.press(KeyCode::Enter), sent);
+    }
+    r.enter("![build](a.svg)");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Send("![build](a.svg)".into())));
+}
+
+#[test]
+fn something_is_asked_on_the_side_while_it_works() {
+    let mut r = rig("btw", 30, 60);
+    r.app.begin_turn("go");
+    r.write("/btw");
+    r.press(KeyCode::Esc);
+    assert!(r.press(KeyCode::Enter).is_none() && r.app.draft() == "/btw ");
+    r.write("which file?");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/btw", "which file?".into())));
+    r.app.asked.push("which file?".into());
+    r.app.handle_event(Event::Text("The answer is being ".into()));
+    assert!(r.shown().contains(&"↳ ASKING  which file?".to_string()), "{:#?}", r.shown());
+    r.app.answer_aside(Answer { question: "which file?".into(), text: Ok("In `parse.rs`.".into()), cost: 0.25 });
+    r.app.handle_event(Event::Text("written.".into()));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    let at = |text: &str| shown.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
+    assert!(at("The answer is being written.") < at("○ BY THE WAY  which file?"), "it waits for the text");
+    assert!(at("○ BY THE WAY") < at("In parse.rs."));
+    assert!(!shown.join("").contains("ASKING") && shown.last().unwrap().contains("$0.25"));
+}
+
+#[test]
+fn the_title_says_whether_the_person_is_needed() {
+    let mut r = rig("title", 30, 60);
+    let folder = r.app.cwd.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(r.app.title(), format!("○ {folder}"));
+    r.app.begin_turn("go");
+    assert_eq!(r.app.title(), format!("● {folder}"));
+    r.app.end_turn(End::Done);
+    assert_eq!(r.app.title(), format!("○ {folder}"));
+}
+
+#[test]
+fn images_are_shown_where_they_belong() {
+    let mut r = rig("images", 40, 60);
+    let file = r.app.cwd.join("my chart.png");
+    image::RgbImage::from_pixel(320, 160, image::Rgb([0, 200, 0])).save(&file).unwrap();
+    // One the model looks at.
+    r.app.begin_turn("draw it");
+    r.app.handle_event(Event::Finished(Finished { pictures: vec![file.clone()], ..finished(true) }));
+    let points = "  ".to_string() + &"▀".repeat(20);
+    let count = |shown: &[String]| shown.iter().filter(|l| **l == points).count();
+    let shown = r.shown();
+    assert_eq!(count(&shown), 5, "{shown:#?}");
+    // One it shows. Until the line is complete there is only its text.
+    r.app.handle_event(Event::Text("Here:\n\n![the chart](my%20chart.png)".into()));
+    assert_eq!(count(&r.shown()), 5);
+    r.app.handle_event(Event::Text("\n\nand ![nothing](https://example.com/a.png), ![gone](gone.png)".into()));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    assert_eq!(count(&shown), 10, "{shown:#?}");
+    let at = |text: &str| shown.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
+    assert!(at("the chart (my%20chart.png)") < at("and nothing (https://example.com/a.png), gone (gone.png)"));
+
+    // Where the terminal can show it, it goes over the points, and everything else stays where it was.
+    let before = r.shown();
+    for graphics in [Graphics::Inline, Graphics::Kitty] {
+        r.app.screen.graphics = Some(graphics);
+        r.app.handle_terminal(Terminal::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL))).unwrap();
+        r.app.hint = None;
+        assert_eq!(r.shown(), before, "{graphics:?}");
+    }
+    // Printed again, it is not there twice.
+    let key = |c| Terminal::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    let sent = |app: &mut App<Vec<u8>>, key: Terminal| {
+        app.handle_terminal(key).unwrap();
+        app.draw().unwrap();
+        let out = String::from_utf8(std::mem::take(&mut app.screen.out)).unwrap();
+        (out.matches("a=T,").count(), out.matches("a=d,").count())
+    };
+    assert_eq!(sent(&mut r.app, key('o')), (2, 2));
+
+    // In the window of the mouse it moves with the text, and is in points when only a part is in sight.
+    r.app.take_mouse();
+    r.app.begin_turn(&format!("look {}", picture::name(&file)));
+    r.app.end_turn(End::Done);
+    let wheel = |kind| Terminal::Mouse(MouseEvent { kind, column: 1, row: 1, modifiers: KeyModifiers::NONE });
+    assert_eq!(sent(&mut r.app, key('e')), (1, 0));
+    assert_eq!(sent(&mut r.app, key('e')), (0, 0));
+    r.app.print((0..60).map(|n| Line::of(format!("{n}"), Ink::Full)));
+    assert_eq!(sent(&mut r.app, key('e')), (0, 1), "it is out of sight");
+    for _ in 0..40 {
+        r.app.handle_terminal(wheel(MouseEventKind::ScrollUp)).unwrap();
+    }
+    assert_eq!(sent(&mut r.app, wheel(MouseEventKind::ScrollUp)), (1, 0));
+    assert_eq!(sent(&mut r.app, wheel(MouseEventKind::ScrollDown)), (1, 1));
 }

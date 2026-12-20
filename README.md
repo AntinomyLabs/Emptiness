@@ -64,6 +64,8 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
+| `/btw QUESTION` | Ask something on the side, also while the agent works. It knows the conversation, and nothing of it stays in the context |
+| `/mouse` | Take the mouse from the terminal: what you mark is copied, the wheel scrolls; remembered for next time |
 | `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
 | `/jobs` | Show what commands left running, such as a server, and end it |
 | `/workspace` | Show, add or remove writable folders |
@@ -76,6 +78,9 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Enter | Send. While the agent works, the message waits for the current command; Up takes it back |
 | Shift+Enter, Ctrl+J | New line |
 | `@` | Find a file by part of its name |
+| `!` | At the beginning: run the rest as a command yourself, outside the sandbox, unless it was pasted. The model reads what it printed with your next message |
+| Ctrl+V | Add the image in the clipboard; or drop an image file on the window |
+| Ctrl+S | Put the text aside to send something else first, or bring it back |
 | Up, Down | Earlier messages, also from previous sessions |
 | Ctrl+R | Search earlier messages |
 | Ctrl+G | Write the message in your editor |
@@ -91,7 +96,9 @@ The model can ask for several commands at once. They run one after another, so t
 
 Every change to a file counts, whether a command named the file or not. A file that changed since then is left alone, and the model is told. What you change yourself while a turn runs counts as part of it; `/redo` brings it back. Other effects of commands stay, on a database or a server for example. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies, of files and of the context, are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
 
-When the agent finishes or has a question while you are in another window, the terminal notifies you.
+A long text that you paste is shown as `[Pasted 120 lines]` and sent whole.
+
+When the agent finishes or has a question while you are in another window, the terminal notifies you. The title of the tab says how it stands: `●` while it works, `?` when it has a question, `○` when it is your turn.
 
 <details>
 <summary>Environment variables</summary>
@@ -144,6 +151,14 @@ Good to know:
 ## Editing files
 
 There is no tool for it: the model writes files with `bash`. For changes to a part of a file its commands find a small program, `edit`, that replaces lines only if they are in the file exactly once. Otherwise it changes nothing, says what is there instead, and fails, so that a mistake does not go unnoticed.
+
+## Images
+
+Images are shown where they come up: those you add, those the model looks at, and those it has for you, such as a chart it drew. kitty, Ghostty, WezTerm, iTerm2 and the terminal of VS Code show them as they are. Others show them in coarse coloured points, and so does tmux.
+
+There is no tool for images either. To look at one, the model runs a small program, `look`, and the image comes to it with the output of the command. To show you one, it names the file in its answer, in Markdown.
+
+Large images are made smaller, to 2000 pixels at most. When there are too many for one request, the oldest are no longer sent, and the model is told where they are. `deepseek-v4-pro` cannot see images; the other models can.
 
 ## Context
 
@@ -208,7 +223,8 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |
-| [`edit.rs`](crates/core/src/edit.rs) | The program commands edit files with |
+| [`edit.rs`](crates/core/src/edit.rs), [`look.rs`](crates/core/src/look.rs) | The programs with which commands edit files and show images to the model |
+| [`picture.rs`](crates/core/src/picture.rs) | Images, in a form that belongs to no provider |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
 | [`variables.rs`](crates/core/src/variables.rs) | Keeping sign-ins in environment variables from commands |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
@@ -216,7 +232,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
 | [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
 
-To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it.
+To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
 
 ## License
 

@@ -5,9 +5,11 @@ mod diff;
 mod editor;
 mod files;
 mod format;
+mod graphics;
 mod headless;
 mod highlight;
 mod host;
+mod images;
 mod input;
 mod interactive;
 mod line;
@@ -18,12 +20,13 @@ mod options;
 mod screen;
 mod settings;
 mod theme;
+mod thumbnail;
 mod ui;
+mod window;
 
-use std::path::Path;
 use std::process::ExitCode;
 
-use emptiness_core::{bash, edit, variables};
+use emptiness_core::{bash, helpers, variables};
 use tokio::signal::unix::{SignalKind, signal};
 
 use headless::headless;
@@ -32,8 +35,8 @@ use interactive::interactive;
 
 fn main() -> ExitCode {
     let mut args = std::env::args();
-    if args.next().is_some_and(|name| Path::new(&name).ends_with(edit::NAME)) {
-        return edit_file(&args.collect::<Vec<_>>());
+    if let Some(run) = args.next().and_then(|name| helpers::called(&name)) {
+        return help(run(&args.collect::<Vec<_>>()));
     }
     // SAFETY: there is no other thread yet.
     unsafe { variables::hide_sign_ins() };
@@ -57,9 +60,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// What this program does under its other name, for a command of the model.
-fn edit_file(args: &[String]) -> ExitCode {
-    match edit::run(args) {
+/// What this program has done under another name, for a command of the model.
+fn help(outcome: Result<String, String>) -> ExitCode {
+    match outcome {
         Ok(done) => {
             println!("{done}");
             ExitCode::SUCCESS

@@ -1,7 +1,10 @@
 //! The part of the screen that changes: the work under way, the input, and the line below it.
 
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use emptiness_core::picture;
 
 use super::entry::Entry;
 use super::keys::KEYS;
@@ -9,8 +12,9 @@ use super::suggest::Suggest;
 use super::{App, Block, MAX_LIST_ROWS, Opening};
 use crate::format::{dollars, help, indent, short};
 use crate::input::INDENT;
-use crate::line::{Ink, Line};
+use crate::line::{Ink, Line, Picture};
 use crate::opening::{STILL, circle};
+use crate::thumbnail::{Place, Thumbnail};
 
 /// How long the circle moves after the last key.
 const ANIMATE_FOR: Duration = Duration::from_secs(120);
@@ -40,12 +44,13 @@ impl<W: Write> App<W> {
             }
         }
         let mut done = Vec::new();
-        for entry in self.pending.drain(..) {
+        for entry in std::mem::take(&mut self.pending) {
             if matches!(entry, Entry::Turn) {
                 self.printed.clear();
                 self.printed_rows = 0;
+                self.screen.settle();
             }
-            let lines = entry.lines(self.unfolded, self.width);
+            let lines = self.with_images(entry.lines(self.unfolded, self.width));
             self.printed_rows += lines.len();
             done.extend(lines);
             self.printed.push(entry);
@@ -62,6 +67,29 @@ impl<W: Write> App<W> {
         self.screen.draw(&done, lines, (row, column))?;
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
+    }
+
+    /// Puts the images in their places.
+    fn with_images(&self, lines: Vec<Line>) -> Vec<Line> {
+        let rows = |line: Line| match line.picture() {
+            Some(Picture::In(file)) => self.image(file).map(Thumbnail::lines).unwrap_or_default(),
+            _ => vec![line],
+        };
+        lines.into_iter().flat_map(rows).collect()
+    }
+
+    /// The image in a file that the model or the person named. Nothing is fetched from anywhere.
+    fn image(&self, named: &Path) -> Option<Thumbnail> {
+        let name = named.to_str()?.trim_start_matches("file://").replace("%20", " ");
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let file = match (name.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => self.cwd.join(&name),
+        };
+        let size = crossterm::terminal::window_size().ok().filter(|s| s.columns > 0 && s.rows > 0);
+        let character = size.map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
+        let (ground, sharp) = (self.screen.theme.ground(), self.screen.graphics.is_some());
+        Thumbnail::of(&file, &Place { columns: self.width, rows: self.height, character, ground, sharp })
     }
 
     /// Brings the line that shows the context closer to where it belongs.
@@ -82,6 +110,7 @@ impl<W: Write> App<W> {
         if let Some((stream, _)) = &self.stream {
             // The end of the text stays in sight.
             let mut text = stream.tail(self.width);
+            text.retain(|line| line.picture().is_none());
             text.drain(..text.len().saturating_sub(room.saturating_sub(lines.len())));
             text.append(&mut lines);
             lines = text;
@@ -112,7 +141,7 @@ impl<W: Write> App<W> {
             _ => {
                 let placeholder = match self.work {
                     Some(_) => "Add a message while it works",
-                    None => "Describe a task   / commands   @ files   ? keys",
+                    None => "Describe a task   / commands   @ files   ! run   ? keys",
                 };
                 self.input.view(self.width, placeholder)
             }
@@ -176,8 +205,12 @@ impl<W: Write> App<W> {
         }
         // In a narrow window the rest gives way: what commands may do is always there to read.
         let room = |right: &Line| self.width.saturating_sub(INDENT + reach.width() + right.width() + 5);
-        let full = self.usage(true);
-        let right = if model.width() <= room(&full) { full } else { self.usage(false) };
+        let size = Line::of(short(self.meter.context), Ink::Mute);
+        let full = self.usage(size.clone().with(format!(" / {}", short(self.meter.window)), Ink::Dim));
+        let right = if model.width() <= room(&full) { full } else { self.usage(size) };
+        let fits = INDENT + reach.width() + right.width() + 2 <= self.width;
+        // The line above the input shows the size too.
+        let right = if fits { right } else { self.usage(Line::new()) };
         let mut left = indent();
         if room(&right) > 5 {
             left.append(model.cut(room(&right)).with("   ", Ink::Dim));
@@ -186,17 +219,18 @@ impl<W: Write> App<W> {
         vec![left.and_right(right, self.width)]
     }
 
-    /// The size of the context, how much of the last request came from the cache, and the cost.
-    fn usage(&self, with_window: bool) -> Line {
-        let m = &self.meter;
-        let mut line = Line::of(short(m.context), Ink::Mute);
-        if with_window {
-            line = line.with(format!(" / {}", short(m.window)), Ink::Dim);
+    /// The `size` of the context, how much of the last request came from the cache, and the cost.
+    fn usage(&self, size: Line) -> Line {
+        let rate = self.meter.last.hit_rate();
+        let cache = rate.map(|rate| Line::of("CACHE ", Ink::Dim).with(format!("{rate:.1}%"), Ink::Mute));
+        let mut line = size;
+        for part in cache.into_iter().chain([Line::of(dollars(self.meter.cost), Ink::Mute)]) {
+            if line.width() > 0 {
+                line.push("   ", Ink::Dim.into());
+            }
+            line.append(part);
         }
-        if let Some(rate) = m.last.hit_rate() {
-            line = line.with("   CACHE ", Ink::Dim).with(format!("{rate}%"), Ink::Mute);
-        }
-        line.with(format!("   {}", dollars(m.cost)), Ink::Mute)
+        line
     }
 
     /// The question, or the work under way and the messages that wait for it.
@@ -204,8 +238,16 @@ impl<W: Write> App<W> {
         if let Some(asked) = &self.question {
             return asked.lines(self.width, if self.work.is_some() { "esc stop" } else { "esc cancel" });
         }
-        let Some(work) = &self.work else { return Vec::new() };
         let mut lines = Vec::new();
+        let asked = self
+            .asked
+            .iter()
+            .map(|q| Line::of("↳ ASKING  ", Ink::Dim).with(picture::shown(q), Ink::Mute).cut(self.width));
+        let Some(work) = &self.work else {
+            lines.extend((!self.asked.is_empty()).then(Line::new));
+            lines.extend(asked);
+            return lines;
+        };
         // Commands stand close together.
         let joined = work.running.is_some() && self.last_block == Block::Command;
         if !joined && (self.stream.is_some() || self.last_block != Block::Nothing) {
@@ -213,10 +255,11 @@ impl<W: Write> App<W> {
         }
         lines.extend(work.lines(self.unfolded, self.width));
         for text in self.inbox.lock().unwrap().iter() {
-            let first = text.lines().next().unwrap_or_default();
-            let next = Line::of("↳ NEXT  ", Ink::Dim).with(first, Ink::Mute);
+            let text = picture::shown(text);
+            let next = Line::of("↳ NEXT  ", Ink::Dim).with(text.lines().next().unwrap_or_default(), Ink::Mute);
             lines.push(next.and_right(Line::of("(↑) EDIT", Ink::Dim), self.width));
         }
+        lines.extend(asked);
         lines
     }
 }

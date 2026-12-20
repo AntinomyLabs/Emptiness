@@ -5,7 +5,7 @@ use anthropic::ClientBuilder;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
-use super::messages::{Body, Connection, parse};
+use super::messages::{Body, Connection, Pictures, parse};
 use super::{BoxFuture, Delta, Failure, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
@@ -35,12 +35,21 @@ const DEEPSEEK: Model = Model {
     thinking: Thinking::Plain,
     // There a system message would take the place of the prompt.
     system_notes: false,
+    sees: true,
 };
 
 /// The prices are those outside the peak hours. Writing to the cache costs nothing extra.
 pub const MODELS: [Model; 2] = [
     Model { id: "deepseek-flash", input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0.15, ..DEEPSEEK },
-    Model { id: "deepseek-v4-pro", input: 0.66, output: 1.98, cache_read: 0.022, cache_write: 0.66, ..DEEPSEEK },
+    Model {
+        id: "deepseek-v4-pro",
+        input: 0.66,
+        output: 1.98,
+        cache_read: 0.022,
+        cache_write: 0.66,
+        sees: false,
+        ..DEEPSEEK
+    },
 ];
 
 /// One under the name that a gateway has for it, such as `deepseek/deepseek-v4.1-flash-1214`. The gateway is the server
@@ -119,22 +128,29 @@ fn body<'a>(request: &Request<'a>) -> Body<'a, Conversation<'a>> {
         thinking: json!({"type": "enabled"}),
         output_config: json!({"effort": request.effort}),
         cache_control: None, // it caches by itself, for hours
-        messages: Conversation(request.items),
+        messages: Conversation { items: request.items, pictures: Pictures::of(request.items, request.model.sees) },
     }
 }
 
 /// The conversation as it goes out: no system messages, never two messages of one side in a row, and thoughts in every
 /// reply, because a reply without any is refused. Those that came from somewhere else get empty ones.
-struct Conversation<'a>(&'a [Raw]);
+struct Conversation<'a> {
+    items: &'a [Raw],
+    /// For a model that sees none, this service has words of its own, which would not say where the image is.
+    pictures: Pictures,
+}
 
 impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let is_reply = |item: &Raw| role(item) == "assistant";
         let mut seq = s.serialize_seq(None)?;
-        for turn in self.0.chunk_by(|a, b| is_reply(a) == is_reply(b)) {
+        for turn in self.items.chunk_by(|a, b| is_reply(a) == is_reply(b)) {
             match turn {
-                [item] if has_thoughts(item) || role(item) == "user" => seq.serialize_element(item)?,
-                _ => seq.serialize_element(&joined(turn, is_reply(&turn[0])))?,
+                [item] if has_thoughts(item) || role(item) == "user" => match self.pictures.put_in(item) {
+                    Some(v) => seq.serialize_element(&v)?,
+                    None => seq.serialize_element(item)?,
+                },
+                _ => seq.serialize_element(&joined(turn, is_reply(&turn[0]), &self.pictures))?,
             }
         }
         seq.end()
@@ -146,13 +162,13 @@ fn has_thoughts(item: &Raw) -> bool {
     item.get().contains("\"thinking\"")
 }
 
-fn joined(turn: &[Raw], is_reply: bool) -> Value {
+fn joined(turn: &[Raw], is_reply: bool, pictures: &Pictures) -> Value {
     let mut blocks = Vec::new();
     if is_reply && !turn.iter().any(has_thoughts) {
         blocks.push(json!({"type": "thinking", "thinking": "", "signature": ""}));
     }
     for item in turn {
-        match parse(item)["content"].take() {
+        match pictures.put_in(item).unwrap_or_else(|| parse(item))["content"].take() {
             Value::Array(content) => blocks.extend(content),
             text => blocks.push(json!({"type": "text", "text": text})),
         }
@@ -175,7 +191,7 @@ mod tests {
             message("user", "and?".into()),
             message("assistant", json!([thought])),
         ];
-        let v = serde_json::to_value(Conversation(&items)).unwrap();
+        let v = serde_json::to_value(Conversation { items: &items, pictures: Pictures::of(&items, true) }).unwrap();
         let roles: Vec<&str> = v.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
         assert_eq!(v[0]["content"][0]["type"], "tool_result", "results come before any text");

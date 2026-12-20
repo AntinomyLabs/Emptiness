@@ -3,6 +3,7 @@
 mod draw;
 mod entry;
 mod keys;
+mod mouse;
 mod picker;
 mod print;
 mod question;
@@ -15,7 +16,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use emptiness_core::{Agent, Cancel, End, Event, Inbox, Job, Meter, Mode, Sandbox};
+use emptiness_core::{Agent, Answer, Cancel, End, Event, Inbox, Job, Meter, Mode, Sandbox};
 
 use crate::files::Files;
 use crate::format::{indented, program_name, seconds};
@@ -35,13 +36,15 @@ pub use keys::KEYS;
 pub use picker::OnPick;
 
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 17;
+const MAX_LIST_ROWS: usize = 19;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Send(String),
     /// A command and what follows it.
     Command(&'static str, String),
+    /// Run this in the shell, as the person.
+    Run(String),
     /// Write the message in an editor.
     Compose,
     Suspend,
@@ -79,6 +82,8 @@ pub struct App<W: Write> {
     printed: Vec<Entry>,
     printed_rows: usize,
     pub unfolded: Unfolded,
+    /// What was marked with the mouse and is to be copied.
+    pub marked: Option<String>,
     /// How long the model thought since the last answer.
     thought_for: Option<Duration>,
     last_block: Block,
@@ -97,6 +102,11 @@ pub struct App<W: Write> {
     /// Whether the keys are explained under the input.
     show_keys: bool,
     input: Input,
+    /// Where the pictures of this session are kept.
+    images: PathBuf,
+    /// Questions on the side: those still open, and the answers that wait for a text to be complete.
+    pub asked: Vec<String>,
+    answers: Vec<Answer>,
     /// The text being written, and whether it is only an update between commands.
     stream: Option<(Stream, bool)>,
     work: Option<Work>,
@@ -128,6 +138,7 @@ impl<W: Write> App<W> {
             printed: Vec::new(),
             printed_rows: 0,
             unfolded: Unfolded::default(),
+            marked: None,
             thought_for: None,
             last_block: Block::Nothing,
             opening: None,
@@ -143,6 +154,9 @@ impl<W: Write> App<W> {
             cwd: agent.cwd().to_path_buf(),
             show_keys: false,
             input: Input::default(),
+            images: images(agent),
+            asked: Vec::new(),
+            answers: Vec::new(),
             stream: None,
             work: None,
             drawn_context: meter.context as f64,
@@ -167,6 +181,7 @@ impl<W: Write> App<W> {
         (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
         (self.reach, self.dirty) = (reach(&agent.sandbox), true);
         self.files.git = agent.sandbox.program("git");
+        self.images = images(agent);
         self.jobs = agent.jobs_seen().to_vec();
     }
 
@@ -175,8 +190,8 @@ impl<W: Write> App<W> {
         self.input.recall(file);
     }
 
-    pub fn draft(&self) -> &str {
-        self.input.text()
+    pub fn draft(&self) -> String {
+        self.input.whole()
     }
 
     /// Puts something in the input to be continued.
@@ -214,6 +229,37 @@ impl<W: Write> App<W> {
         self.work = Some(Work::new());
     }
 
+    /// The person runs a command themself.
+    pub fn begin_command(&mut self, command: &str) {
+        self.input.keep(&format!("!{command}"));
+        self.begin_message();
+        self.work = Some(Work::new());
+    }
+
+    /// The answer to a question on the side. It does not break into a text that is being written.
+    pub fn answer_aside(&mut self, answer: Answer) {
+        if let Some(i) = self.asked.iter().position(|q| *q == answer.question) {
+            self.asked.remove(i);
+        }
+        (self.meter.cost, self.dirty) = (self.meter.cost + answer.cost, true);
+        match self.stream {
+            Some(_) => self.answers.push(answer),
+            None => self.print_aside(&answer),
+        }
+    }
+
+    /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.
+    pub fn title(&self) -> String {
+        let state = match (&self.question, &self.work) {
+            (Some(_), _) => '?',
+            (_, Some(_)) => '●',
+            _ => '○',
+        };
+        let folder = self.cwd.file_name().unwrap_or(self.cwd.as_os_str()).to_string_lossy();
+        let name: String = folder.chars().filter(|c| !c.is_control()).collect();
+        format!("{state} {name}")
+    }
+
     pub fn end_turn(&mut self, end: End) {
         self.end_stream();
         self.end_thought(Block::Other);
@@ -233,7 +279,7 @@ impl<W: Write> App<W> {
         if !waiting.is_empty() {
             let mut text = waiting.join("\n");
             if !self.input.is_empty() {
-                text = format!("{text}\n{}", self.input.text());
+                text = format!("{text}\n{}", self.input.whole());
             }
             self.input.set(&text);
         }
@@ -307,6 +353,10 @@ impl<W: Write> App<W> {
             Event::Jobs(jobs) => self.jobs = jobs,
         }
     }
+}
+
+fn images(agent: &Agent) -> PathBuf {
+    agent.transcript().path().with_file_name("images")
 }
 
 /// What commands may do, for the person to see at any time: the further they reach, the louder.

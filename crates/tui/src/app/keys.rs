@@ -2,21 +2,28 @@
 
 use std::collections::HashSet;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use emptiness_core::{Model, picture};
 
 use super::picker::OnPick;
 use super::suggest::Suggest;
 use super::{Action, App, PressAgain, Unfolded};
 use crate::commands::{ALIASES, COMMANDS};
+use crate::images;
 use crate::menu::Item;
 
-pub const KEYS: [(&str, &str); 13] = [
+pub const KEYS: [(&str, &str); 16] = [
     ("enter", "send; while it works, send when the command is done"),
     ("shift+enter", "new line (alt+enter and ctrl+j too)"),
     ("/", "commands"),
     ("@", "find a file"),
+    ("!", "run a command yourself; the model reads what it prints"),
+    ("ctrl+v", "add the image in the clipboard; or drop a file here"),
+    ("ctrl+s", "put the text aside, or bring it back"),
     ("up, down", "earlier messages"),
     ("ctrl+r", "search earlier messages"),
     ("ctrl+g", "write in your editor"),
@@ -42,20 +49,24 @@ impl<W: Write> App<W> {
                     self.filter_picker(|typed| typed.extend(text.chars().filter(|c| !c.is_control())));
                 } else {
                     self.show_keys = false;
-                    self.input.insert(&text);
+                    self.paste(&text);
                 }
             }
             Terminal::Resize(width, height) => {
                 (self.width, self.height) = (width as usize, height as usize);
-                self.screen.resize(self.width)?;
-                self.printed_rows = 0; // it may have wrapped them, so where they begin is not known
+                self.screen.resize(self.width, self.height)?;
+                self.printed_rows = 0; // they may have been wrapped again, so where they begin is not known
             }
+            Terminal::Mouse(mouse) => self.handle_mouse(mouse),
             _ => {}
         }
         Ok(None)
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if self.scroll_by_key(key.code) {
+            return None;
+        }
         if let Some(asked) = self.question.take() {
             self.handle_question_key(asked, key);
             return None;
@@ -106,7 +117,7 @@ impl<W: Write> App<W> {
             KeyCode::Char('r') if ctrl => {
                 let mut seen = HashSet::new();
                 let earlier = input.history().iter().rev().filter(|t| seen.insert(t.as_str()));
-                let line = |t: &String| t.split_whitespace().take(60).collect::<Vec<_>>().join(" ");
+                let line = |t: &String| picture::shown(t).split_whitespace().take(60).collect::<Vec<_>>().join(" ");
                 let items: Vec<Item> = earlier.map(|t| Item::new(line(t), "", t)).collect();
                 if items.is_empty() {
                     self.hint = Some("There are no earlier messages".into());
@@ -129,6 +140,12 @@ impl<W: Write> App<W> {
                 self.unfold(Unfolded { commands, ..self.unfolded });
                 let now = if commands { "Commands and changes are shown whole" } else { "Long ones are shortened" };
                 self.hint = Some(now.into());
+            }
+            KeyCode::Char('v') if ctrl => self.add_picture(images::from_clipboard(&self.images)),
+            KeyCode::Char('s') if ctrl => {
+                if input.swap_aside() {
+                    self.hint = Some("Put aside; it comes back when you have sent something, or with ctrl+s".into());
+                }
             }
             KeyCode::Char('l') if ctrl => {
                 let _ = self.screen.wipe();
@@ -167,16 +184,42 @@ impl<W: Write> App<W> {
         None
     }
 
+    /// What was pasted: a text, the path of a picture that was dropped here, or nothing, which is what some terminals
+    /// make of a picture in the clipboard.
+    fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            self.add_picture(images::from_clipboard(&self.images));
+        } else if let Some(file) = images::dropped(text).filter(|_| !self.input.text().starts_with('!')) {
+            let picture = images::from_file(&file, &self.images);
+            if picture.is_err() {
+                self.input.paste(text);
+            }
+            self.add_picture(picture);
+        } else {
+            self.input.paste(text);
+        }
+    }
+
+    fn add_picture(&mut self, picture: Result<PathBuf, String>) {
+        match picture {
+            Ok(path) => self.input.insert_picture(&path),
+            Err(why) => return self.hint = Some(why),
+        }
+        if Model::find(&self.model).is_some_and(|model| !model.sees) {
+            self.hint = Some(format!("{} cannot see images; /model has others", self.model));
+        }
+    }
+
     /// Up or down: through the rows of the input, then through earlier messages. A message that waits comes back first.
     pub(super) fn browse_history(&mut self, up: bool) {
         let waiting = if up && self.input.is_empty() { self.inbox.lock().unwrap().pop_back() } else { None };
-        let before = self.input.text().to_string();
+        let before = self.input.whole();
         match waiting {
             Some(text) => self.input.set(&text),
             None if up => self.input.up(),
             None => self.input.down(),
         }
-        if self.input.text() != before {
+        if self.input.whole() != before {
             // The next press goes on through the messages, not through a list for this one.
             self.dismissed = Some(self.input.text().to_string());
         }
@@ -184,8 +227,13 @@ impl<W: Write> App<W> {
 
     /// Runs a command, unless there is work under way.
     pub(super) fn start_command(&mut self, name: &'static str, rest: &str) -> Option<Action> {
-        if self.work.is_some() && name != "/quit" {
+        if self.work.is_some() && !matches!(name, "/quit" | "/btw") {
             self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
+            return None;
+        }
+        if name == "/btw" && rest.trim().is_empty() {
+            self.input.set("/btw ");
+            self.hint = Some("Write the question after it".into());
             return None;
         }
         self.input.clear();
@@ -193,9 +241,21 @@ impl<W: Write> App<W> {
     }
 
     pub(super) fn submit(&mut self) -> Option<Action> {
-        let text = self.input.text().trim().to_string();
+        let whole = self.input.whole();
+        let text = whole.trim().to_string();
         if text.is_empty() {
             return None;
+        }
+        // `![` is an image in Markdown.
+        let command = whole.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty() && !whole.starts_with("!["));
+        if let Some(command) = command {
+            if self.work.is_some() {
+                self.hint = Some("You can run a command when it is done; press esc to stop".into());
+                return None;
+            }
+            self.input.take();
+            self.input.bring_back();
+            return Some(Action::Run(command.into()));
         }
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
         let first = ALIASES.iter().find(|a| a.0 == first).map_or(first, |a| a.1);
@@ -211,6 +271,7 @@ impl<W: Write> App<W> {
             return None;
         }
         let text = self.input.take();
+        self.input.bring_back();
         if self.work.is_some() {
             self.inbox.lock().unwrap().push_back(text);
             return None;

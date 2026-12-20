@@ -16,14 +16,14 @@ use crate::jobs::alive_in;
 use crate::sandbox::Access;
 
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
-const MAX_TIMEOUT_S: u64 = 86_400;
+pub const MAX_TIMEOUT_S: u64 = 86_400;
 /// How much of an output the model is shown. The middle of a longer one is left out.
 const SHOWN_BYTES: u64 = 40_000;
 
 /// The process groups of the commands that are running.
 static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub command: String,

@@ -1,7 +1,12 @@
 //! Styled text, and wrapping it to a width.
 
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::thumbnail::Thumbnail;
 
 /// The palette is one colour at different strengths: weight and shade carry the meaning. Only code has hues, and what
 /// commands may do beyond the sandbox.
@@ -24,6 +29,8 @@ pub enum Ink {
     RemovedGround,
     /// Something may leave the sandbox.
     Caution,
+    /// A point of an image.
+    Point(u8, u8, u8),
     /// There is none.
     Danger,
 }
@@ -56,7 +63,25 @@ pub struct Span {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Line(pub Vec<Span>);
+pub struct Line(pub Vec<Span>, Option<Broken>, Option<Picture>);
+
+/// What a line has to do with an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Picture {
+    /// The line only says that the one in this file belongs here.
+    In(PathBuf),
+    /// It is one of its rows.
+    Row(Rc<Thumbnail>, usize),
+}
+
+/// How a line goes on from the one above it, when they are one that was too long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Broken {
+    /// The columns before its text.
+    pub indent: usize,
+    /// The spaces that were left out between the two.
+    pub spaces: usize,
+}
 
 impl Line {
     pub fn new() -> Self {
@@ -103,6 +128,69 @@ impl Line {
         self.0.iter().map(|s| s.text.as_str()).collect()
     }
 
+    pub fn with_picture(mut self, picture: Picture) -> Self {
+        self.2 = Some(picture);
+        self
+    }
+
+    pub fn picture(&self) -> Option<&Picture> {
+        self.2.as_ref()
+    }
+
+    pub fn broken(&self) -> Option<Broken> {
+        self.1
+    }
+
+    /// Every character with the column it begins in.
+    fn cells(&self) -> impl Iterator<Item = (usize, &str, Style)> {
+        let all = self.0.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, s.style)));
+        all.scan(0, |next, (g, style)| {
+            let at = *next;
+            *next += g.width();
+            Some((at, g, style))
+        })
+    }
+
+    /// What is in the columns from `from` up to `to`. A wide character belongs to it with either half.
+    pub fn part(&self, from: usize, to: usize) -> Self {
+        let mut part = Self::new();
+        let inside = self.cells().filter(|c| c.0 < to && c.0 + c.1.width() > from);
+        inside.for_each(|(_, text, style)| part.push(text, style));
+        part
+    }
+
+    /// Takes back a break: `next` is the line below, which goes on from this one.
+    pub fn join(&mut self, next: &Line, broken: Broken) {
+        self.push(&" ".repeat(broken.spaces), Style::default());
+        self.append(next.part(broken.indent, usize::MAX));
+    }
+
+    /// The same line with another ground behind these columns.
+    pub fn on_ground(&self, from: usize, to: usize, ground: Ink) -> Self {
+        if self.picture().is_some() {
+            return self.clone();
+        }
+        let mut line = Self::new();
+        for (at, text, style) in self.cells() {
+            let on = at < to && at + text.width() > from;
+            line.push(text, if on { Style { ground: Some(ground), ..style } } else { style });
+        }
+        line
+    }
+
+    /// The columns of the word, number or path in this column.
+    pub fn word_at(&self, column: usize) -> Option<(usize, usize)> {
+        let belongs = |text: &str| text.chars().all(|c| c.is_alphanumeric() || "_-./~@+".contains(c));
+        let cells: Vec<_> = self.cells().map(|(at, text, _)| (at, at + text.width(), text)).collect();
+        let here = cells.iter().position(|c| (c.0..c.1).contains(&column)).filter(|&i| belongs(cells[i].2))?;
+        let first = cells[..here].iter().rposition(|c| !belongs(c.2)).map_or(0, |i| i + 1);
+        let mut last = cells[here..].iter().position(|c| !belongs(c.2)).map_or(cells.len(), |i| here + i) - 1;
+        while last > here && cells[last].2 == "." {
+            last -= 1;
+        }
+        Some((cells[first].0, cells[last].1))
+    }
+
     /// This line at the left edge and `right` at the right one. The left side gives way.
     pub fn and_right(self, right: Line, width: usize) -> Self {
         let room = width.saturating_sub(right.width() + 2);
@@ -138,8 +226,8 @@ impl Line {
         let cells: Vec<(&str, usize, Style)> =
             self.0.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, g.width(), s.style))).collect();
         let room = width.saturating_sub(first.width().max(rest.width())).max(2);
-        let mut out = Vec::new();
-        let mut start = 0;
+        let mut out: Vec<Line> = Vec::new();
+        let (mut start, mut spaces) = (0, 0);
         while start < cells.len() || out.is_empty() {
             let (mut end, mut used) = (start, 0);
             while end < cells.len() && used + cells[end].1 <= room {
@@ -153,14 +241,16 @@ impl Line {
                 end = cut;
             }
             let mut line = if out.is_empty() { first.clone() } else { rest.clone() };
+            line.1 = (!out.is_empty()).then_some(Broken { indent: rest.width(), spaces });
             let text = &cells[start..end];
             let kept = text.len() - text.iter().rev().take_while(|c| c.0 == " ").count();
             let shown = if end == cells.len() { text } else { &text[..kept] };
             shown.iter().for_each(|c| line.push(c.0, c.2));
             out.push(line);
+            spaces = text.len() - kept;
             start = end;
             while start < cells.len() && cells[start].0 == " " {
-                start += 1;
+                (start, spaces) = (start + 1, spaces + 1);
             }
         }
         out

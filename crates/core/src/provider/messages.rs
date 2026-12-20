@@ -4,7 +4,10 @@
 //! The official SDK does the transport and errors. The body and the reply stay JSON, because a typed copy of the
 //! conversation would cost memory and could lose a field that has to be sent back unchanged.
 
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Mutex;
+use std::{fs, slice};
 
 use anthropic::error::RequestError;
 use anthropic::streaming::ServerSentEvents;
@@ -16,7 +19,8 @@ use serde_json::{Value, json};
 use super::{Call, Delta, Failure, Reply, Stop, Thinking, Usage};
 use crate::auth::{Auth, Key};
 use crate::bash;
-use crate::transcript::message;
+use crate::picture::{self, Picture};
+use crate::transcript::{Raw, message};
 
 /// The client for the sign-in used last, which keeps connections open.
 #[derive(Default)]
@@ -119,6 +123,88 @@ impl From<StreamError> for Failure {
 
 pub fn parse(item: &RawValue) -> Value {
     serde_json::from_str(item.get()).unwrap_or_default()
+}
+
+/// How much all pictures of a request may take, in base64. The services refuse a request of more than 32 MB.
+const MOST_PICTURES: u64 = 20_000_000;
+
+/// How the pictures of a conversation go out in this format.
+pub struct Pictures {
+    sees: bool,
+    /// The oldest, when there are too many to send them all.
+    left_out: HashSet<String>,
+}
+
+impl Pictures {
+    pub fn of(items: &[Raw], sees: bool) -> Self {
+        let mut messages: Vec<Value> = items.iter().filter(|_| sees).filter_map(|item| pictured(item)).collect();
+        let paths = messages.iter_mut().flat_map(blocks).filter_map(|block| Some(path_in(block)?.to_string()));
+        let size = |path: String| (fs::metadata(&path).map_or(0, |file| file.len() * 4 / 3), path);
+        Self { sees, left_out: oldest(paths.map(size), MOST_PICTURES) }
+    }
+
+    /// A message with its pictures in it, if it has any.
+    pub fn put_in(&self, item: &RawValue) -> Option<Value> {
+        let mut v = pictured(item)?;
+        blocks(&mut v).for_each(|block| self.put(block));
+        Some(v)
+    }
+
+    /// Puts what is in the file in the place of where it is.
+    fn put(&self, block: &mut Value) {
+        let Some(path) = path_in(block) else { return };
+        let instead = |why: String| json!({"type": "text", "text": why});
+        *block = if !self.sees {
+            instead(format!("[you cannot see images; this one is in {path}]"))
+        } else if self.left_out.contains(path) {
+            instead(format!("[an image was here. There are too many now; to see it again, run look {path}]"))
+        } else {
+            match picture::load(Path::new(path)) {
+                None => instead(format!("[there is no image in {path} any more]")),
+                Some(Picture { media_type, data }) => {
+                    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                }
+            }
+        };
+    }
+}
+
+/// The message, if it may have pictures: a word in a text has no such quotes around it.
+fn pictured(item: &RawValue) -> Option<Value> {
+    item.get().contains("\"image\"").then(|| parse(item))
+}
+
+/// The blocks of a message, and in the place of a result those in it.
+fn blocks(message: &mut Value) -> impl Iterator<Item = &mut Value> {
+    message["content"].as_array_mut().into_iter().flatten().flat_map(|block| {
+        if block["content"].is_array() {
+            block["content"].as_array_mut().unwrap().iter_mut()
+        } else {
+            slice::from_mut(block).iter_mut()
+        }
+    })
+}
+
+fn path_in(block: &Value) -> Option<&str> {
+    block["path"].as_str().filter(|_| block["type"] == "image")
+}
+
+/// Which to leave out, so that the others take no more than `most`. Half of them go at once: what comes after the first
+/// that goes is not in the cache any more, and that should not happen with every new one.
+fn oldest(pictures: impl Iterator<Item = (u64, String)>, most: u64) -> HashSet<String> {
+    let (mut kept, mut total, mut gone) = (VecDeque::new(), 0, HashSet::new());
+    for (size, path) in pictures {
+        total += size;
+        kept.push_back((size, path));
+        if total > most {
+            while total > most / 2 && kept.len() > 1 {
+                let (size, path) = kept.pop_front().unwrap();
+                total -= size;
+                gone.insert(path);
+            }
+        }
+    }
+    gone
 }
 
 /// The counters in a reply. Later events only repeat what changed.
@@ -297,6 +383,19 @@ mod tests {
         let (mut a, mut seen) = (Assembly::new(thinking), Vec::new());
         events.iter().for_each(|e| a.event(e, &mut |d| seen.push(d)));
         (a.finish(), seen)
+    }
+
+    #[test]
+    fn the_oldest_pictures_stay_at_home_when_there_are_too_many() {
+        let left_out = |count: u64| {
+            let mut gone: Vec<u64> =
+                oldest((0..count).map(|n| (30, n.to_string())), 100).iter().map(|n| n.parse().unwrap()).collect();
+            gone.sort();
+            gone
+        };
+        assert_eq!((left_out(3), left_out(4)), (vec![], vec![0, 1, 2]));
+        assert_eq!((left_out(6), left_out(7)), (vec![0, 1, 2], vec![0, 1, 2, 3, 4, 5]), "it changes seldom");
+        assert!(oldest([(300, "1".to_string())].into_iter(), 100).is_empty(), "the newest always goes out");
     }
 
     fn start(block: Value) -> Value {

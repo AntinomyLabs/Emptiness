@@ -4,7 +4,7 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
-use crate::line::{Ink, Line, Style};
+use crate::line::{Ink, Line, Picture, Style};
 
 const CODE: Ink = Ink::Shade(190);
 
@@ -143,6 +143,8 @@ struct Render {
     table: Option<Table>,
     /// The target of the link being read, and where its text starts.
     link: Option<(String, usize)>,
+    /// Images in the text under way. They go below it.
+    images: Vec<String>,
     gap: bool,
     out: Vec<Line>,
 }
@@ -157,6 +159,7 @@ pub fn render(source: &str, width: usize, ink: Ink, gap: bool) -> Vec<Line> {
         code: None,
         table: None,
         link: None,
+        images: Vec::new(),
         gap,
         out: Vec::new(),
     };
@@ -207,6 +210,7 @@ impl Render {
             let (first, rest) = self.prefixes();
             self.out.extend(text.wrap(self.width, &first, &rest));
         }
+        self.out.extend(self.images.drain(..).map(|file| Line::new().with_picture(Picture::In(file.into()))));
     }
 
     fn event(&mut self, event: Event) {
@@ -361,6 +365,9 @@ impl Render {
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
                 if let Some((url, from)) = self.link.take() {
+                    if matches!(tag, TagEnd::Image) {
+                        self.images.push(url.clone());
+                    }
                     let shown = self.text.text();
                     if shown.get(from..) != Some(url.as_str()) && !url.starts_with('#') {
                         self.text.push(&format!(" ({url})"), Ink::Dim.into());

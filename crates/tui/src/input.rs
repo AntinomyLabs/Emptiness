@@ -2,8 +2,9 @@
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use emptiness_core::picture;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,12 +18,18 @@ const ROWS: usize = 10;
 /// How many messages are remembered from one start to the next, and how long one may be.
 const MEMORY: usize = 1000;
 const LONG: usize = 10_000;
+/// The first of the characters that stand for what is folded. Nothing else uses them.
+const FOLD: u32 = 0x10_0000;
 
 #[derive(Default)]
 pub struct Input {
     text: String,
     /// A byte offset, always between two graphemes.
     cursor: usize,
+    /// What is only named in the text, by one character each: the name that is shown, and what it stands for.
+    folds: Vec<(String, String)>,
+    /// What was put aside to write something else first.
+    aside: Option<(String, Vec<(String, String)>)>,
     history: Vec<String>,
     /// Where the history outlives the program, a message to a line.
     file: Option<PathBuf>,
@@ -36,18 +43,91 @@ impl Input {
         &self.text
     }
 
+    /// The text with everything that is folded in it.
+    pub fn whole(&self) -> String {
+        let mut whole = String::with_capacity(self.text.len());
+        for c in self.text.chars() {
+            match self.fold_of(c) {
+                Some((_, content)) => whole.push_str(content),
+                None => whole.push(c),
+            }
+        }
+        whole
+    }
+
+    fn fold_of(&self, c: char) -> Option<&(String, String)> {
+        self.folds.get((c as u32).checked_sub(FOLD)? as usize)
+    }
+
+    /// Inserts something that is only shown by a name, and moved over and deleted as if it were one character.
+    fn insert_folded(&mut self, name: String, content: String) {
+        let Some(mark) = char::from_u32(FOLD + self.folds.len() as u32) else { return self.insert(&content) };
+        self.folds.push((name, content));
+        self.text.insert(self.cursor, mark);
+        self.cursor += mark.len_utf8();
+    }
+
+    /// Inserts what was pasted. A long text would hide everything else, so it is folded.
+    pub fn paste(&mut self, text: &str) {
+        // Only who types it means to run a command. With a space before it, it is a text that begins so.
+        if self.cursor == 0 && text.starts_with('!') {
+            self.insert(" ");
+        }
+        let (lines, characters) = (text.trim_end().lines().count(), text.chars().count());
+        if lines > ROWS {
+            self.insert_folded(format!("[Pasted {lines} lines]"), text.replace("\r\n", "\n").replace('\r', "\n"));
+        } else if characters > LONG / 10 {
+            self.insert_folded(format!("[Pasted {characters} characters]"), text.into());
+        } else {
+            self.insert(text);
+        }
+    }
+
+    /// Puts the text aside, or brings back what was. Returns whether something is aside now.
+    pub fn swap_aside(&mut self) -> bool {
+        let here = (std::mem::take(&mut self.text), std::mem::take(&mut self.folds));
+        (self.text, self.folds) = self.aside.take().unwrap_or_default();
+        self.aside = Some(here).filter(|h| !h.0.is_empty());
+        (self.cursor, self.browsing) = (self.text.len(), None);
+        self.aside.is_some()
+    }
+
+    /// Brings back what was put aside, once there is room for it again.
+    pub fn bring_back(&mut self) {
+        if self.text.is_empty() && self.aside.is_some() {
+            self.swap_aside();
+        }
+    }
+
+    /// The columns of a piece of the text.
+    fn columns(&self, text: &str) -> usize {
+        let folded = text.chars().filter_map(|c| self.fold_of(c)).map(|f| f.0.width());
+        let marks: usize = text.chars().filter(|c| self.fold_of(*c).is_some()).map(|c| c.to_string().width()).sum();
+        folded.sum::<usize>() + text.width() - marks
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
+    /// Another text in place of this one. The pictures in it are folded again.
     pub fn set(&mut self, text: &str) {
-        self.text = text.to_string();
-        self.cursor = self.text.len();
+        (self.text, self.cursor) = (String::new(), 0);
+        for (text, picture) in picture::split(text) {
+            self.text.push_str(text);
+            self.cursor = self.text.len();
+            picture.iter().for_each(|path| self.insert_picture(path));
+        }
+    }
+
+    pub fn insert_picture(&mut self, path: &Path) {
+        self.insert_folded(picture::label(path), picture::name(path));
     }
 
     pub fn clear(&mut self) {
         (self.cursor, self.browsing) = (0, None);
         self.text.clear();
+        self.folds.clear();
     }
 
     /// What the cursor is in or behind when that begins with `mark`: where it starts, and the rest of it up to the
@@ -93,8 +173,8 @@ impl Input {
 
     /// Takes the text out and remembers it.
     pub fn take(&mut self) -> String {
-        let text = std::mem::take(&mut self.text);
-        (self.cursor, self.browsing) = (0, None);
+        let text = self.whole();
+        self.clear();
         self.remember(&text);
         text
     }
@@ -111,7 +191,7 @@ impl Input {
             .replace('\r', "\n")
             .replace('\t', "    ")
             .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
+            .filter(|c| *c == '\n' || !(c.is_control() || *c as u32 >= FOLD))
             .collect();
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
@@ -198,7 +278,7 @@ impl Input {
         }
         let at = self.browsing.as_ref().map_or(self.history.len(), |b| b.0);
         if at > 0 {
-            let draft = self.browsing.take().map_or_else(|| self.text.clone(), |b| b.1);
+            let draft = self.browsing.take().map_or_else(|| self.whole(), |b| b.1);
             self.set(&self.history[at - 1].clone());
             self.browsing = Some((at - 1, draft));
         }
@@ -231,11 +311,12 @@ impl Input {
                 (start, used) = (i + 1, 0);
                 continue;
             }
-            if used + g.width() > room {
+            let width = self.columns(g);
+            if used + width > room {
                 rows.push((start, i));
                 (start, used) = (i, 0);
             }
-            used += g.width();
+            used += width;
         }
         rows.push((start, self.text.len()));
         rows
@@ -244,7 +325,7 @@ impl Input {
     fn position(&self) -> (usize, usize) {
         let rows = self.rows();
         let row = rows.iter().rposition(|r| r.0 <= self.cursor).unwrap_or(0);
-        (row, self.text[rows[row].0..self.cursor].width())
+        (row, self.columns(&self.text[rows[row].0..self.cursor]))
     }
 
     fn go(&mut self, row: usize, column: usize) {
@@ -252,11 +333,12 @@ impl Input {
         let mut used = 0;
         self.cursor = end;
         for (i, g) in self.text[start..end].grapheme_indices(true) {
-            if used + g.width() > column {
+            let width = self.columns(g);
+            if used + width > column {
                 self.cursor = start + i;
                 break;
             }
-            used += g.width();
+            used += width;
         }
     }
 
@@ -267,12 +349,17 @@ impl Input {
         let rows = self.rows();
         let first = (row + 1).saturating_sub(ROWS);
         let shown = rows.iter().enumerate().skip(first).take(ROWS).map(|(i, r)| {
-            let line = Line::of(if i == 0 { PROMPT } else { "  " }, Ink::Full);
+            let mut line = Line::of(if i == 0 { PROMPT } else { "  " }, Ink::Full);
             if self.text.is_empty() {
-                line.with(empty, Ink::Dim).cut(width)
-            } else {
-                line.with(&self.text[r.0..r.1], Ink::Full)
+                return line.with(empty, Ink::Dim).cut(width);
             }
+            for c in self.text[r.0..r.1].chars() {
+                match self.fold_of(c) {
+                    Some((name, _)) => line.push(name, Ink::Mute.into()),
+                    None => line.push(c.encode_utf8(&mut [0; 4]), Ink::Full.into()),
+                }
+            }
+            line
         });
         (shown.collect(), (row - first, INDENT + column))
     }

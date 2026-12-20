@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
 
 const USAGE: &str = "\
 usage: edit FILE <<'EOF'
@@ -36,18 +35,6 @@ pub fn run(args: &[String]) -> Result<String, String> {
     fs::write(file, text).map_err(|e| format!("edit: {file}: {e}"))?;
     let places: Vec<String> = places.iter().map(usize::to_string).collect();
     Ok(format!("{file}: changed at line {}", places.join(", ")))
-}
-
-/// Puts the program where commands find it: a link to this one, which goes by the name it is called with.
-pub fn install(home: &Path) -> io::Result<()> {
-    let (program, link) = (std::env::current_exe()?, home.join("bin").join(NAME));
-    if fs::read_link(&link).is_ok_and(|to| to == program) {
-        return Ok(());
-    }
-    fs::create_dir_all(home.join("bin"))?;
-    let new = link.with_extension(std::process::id().to_string());
-    std::os::unix::fs::symlink(program, &new)?;
-    fs::rename(new, link)
 }
 
 fn parse(input: &str) -> Result<Vec<Block<'_>>, String> {

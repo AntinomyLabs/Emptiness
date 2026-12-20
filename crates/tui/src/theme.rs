@@ -71,15 +71,19 @@ impl Theme {
         }
     }
 
-    /// `EMPTINESS_THEME=light|dark`, or else what the terminal says its background is.
-    pub fn detect() -> Self {
+    /// `EMPTINESS_THEME=light|dark`, or else what the terminal says its background is in its `answer`.
+    pub fn detect(answer: &str) -> Self {
         let light = match std::env::var("EMPTINESS_THEME").as_deref() {
             Ok("light") => true,
             Ok("dark") => false,
-            _ => background().is_some_and(|(r, g, b)| r as u32 * 3 + g as u32 * 6 + b as u32 > 1280),
+            _ => parse(answer).is_some_and(|(r, g, b)| r as u32 * 3 + g as u32 * 6 + b as u32 > 1280),
         };
         let exact = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
         Self { exact, ..if light { Self::light() } else { Self::dark() } }
+    }
+
+    pub fn ground(&self) -> [u8; 3] {
+        self.paper.into()
     }
 
     /// The rest of an SGR colour after `38;` or `48;`.
@@ -96,6 +100,7 @@ impl Theme {
             Ink::RemovedGround => return hue(self.removed_ground),
             Ink::Caution => return hue(self.caution),
             Ink::Danger => return hue(self.danger),
+            Ink::Point(r, g, b) => return hue(((r, g, b), nearest([r, g, b]))),
             Ink::Full => self.ink,
             Ink::Mute => self.mute,
             Ink::Dim => self.dim,
@@ -117,14 +122,26 @@ impl Theme {
     }
 }
 
-/// Asks the terminal (OSC 11). Every terminal answers the second question, so the wait ends early when it does not
-/// know the first. Needs raw mode.
-fn background() -> Option<Rgb> {
+/// The one of the 256 colours that comes closest, out of the cube of six steps for each of red, green and blue.
+fn nearest(colour: [u8; 3]) -> u8 {
+    let step = |c: u8| if c < 48 { 0 } else { (c.max(95) - 35) / 40 };
+    colour.iter().fold(0, |index, c| index * 6 + step(*c)) + 16
+}
+
+/// Asks the terminal for its background (OSC 11) and for what it can do. Every terminal answers the second question, so
+/// the wait ends early when it does not know the first. Needs raw mode.
+pub fn ask() -> String {
+    answer().unwrap_or_default()
+}
+
+fn answer() -> Option<String> {
     let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty").ok()?;
     tty.write_all(b"\x1b]11;?\x1b\\\x1b[c").ok()?;
     let (mut answer, until) = (Vec::new(), Instant::now() + Duration::from_millis(200));
     while !(answer.ends_with(b"c") && answer.windows(3).any(|w| w == b"\x1b[?")) {
-        let left = until.checked_duration_since(Instant::now())?.as_millis() as i32;
+        let Some(left) = until.checked_duration_since(Instant::now()).map(|left| left.as_millis() as i32) else {
+            break;
+        };
         let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd, which outlives the call.
         if unsafe { libc::poll(&mut fd, 1, left) } <= 0 {
@@ -136,7 +153,7 @@ fn background() -> Option<Rgb> {
             _ => break,
         }
     }
-    parse(&String::from_utf8_lossy(&answer))
+    Some(String::from_utf8_lossy(&answer).into_owned())
 }
 
 fn parse(answer: &str) -> Option<Rgb> {
@@ -166,6 +183,8 @@ mod tests {
         let basic = Theme { exact: false, ..Theme::dark() };
         assert_eq!(basic.code(Ink::Full), "5;255");
         assert_eq!(basic.code(Ink::Shade(0)), "5;232");
+        let points = [(255, 255, 255), (0, 0, 0), (95, 0, 215), (100, 140, 250)].map(|(r, g, b)| Ink::Point(r, g, b));
+        assert_eq!(points.map(|p| basic.code(p)), ["5;231", "5;16", "5;56", "5;69"]);
         assert_eq!((basic.code(Ink::Added), Theme::dark().code(Ink::Added)), ("5;114".into(), "2;126;201;143".into()));
     }
 }

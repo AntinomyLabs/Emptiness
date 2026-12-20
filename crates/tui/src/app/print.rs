@@ -4,7 +4,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use emptiness_core::transcript::{Edit, SAID};
-use emptiness_core::{Finished, Miss, Record};
+use emptiness_core::{Answer, Finished, Miss, Record, picture};
 
 use super::entry::{Entry, Unfolded};
 use super::{App, Block};
@@ -97,10 +97,23 @@ impl<W: Write> App<W> {
         self.turns += 1;
         let number = Line::of(format!("({:02})", self.turns), Ink::Dim);
         let bold = Style { bold: true, ..Style::default() };
-        let mut lines =
-            vec![Line::of("─".repeat(self.width), Ink::Rule), Line::of("■ YOU", bold).and_right(number, self.width)];
-        for line in text.trim_end().lines() {
-            lines.extend(indented(line, Ink::Full, self.width));
+        let rule = Line::of("─".repeat(self.width), Ink::Rule);
+        self.print([rule, Line::of("■ YOU", bold).and_right(number, self.width)]);
+        self.pending.push(Entry::Said(text.trim_end().into()));
+    }
+
+    /// The answer to a question on the side.
+    pub(super) fn print_aside(&mut self, answer: &Answer) {
+        let head =
+            Line::of("○ BY THE WAY  ", Ink::Mute).with(picture::shown(&answer.question), Ink::Dim).cut(self.width);
+        let mut lines = vec![head];
+        match &answer.text {
+            Ok(text) => {
+                let mut stream = Stream::new(Ink::Mute);
+                stream.push(text);
+                lines.extend(stream.finish(self.width));
+            }
+            Err(why) => lines.extend(indented(why, Ink::Dim, self.width)),
         }
         self.print(lines);
     }
@@ -126,6 +139,10 @@ impl<W: Write> App<W> {
     pub(super) fn end_stream(&mut self) {
         if let Some((mut stream, _)) = self.stream.take() {
             self.put(stream.finish(self.width));
+        }
+        // They did not break into the text.
+        for answer in std::mem::take(&mut self.answers) {
+            self.print_aside(&answer);
         }
     }
 
@@ -216,8 +233,10 @@ impl<W: Write> App<W> {
                 Record::EditRefused { why } => self.print_refused_edit(why),
                 Record::Round { round, usage, cost, .. } => {
                     let cached = usage.hit_rate().unwrap_or_default();
-                    let text =
-                        format!("  round {round}   {} context   {cached}% cached   ${cost:.4}", short(usage.context()));
+                    let text = format!(
+                        "  round {round}   {} context   {cached:.1}% cached   ${cost:.4}",
+                        short(usage.context())
+                    );
                     self.end_stream();
                     self.pending.push(Entry::Details(vec![Line::of(text, Ink::Dim).cut(self.width)]));
                 }

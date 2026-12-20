@@ -2,9 +2,13 @@
 //! its memory. Only the few lines at the bottom are live, and of those only the ones that changed are written again.
 
 use std::io::{self, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::line::{Ink, Line, Style};
+use crate::graphics::Graphics;
+use crate::line::{Ink, Line, Picture, Style};
 use crate::theme::Theme;
+use crate::thumbnail::{MARGIN, Thumbnail};
+use crate::window::Window;
 
 pub struct Screen<W: Write> {
     pub out: W,
@@ -15,16 +19,40 @@ pub struct Screen<W: Write> {
     row: usize,
     /// How many rows above the live lines the next drawing replaces.
     replace: usize,
+    /// Set when the mouse belongs to the program.
+    pub window: Option<Window>,
+    /// How the terminal shows images, if it does.
+    pub graphics: Option<Graphics>,
+    /// The number of the last image, of those that may have to be printed again, and of those that will be.
+    number: u32,
+    recent: Vec<u32>,
+    gone: Vec<u32>,
     buf: Vec<u8>,
 }
 
 impl<W: Write> Screen<W> {
     pub fn new(out: W, theme: Theme, width: usize) -> Self {
-        Self { out, theme, width, live: Vec::new(), row: 0, replace: 0, buf: Vec::new() }
+        Self {
+            out,
+            theme,
+            width,
+            live: Vec::new(),
+            row: 0,
+            replace: 0,
+            window: None,
+            graphics: None,
+            number: first_number(),
+            recent: Vec::new(),
+            gone: Vec::new(),
+            buf: Vec::new(),
+        }
     }
 
     /// Prints `done` above the live lines, for good, and shows `live` with the cursor at (row, column).
     pub fn draw(&mut self, done: &[Line], live: Vec<Line>, cursor: (usize, usize)) -> io::Result<()> {
+        if let Some(window) = self.window.take() {
+            return self.draw_window(window, done, &live, cursor);
+        }
         self.buf.clear();
         self.buf.extend(b"\x1b[?2026h\x1b[?25l\r");
         let replace = std::mem::take(&mut self.replace);
@@ -33,10 +61,10 @@ impl<W: Write> Screen<W> {
         if !done.is_empty() || replace > 0 {
             erase(&mut self.buf);
             old.clear();
-            for line in done {
-                self.paint(line);
-                self.buf.extend(b"\r\n");
+            for number in std::mem::take(&mut self.gone) {
+                self.graphics.iter().for_each(|g| g.remove(&mut self.buf, number));
             }
+            done.iter().for_each(|line| self.paint_for_good(line));
         }
         for (i, line) in live.iter().enumerate() {
             if i > 0 {
@@ -67,15 +95,60 @@ impl<W: Write> Screen<W> {
         self.out.flush()
     }
 
+    /// The same in a window of its own, in which every row has its place.
+    fn draw_window(&mut self, mut window: Window, done: &[Line], live: &[Line], at: (usize, usize)) -> io::Result<()> {
+        self.buf.clear();
+        window.open(&mut self.buf)?;
+        window.set(done, live);
+        self.buf.extend(b"\x1b[?2026h\x1b[?25l");
+        let (rows, row) = window.view(self.width, at.0);
+        for (i, line) in rows.iter().enumerate().filter(|&(i, line)| window.shown.get(i) != Some(line)) {
+            let _ = write!(self.buf, "\x1b[{};1H\x1b[2K", i + 1);
+            self.paint(line);
+        }
+        self.show_images(&mut window, &rows);
+        if let Some(row) = row {
+            let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, at.1 + 1);
+        }
+        self.buf.extend(b"\x1b[?2026l");
+        window.shown = rows;
+        self.window = Some(window);
+        self.out.write_all(&self.buf)?;
+        self.out.flush()
+    }
+
+    /// Gives the window back to the terminal, with everything that was printed in it.
+    pub fn leave_window(&mut self) -> io::Result<()> {
+        self.clear()?;
+        let Some(window) = self.window.take() else { return Ok(()) };
+        self.buf.clear();
+        window.into_printed().iter().for_each(|line| self.paint_for_good(line));
+        self.out.write_all(&self.buf)?;
+        self.out.flush()
+    }
+
     /// What was printed last, in this many rows, is about to be printed again and takes its place. Rows that have left
-    /// the window are out of reach and stay.
+    /// the window of the terminal are out of reach and stay.
     pub fn replace(&mut self, rows: usize) {
-        self.replace = rows;
+        match &mut self.window {
+            Some(window) => window.take_back(rows),
+            None => {
+                self.replace = rows;
+                if rows > 0 {
+                    self.gone.append(&mut self.recent);
+                }
+            }
+        }
     }
 
     /// The terminal has a new width. It has wrapped the live lines again by itself, so where they begin has to be
     /// worked out before they can be replaced.
-    pub fn resize(&mut self, width: usize) -> io::Result<()> {
+    pub fn resize(&mut self, width: usize, height: usize) -> io::Result<()> {
+        if let Some(window) = &mut self.window {
+            window.resize(width, height);
+            self.width = width;
+            return self.out.write_all(b"\x1b[2J");
+        }
         if width != self.width {
             let rows = |l: &Line| l.width().div_ceil(width.max(1)).max(1);
             let above: usize = self.live.iter().take(self.row).map(rows).sum();
@@ -101,6 +174,10 @@ impl<W: Write> Screen<W> {
 
     /// Empties the window. What has been printed stays above it, where the terminal keeps such things.
     pub fn wipe(&mut self) -> io::Result<()> {
+        if let Some(window) = &mut self.window {
+            window.wipe();
+            return Ok(());
+        }
         self.clear()?;
         self.out.write_all(b"\x1b[H\x1b[2J")?;
         self.out.flush()
@@ -120,6 +197,10 @@ impl<W: Write> Screen<W> {
 
     /// Takes the live lines away, so that something else can use the terminal.
     pub fn clear(&mut self) -> io::Result<()> {
+        if let Some(window) = &mut self.window {
+            window.close(&mut self.out)?;
+            return self.out.flush();
+        }
         self.buf.clear();
         self.buf.push(b'\r');
         up(&mut self.buf, self.row);
@@ -129,6 +210,60 @@ impl<W: Write> Screen<W> {
         self.out.write_all(&self.buf)?;
         (self.live, self.row) = (Vec::new(), 0);
         self.out.flush()
+    }
+
+    /// What was printed stays as it is from now on.
+    pub fn settle(&mut self) {
+        self.recent.clear();
+    }
+
+    /// Prints a line that the terminal keeps. When it is the last row of an image all its rows are there, and the image
+    /// itself goes over them.
+    fn paint_for_good(&mut self, line: &Line) {
+        self.paint(line);
+        if let (Some(graphics), Some(Picture::Row(image, i))) = (self.graphics, line.picture())
+            && i + 1 == image.rows
+            && self.has_room(image)
+        {
+            up(&mut self.buf, *i);
+            let _ = write!(self.buf, "\r\x1b[{MARGIN}C");
+            self.number += 1;
+            graphics.show(&mut self.buf, image, self.number);
+            self.recent.push(self.number);
+            self.buf.extend("\n".repeat(*i).bytes());
+        }
+        self.buf.extend(b"\r\n");
+    }
+
+    fn has_room(&self, image: &Thumbnail) -> bool {
+        image.columns + MARGIN <= self.width && !image.png.is_empty()
+    }
+
+    /// Shows the images that are in sight from their first row to the last, over their points. Those that were moved by
+    /// the scrolling are shown anew.
+    fn show_images(&mut self, window: &mut Window, rows: &[Line]) {
+        let Some(graphics) = self.graphics else { return };
+        let whole = |(top, line): (usize, &Line)| {
+            let Some(Picture::Row(image, 0)) = line.picture() else { return None };
+            let mut below = rows.get(top..top + image.rows)?.iter().enumerate();
+            let all = below.all(|(i, line)| line.picture() == Some(&Picture::Row(image.clone(), i)));
+            (all && self.has_room(image)).then(|| (top, image.clone()))
+        };
+        let now: Vec<_> = rows.iter().enumerate().filter_map(whole).collect();
+        // In an empty window there are none.
+        let before = std::mem::take(&mut window.images);
+        let (stay, go): (Vec<_>, Vec<_>) =
+            before.into_iter().partition(|old| !window.shown.is_empty() && now.contains(&(old.0, old.1.clone())));
+        go.iter().for_each(|old| graphics.remove(&mut self.buf, old.2));
+        window.images = stay;
+        for (top, image) in now {
+            if !window.images.iter().any(|old| (old.0, &old.1) == (top, &image)) {
+                self.number += 1;
+                let _ = write!(self.buf, "\x1b[{};{}H", top + 1, MARGIN + 1);
+                graphics.show(&mut self.buf, &image, self.number);
+                window.images.push((top, image, self.number));
+            }
+        }
     }
 
     fn paint(&mut self, line: &Line) {
@@ -156,6 +291,13 @@ impl<W: Write> Screen<W> {
         }
         self.buf.push(b'm');
     }
+}
+
+/// Where the images of this run begin to count. Those of the last run are still in the window, and a terminal forgets an
+/// image when another gets its number.
+fn first_number() -> u32 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    (now.as_millis() % (1 << 31)) as u32
 }
 
 /// Erases this row and everything below, from the first column. Some terminals keep what is erased from the top left

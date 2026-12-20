@@ -1,6 +1,7 @@
 //! The loop. It sends the context, runs the commands the model asks for, and adds what they print. Everything else is
 //! the model's decision.
 
+mod aside;
 mod cache;
 mod commands;
 mod jobs;
@@ -20,6 +21,7 @@ use crate::ask::Person;
 use crate::auth::Accounts;
 use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
+use crate::picture;
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
@@ -27,6 +29,7 @@ use crate::transcript::{Adopted, Edit, Transcript, message, said};
 use crate::undo::Undo;
 use cache::CacheEntry;
 
+pub use aside::{Answer, Aside};
 pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
 
 /// What a session is told at the beginning.
@@ -124,6 +127,8 @@ pub struct Agent {
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
+    /// What questions on the side have cost and is not in `meta` yet.
+    spent_aside: Arc<Mutex<f64>>,
     /// The context was edited since the last request.
     edited: bool,
     events: UnboundedSender<Event>,
@@ -169,6 +174,7 @@ impl Agent {
             undo,
             ends: Vec::new(),
             cache_entry: None,
+            spent_aside: Arc::default(),
             _lock: lock,
             events,
         })
@@ -184,7 +190,7 @@ impl Agent {
             round: m.round,
             context: m.told.context,
             window: self.model.window,
-            cost: m.cost,
+            cost: m.cost + *self.spent_aside.lock().unwrap(),
             usage: m.usage,
             last: m.last,
             refreshes: m.refreshes,
@@ -223,7 +229,8 @@ impl Agent {
         self.log(Record::Message { text: text.into() });
         let limits = self.sandbox.describe();
         if self.meta.told.title.is_empty() {
-            self.meta.told.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+            self.meta.told.title =
+                picture::shown(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         }
         if self.transcript.is_empty() {
             self.transcript.push_user(&(self.session.environment(&self.sandbox) + text));
@@ -232,6 +239,10 @@ impl Agent {
             self.transcript.push_user(text);
             self.note_instructions();
             self.note_limits();
+        }
+        // Not among the notes: what a command printed is not for the harness to say.
+        for ran in std::mem::take(&mut self.meta.told.ran) {
+            self.transcript.push_user(&ran);
         }
         self.note_stale();
         self.flush_notes();
@@ -430,7 +441,7 @@ impl Agent {
         m.usage.add(u);
         m.last = *u;
         let cost = self.model.cost(u);
-        m.cost += cost;
+        m.cost += cost + std::mem::take(&mut *self.spent_aside.lock().unwrap());
         let round = m.round;
         self.log(Record::Round { round, usage: *u, cost, model: reply.model.clone() });
         self.emit(Event::Meter(self.meter()));

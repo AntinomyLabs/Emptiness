@@ -6,7 +6,8 @@
 //! or, as DeepSeek, with `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY`.
 //!
 //! It plays one scripted task, in which the "model" shortens its own context. A message `run COMMAND` runs a command,
-//! `net COMMAND` and `full COMMAND` run one that asks for the network or for no sandbox.
+//! `net COMMAND` and `full COMMAND` run one that asks for the network or for no sandbox, and `show FILE` is answered with
+//! an image.
 
 #[path = "../tests/mock/mod.rs"]
 mod mock;
@@ -43,9 +44,26 @@ fn main() {
             let signed = !body["model"].as_str().unwrap_or_default().starts_with("deepseek");
             let think = |text| if signed { mock::think(text) } else { mock::thought(text) };
             let said = messages[start]["content"][0]["text"].as_str().unwrap_or_default();
+            let last = messages.last().unwrap()["content"].as_array().unwrap();
+            let asked = last.last().and_then(|b| b["text"].as_str()).unwrap_or_default();
+            if let Some((_, question)) = asked.split_once("on the side.") {
+                let question = question.lines().last().unwrap_or_default();
+                return Answer::Reply(vec![say(&format!("**On the side:** {question}"))], Duration::from_millis(40));
+            }
+            let blocks = messages[start]["content"].as_array().unwrap();
+            let pictures = blocks.iter().filter(|b| b["type"] == "image").count();
+            if pictures > 0 {
+                return Answer::Reply(vec![say(&format!("I see {pictures}."))], slow);
+            }
             if let Some((_, command)) = said.split_once("run ") {
                 let step = if round == 0 { bash("r", "", command) } else { say("Done.") };
                 return Answer::Reply(vec![step], slow);
+            }
+            if let Some((_, file)) = said.split_once("show ") {
+                return Answer::Reply(
+                    vec![say(&format!("Here it is:\n\n![the image]({file})\n\nAnything else?"))],
+                    slow,
+                );
             }
             for (word, access) in [("net ", "network"), ("full ", "full")] {
                 if let Some((_, command)) = said.split_once(word) {

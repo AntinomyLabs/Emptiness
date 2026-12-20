@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crossterm::terminal;
 use emptiness_core::agent::WORTH_A_WORD;
+use emptiness_core::picture;
 use emptiness_core::provider::Provider;
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
@@ -22,7 +23,7 @@ use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, settings};
 
-pub const COMMANDS: [(&str, &str); 17] = [
+pub const COMMANDS: [(&str, &str); 19] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -30,6 +31,8 @@ pub const COMMANDS: [(&str, &str); 17] = [
     ("/context", "see what fills the context; edit opens it"),
     ("/history", "read everything that happened in the session"),
     ("/copy", "copy the last answer"),
+    ("/btw", "ask on the side, even while it works"),
+    ("/mouse", "copy what you mark; again to end it"),
     ("/undo", "take back the last turn, files too"),
     ("/redo", "bring it back"),
     ("/jobs", "see and end what commands left running"),
@@ -63,6 +66,8 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/context" => show_context(ui, host),
         "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
+        "/btw" => ui.ask_aside(host.agent.on_the_side(), rest),
+        "/mouse" => switch_mouse(ui, host)?,
         "/undo" | "/redo" => take_back(ui, host, name == "/redo"),
         "/jobs" => end_job(ui, host, rest).await,
         "/workspace" => change_workspace(ui, host, rest),
@@ -251,7 +256,8 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
         }
     };
     ui.app.sync(&host.agent);
-    let said: String = turn.message.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+    let said: String =
+        picture::shown(&turn.message).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
     if turn.context.is_none() && turn.files.is_none() {
         let why = turn.unkept.unwrap_or_default();
         return ui.app.notice(label, &format!("“{said}” stays: nothing was kept from before it. {why}"));
@@ -348,6 +354,30 @@ fn copy_answer(ui: &mut Ui, host: &Host) {
         Err(e) => e.to_string(),
     };
     ui.app.notice("copy", &said);
+}
+
+/// Takes the mouse from the terminal, or gives it back. It is the same at the next start.
+fn switch_mouse(ui: &mut Ui, host: &Host) -> io::Result<()> {
+    let on = ui.app.screen.window.is_none();
+    settings::set("mouse", if on { "on" } else { "off" });
+    if !on {
+        ui.app.give_mouse_back()?;
+        ui.app.notice("mouse", "The terminal has the mouse again: it scrolls and marks as it does elsewhere.");
+        return Ok(());
+    }
+    ui.app.screen.clear()?;
+    ui.app.take_mouse();
+    if host.agent.transcript().is_empty() {
+        show_opening(ui, host);
+    } else {
+        show_session(ui, host);
+    }
+    ui.app.notice(
+        "mouse",
+        "What you mark is copied when you let go. Two clicks mark a word, three a line, and the wheel scrolls.\n\
+         The terminal still marks by itself while you hold Option, Shift or Fn. /mouse gives the mouse back to it.",
+    );
+    Ok(())
 }
 
 /// Shows the folders commands may write in, adds one or takes one back.
@@ -512,7 +542,7 @@ fn show_context(ui: &mut Ui, host: &Host) {
         if let Some(rate) = usage.hit_rate() {
             let parts = [(usage.cache_read, "read"), (usage.cache_write, "written"), (usage.input, "not cached")];
             let parts = parts.map(|(n, what)| format!("{} {what}", short(n))).join(", ");
-            let line = Line::of(format!("  CACHE {rate:>3}%  "), Ink::Full).with(format!("{label:<11}"), Ink::Mute);
+            let line = Line::of(format!("  CACHE {rate:>5.1}%  "), Ink::Full).with(format!("{label:<11}"), Ink::Mute);
             lines.push(line.with(parts, Ink::Dim));
         }
     }

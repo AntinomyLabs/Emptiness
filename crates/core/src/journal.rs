@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::changes::Change;
+use crate::picture;
 use crate::provider::{Thinking, Usage};
 use crate::sandbox::Access;
-use crate::transcript::{Edit, Raw, role};
+use crate::transcript::{Edit, Raw, role, text_in};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -115,6 +116,9 @@ pub struct Finished {
     /// The file with everything it printed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
+    /// What the model looked at with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<PathBuf>,
     /// What became of the jobs it was to end before it ran.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stopped: Vec<String>,
@@ -179,16 +183,17 @@ fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
             let results = values.get(i + 1).map(blocks).unwrap_or_default();
             for call in blocks(v).iter().filter(|b| b["type"] == "tool_use") {
                 let result = results.iter().find(|r| r["tool_use_id"] == call["id"]);
-                let text = result.and_then(|r| r["content"].as_str()).unwrap_or_default();
-                records.push(Record::Command(command_from(&call["input"], text)));
+                let text = result.map(|r| text_in(&r["content"])).unwrap_or_default();
+                records.push(Record::Command(command_from(&call["input"], &text)));
             }
         } else if role(item) == "user" {
             let blocks = blocks(v);
             let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str());
             let text = text.collect::<Vec<_>>().join("\n");
             let text = text.rsplit_once("</environment>").map_or(text.as_str(), |t| t.1).trim();
-            // An image is something the model put there to look at.
-            let by_person = !text.starts_with("[harness]") && blocks.iter().all(|b| b["type"] == "text");
+            // An image the text does not name is something the model put there to look at.
+            let by_person = !text.starts_with("[harness]")
+                && (!picture::named_in(text).is_empty() || blocks.iter().all(|b| b["type"] == "text"));
             if by_person && !text.is_empty() {
                 records.push(Record::Message { text: text.into() });
             }
