@@ -136,11 +136,11 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
     let history = r.agent.history();
     let kinds: Vec<_> = history.iter().map(|r| serde_json::to_value(r).unwrap()["kind"].clone()).collect();
     let round = ["round", "command"];
-    let expected =
-        [&["began", "message"][..], &round, &["update"], &round, &["edited", "answer", "round", "changed", "ended"]]
-            .concat();
+    let (begin, end) = (["began", "message", "note"], ["edited", "note", "answer", "round", "changed", "ended"]);
+    let expected = [&begin[..], &round, &["note", "update"], &round, &end].concat();
     assert_eq!(kinds, expected);
-    let Record::Edited { edit, .. } = &history[7] else { panic!("{history:#?}") };
+    let edit = history.iter().find_map(|r| if let Record::Edited { edit, .. } = r { Some(edit) } else { None });
+    let edit = edit.unwrap_or_else(|| panic!("{history:#?}"));
     assert!(edit.removed[0].starts_with("output: 1 2 3"), "{edit:?}");
 }
 
@@ -200,6 +200,30 @@ async fn a_lost_connection_and_an_overload_are_retried() {
     assert_eq!(r.sent(0)["messages"], r.sent(2)["messages"]);
     assert_eq!(r.agent.transcript().items().len(), 2);
     assert_eq!(r.seen().iter().filter(|e| matches!(e, Event::Retrying { .. })).count(), 2);
+    let history = r.agent.history();
+    let failed: Vec<&str> = history
+        .iter()
+        .filter_map(|h| if let Record::Retried { why, .. } = h { Some(why.as_str()) } else { None })
+        .collect();
+    assert_eq!((failed.len(), failed[1]), (2, "Overloaded"));
+}
+
+#[tokio::test]
+async fn the_journal_has_everything_the_model_was_told() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "echo hi") } else { say("Done.") }]);
+    let mut r = rig("told", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    r.agent.turn("again").await.unwrap();
+    let history = r.agent.history();
+    let tools = history.iter().filter_map(|h| if let Record::Began { tool, .. } = h { Some(tool) } else { None });
+    let tools: Vec<_> = tools.map(|tool| tool.as_ref().map(|t| t["name"].clone())).collect();
+    assert_eq!(tools, [Some("bash".into()), None], "once is enough");
+    let notes = history.iter().filter_map(|h| if let Record::Note { text } = h { Some(text.as_str()) } else { None });
+    let notes: Vec<&str> = notes.collect();
+    assert_eq!(notes.len(), 2, "{notes:#?}");
+    let first = r.sent(1)["messages"][0].to_string();
+    assert!(first.contains(&serde_json::to_string(notes[0]).unwrap().trim_matches('"').to_string()), "{first}");
+    assert!(notes[1].starts_with("[harness] round 1"), "{}", notes[1]);
 }
 
 #[tokio::test]

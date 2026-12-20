@@ -252,7 +252,12 @@ impl<W: Write> App<W> {
                     self.notice("undo", format!("Taken back.\n{}", names(files)).trim_end())
                 }
                 Record::Redone { files } => self.notice("redo", format!("Brought back.\n{}", names(files)).trim_end()),
-                Record::Began { .. } | Record::Changed { .. } | Record::Unkept { .. } | Record::Ended => {}
+                Record::Began { .. }
+                | Record::Note { .. }
+                | Record::Retried { .. }
+                | Record::Changed { .. }
+                | Record::Unkept { .. }
+                | Record::Ended => {}
             }
         }
         self.end_stream();

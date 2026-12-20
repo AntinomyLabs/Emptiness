@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{Agent, listed};
+use crate::bash;
 use crate::journal::Record;
 use crate::session::Told;
 use crate::transcript::Raw;
@@ -29,7 +30,8 @@ impl Agent {
     pub(super) async fn begin_turn(&mut self) -> io::Result<()> {
         let context = self.context()?;
         let context = self.aside(move |undo| undo.begin(&context)).await.flatten();
-        self.log(Record::Began { context });
+        let tool = self.transcript.is_empty().then(bash::spec);
+        self.log(Record::Began { context, tool });
         Ok(())
     }
 

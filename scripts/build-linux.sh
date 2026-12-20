@@ -6,7 +6,8 @@ set -eu
 if [ "${1:-}" != inside ]; then
     cd "$(dirname "$0")/.."
     mkdir -p target/linux
-    exec docker run --rm -v "$PWD":/src:ro -v "$PWD/target/linux":/out \
+    commit=$(git describe --always --dirty --exclude '*' 2>/dev/null || true)
+    exec docker run --rm -e EMPTINESS_COMMIT="$commit" -v "$PWD":/src:ro -v "$PWD/target/linux":/out \
         -v emptiness-linux-build:/build rust:1-alpine sh /src/scripts/build-linux.sh inside
 fi
 

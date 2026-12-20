@@ -250,6 +250,10 @@ pub struct Reply {
     pub usage: Usage,
     /// The one that answered, by the server's account. Empty when it does not say.
     pub model: String,
+    /// Who ran the model, where the server passes requests on. Empty when it does not say.
+    pub served_by: String,
+    /// The server's name for this reply.
+    pub id: String,
 }
 
 /// What arrives while the reply is being written.

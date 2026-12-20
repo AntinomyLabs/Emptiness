@@ -14,6 +14,7 @@ RUNTA_TOKEN set, `uvx --from 'harbor[runta]'` and `-e runta`. The results are in
 """
 
 import json
+import mimetypes
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from harbor.models.trajectories import Trajectory
 
 PROGRAMS = Path(__file__).resolve().parent.parent / "target" / "linux"
 LONGEST_TEXT = 20_000
+SERVERS = {"AI_GATEWAY": "Vercel AI Gateway", "DEEPSEEK": "DeepSeek", "ANTHROPIC": "Anthropic"}
 
 
 class Emptiness(BaseInstalledAgent):
@@ -52,13 +54,14 @@ class Emptiness(BaseInstalledAgent):
         # The session is written where Harbor collects it, so that it is there after a timeout too.
         folders = f"~/.emptiness {logs}/trace {logs}/sessions"
         prepare = f"mkdir -p {folders} && ln -sfn {logs}/trace {logs}/sessions ~/.emptiness/"
-        # The container is the sandbox.
-        options = f"-p --yolo --model {shlex.quote(self.model_name)} {self.build_cli_flags()}"
+        command = f"emptiness {self.arguments()} -- {shlex.quote(instruction)}"
         await self.exec_as_agent(
-            environment,
-            f"{prepare} && emptiness {options} -- {shlex.quote(instruction)} 2>&1 </dev/null | tee {logs}/answer.txt",
-            env=self.sign_in(),
+            environment, f"{prepare} && {command} 2>&1 </dev/null | tee {logs}/answer.txt", env=self.sign_in()
         )
+
+    def arguments(self):
+        # The container is the sandbox.
+        return f"-p --yolo --model {shlex.quote(self.model_name)} {self.build_cli_flags()}"
 
     def sign_in(self):
         """The key and the server of the model's provider, and of no other."""
@@ -85,7 +88,12 @@ class Emptiness(BaseInstalledAgent):
                 "name": self.name(),
                 "version": self.version() or "unknown",
                 "model_name": self.model_name,
-                "extra": {"server": self._get_env(f"{self.owner()}_BASE_URL") or "the provider's own"},
+                "tool_definitions": [definition(r["tool"]) for r in records if r.get("tool")] or None,
+                "extra": {
+                    "server": self._get_env(f"{self.owner()}_BASE_URL") or SERVERS[self.owner()],
+                    "served_by": sorted({r["served_by"] for r in rounds if r.get("served_by")}),
+                    "arguments": self.arguments(),
+                },
             }
             metrics = {
                 "total_prompt_tokens": context.n_input_tokens,
@@ -101,7 +109,7 @@ class Emptiness(BaseInstalledAgent):
 
     def steps(self, records):
         """What happened, the way Harbor shows it: a step for every message of the person and every answered request."""
-        steps, thoughts, said = [], [], []
+        steps, thoughts, said, reply = [], [], [], None
 
         def add(record, **step):
             at = datetime.fromtimestamp(record["at"], timezone.utc).isoformat()
@@ -113,6 +121,11 @@ class Emptiness(BaseInstalledAgent):
             match record["kind"]:
                 case "message":
                     add(record, source="user", message=record["text"])
+                    reply = None
+                case "note" if reply:  # The model reads it with the results of its commands.
+                    reply.setdefault("observation", {"results": []})["results"].append({"content": record["text"]})
+                case "note":
+                    add(record, source="system", message=record["text"])
                 case "thought":
                     thoughts.append(record["text"])
                 case "update" | "answer":
@@ -132,6 +145,7 @@ class Emptiness(BaseInstalledAgent):
                             "completion_tokens": record["usage"]["output"],
                             "cost_usd": record["cost"],
                         },
+                        "extra": {key: record[key] for key in ("id", "served_by") if record.get(key)} or None,
                     }
                     add(record, source="agent", **step)
                     reply, thoughts, said = steps[-1], [], []
@@ -141,10 +155,10 @@ class Emptiness(BaseInstalledAgent):
                     arguments = {key: record[key] for key in ("command", "description")}
                     calls.append({"tool_call_id": call, "function_name": "bash", "arguments": arguments})
                     results = reply.setdefault("observation", {"results": []})["results"]
-                    results.append({"source_call_id": call, "content": self.output(record)})
+                    results.append({"source_call_id": call, "content": self.with_pictures(record)})
                     # The model did not see these, so they belong to no call.
                     changes = [f"{c['kind']} {c['path']}\n{shortened(c['patch'])}" for c in record.get("changes", [])]
-                    results.extend({"content": change} for change in changes)
+                    results.extend({"content": change, "extra": {"seen_by_model": False}} for change in changes)
                 case "edited":
                     before, after = (
                         f"{record['edit'][f'messages_{when}']} messages, {record['edit'][f'tokens_{when}']} tokens"
@@ -152,9 +166,20 @@ class Emptiness(BaseInstalledAgent):
                     )
                     message = f"The model edited its context: {before} -> {after}"
                     add(record, source="system", message=message, extra=record)
-                case "edit_refused" | "missed" | "stopped":
+                case "edit_refused" | "missed" | "retried" | "stopped":
                     add(record, source="system", message=f"{record['kind']}: {record.get('why', '')}", extra=record)
         return steps
+
+    def with_pictures(self, command):
+        """What a command printed, and the pictures the model looked at with it."""
+        text, parts = self.output(command), []
+        for picture in command.get("pictures", []):
+            # Such as ~/.emptiness/sessions/<id>/images/1.png. Harbor looks for it beside the trajectory.
+            path = Path("sessions", *Path(picture).parts[-3:])
+            kind = mimetypes.guess_type(path)[0]
+            if kind and (self.logs_dir / path).is_file():
+                parts.append({"type": "image", "source": {"media_type": kind, "path": str(path)}})
+        return [{"type": "text", "text": text}, *parts] if parts else text
 
     def output(self, command):
         """How a command ended and what it printed, without the middle if that is long."""
@@ -162,6 +187,12 @@ class Emptiness(BaseInstalledAgent):
         file = self.logs_dir.joinpath("sessions", *Path(command.get("output") or "-").parts[-3:])
         text = file.read_text(errors="replace") if file.is_file() else "\n".join(command.get("last", []))
         return f"[{command['result']}, {command['seconds']:.1f}s]\n{shortened(text)}"
+
+
+def definition(tool):
+    """The tool in the form that Harbor expects."""
+    about = {"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]}
+    return {"type": "function", "function": about}
 
 
 def shortened(text):

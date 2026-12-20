@@ -266,6 +266,8 @@ struct Assembly {
     calls: Vec<Call>,
     usage: Usage,
     model: String,
+    served_by: String,
+    id: String,
     stop: String,
     refusal: String,
     finished: bool,
@@ -280,6 +282,8 @@ impl Assembly {
             calls: Vec::new(),
             usage: Usage::default(),
             model: String::new(),
+            served_by: String::new(),
+            id: String::new(),
             stop: String::new(),
             refusal: String::new(),
             finished: false,
@@ -291,6 +295,7 @@ impl Assembly {
             "message_start" => {
                 count(&mut self.usage, &v["message"]["usage"]);
                 self.model = v["message"]["model"].as_str().unwrap_or_default().to_string();
+                self.id = v["message"]["id"].as_str().unwrap_or_default().to_string();
             }
             "content_block_start" => {
                 let mut block = v["content_block"].clone();
@@ -340,6 +345,8 @@ impl Assembly {
                 count(&mut self.usage, &v["usage"]);
                 self.stop = v["delta"]["stop_reason"].as_str().unwrap_or_default().to_string();
                 self.refusal = v["delta"]["stop_details"]["category"].as_str().unwrap_or("unspecified").to_string();
+                let routing = &v["provider_metadata"]["gateway"]["routing"];
+                self.served_by = routing["finalProvider"].as_str().unwrap_or_default().to_string();
             }
             "message_stop" => self.finished = true,
             _ => {}
@@ -382,7 +389,16 @@ impl Assembly {
         }
         let text = self.blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
         let message = (!self.blocks.is_empty()).then(|| message("assistant", Value::Array(self.blocks)));
-        Reply { message, calls: self.calls, text, stop, usage: self.usage, model: self.model }
+        Reply {
+            message,
+            calls: self.calls,
+            text,
+            stop,
+            usage: self.usage,
+            model: self.model,
+            served_by: self.served_by,
+            id: self.id,
+        }
     }
 }
 
@@ -415,6 +431,16 @@ mod tests {
 
     fn delta(d: Value) -> Value {
         json!({"type": "content_block_delta", "delta": d})
+    }
+
+    #[test]
+    fn a_server_that_passes_requests_on_says_who_answered() {
+        let routing = json!({"resolvedProvider": "planned", "finalProvider": "answered"});
+        let end = json!({"type": "message_delta", "provider_metadata": {"gateway": {"routing": routing}}});
+        let begin = json!({"type": "message_start", "message": {"id": "gen_1", "model": "m-1"}});
+        let (reply, _) = assemble(Thinking::Plain, &[begin.clone(), end]);
+        assert_eq!((&*reply.id, &*reply.model, &*reply.served_by), ("gen_1", "m-1", "answered"));
+        assert_eq!(assemble(Thinking::Plain, &[begin]).0.served_by, "");
     }
 
     #[test]

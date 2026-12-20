@@ -452,7 +452,7 @@ pub fn turns(records: &[Record]) -> (Vec<Turn>, Vec<Turn>) {
     };
     for record in records {
         match record {
-            Record::Began { context } => {
+            Record::Began { context, .. } => {
                 cut_off(&mut done, open);
                 (marked, open) = (true, true);
                 done.push(Turn { context: context.clone(), ..Turn::default() });
@@ -626,7 +626,7 @@ mod tests {
                 let status = Command::new("bash").args(["-c", command]).current_dir(&self.cwd).status().unwrap();
                 assert!(status.success(), "{command}");
             }
-            let began = [Record::Began { context }, Record::Message { text: "do it".into() }];
+            let began = [Record::Began { context, tool: None }, Record::Message { text: "do it".into() }];
             let turn = turns(&[&began[..], &self.undo.finish()].concat()).0.pop()?;
             assert_eq!(self.undo.kept(turn.context.as_ref()?).unwrap(), b"a context");
             assert_eq!(turn.message, "do it");
@@ -832,7 +832,7 @@ mod tests {
         assert_eq!(names(&records), ("ac".into(), "".into()));
 
         // Since turns are marked, those that changed no file are known too, and what is said during one is part of it.
-        let began = |n: &str| Record::Began { context: Some(n.into()) };
+        let began = |n: &str| Record::Began { context: Some(n.into()), tool: None };
         let said = |n: &str| Record::Message { text: n.into() };
         records.extend([began("1"), said("d"), said("more"), changed("d"), began("2"), said("e"), undone.clone()]);
         let (done, taken_back) = turns(&records);

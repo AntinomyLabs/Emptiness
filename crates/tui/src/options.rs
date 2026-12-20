@@ -65,7 +65,9 @@ pub async fn parse() -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("emptiness {}", env!("CARGO_PKG_VERSION"));
+                // The commit it was built from, where the build names one.
+                let commit = option_env!("EMPTINESS_COMMIT").map_or_else(String::new, |commit| format!("+{commit}"));
+                println!("emptiness {}{commit}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "-c" | "--continue" => resume = true,

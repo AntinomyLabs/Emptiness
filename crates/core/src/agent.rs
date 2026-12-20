@@ -247,7 +247,9 @@ impl Agent {
                 picture::shown(text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
         }
         if self.transcript.is_empty() {
-            self.transcript.push_user(&(self.session.environment(&self.sandbox) + text));
+            let environment = self.session.environment(&self.sandbox);
+            self.transcript.push_user(&(environment.clone() + text));
+            self.log(Record::Note { text: environment });
             self.meta.told.limits = limits;
         } else {
             self.transcript.push_user(text);
@@ -259,6 +261,7 @@ impl Agent {
         self.jobs(); // an end that began this turn is told
         for ran in std::mem::take(&mut self.meta.told.ran).into_iter().chain(ended) {
             self.transcript.push_user(&ran);
+            self.log(Record::Note { text: ran });
         }
         self.note_stale();
         self.flush_notes();
@@ -410,6 +413,7 @@ impl Agent {
         if !self.meta.told.notes.is_empty() {
             let text = std::mem::take(&mut self.meta.told.notes).join("\n");
             self.transcript.push_note(&text, self.model.system_notes);
+            self.log(Record::Note { text });
         }
     }
 
@@ -460,7 +464,8 @@ impl Agent {
         let cost = self.model.cost(u);
         m.cost += cost + std::mem::take(&mut *self.spent_aside.lock().unwrap());
         let round = m.round;
-        self.log(Record::Round { round, usage: *u, cost, model: reply.model.clone() });
+        let (model, served_by, id) = (reply.model.clone(), reply.served_by.clone(), reply.id.clone());
+        self.log(Record::Round { round, usage: *u, cost, model, served_by, id });
         self.emit(Event::Meter(self.meter()));
         if let Some(miss) = miss {
             self.log(Record::Missed(miss.clone()));
@@ -496,6 +501,7 @@ impl Agent {
                 return Ok(Err(End::Stopped(explain(&failure))));
             }
             let wait = failure.retry_after.unwrap_or(self.retry_after * (1 << (*tried - 1).min(5)));
+            self.log(Record::Retried { why: failure.text.clone(), wait: wait.as_secs_f64() });
             self.emit(Event::Retrying { why: failure.text, wait });
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}

@@ -23,9 +23,16 @@ pub enum Record {
     /// A turn begins, with this context: a file in the repository of [`crate::undo`], if it could be kept.
     Began {
         context: Option<String>,
+        /// The tool as the model knows it, when the session is new.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<Value>,
     },
     /// What the person said.
     Message {
+        text: String,
+    },
+    /// What the harness told the model, such as how the last round went.
+    Note {
         text: String,
     },
     Thought {
@@ -55,6 +62,17 @@ pub enum Record {
         /// The one that answered, by the server's account.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         model: String,
+        /// Who ran the model, where the server passes requests on and says so.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        served_by: String,
+        /// The server's name for the reply.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
+    },
+    /// A request failed and is sent again after this many seconds.
+    Retried {
+        why: String,
+        wait: f64,
     },
     /// The cache did not have what the request before had sent.
     Missed(Miss),
@@ -235,7 +253,14 @@ mod tests {
         let records = [
             Record::Message { text: "two\nlines".into() },
             Record::Command(Finished { command: "ls".into(), changes: vec![change], ..Finished::default() }),
-            Record::Round { round: 1, usage: Usage::default(), cost: 0.1, model: "m-1".into() },
+            Record::Round {
+                round: 1,
+                usage: Usage::default(),
+                cost: 0.1,
+                model: "m-1".into(),
+                served_by: String::new(),
+                id: "r-1".into(),
+            },
             Record::Interrupted,
         ];
         let journal = Journal::open(&dir, &[], Thinking::Plain).unwrap();
