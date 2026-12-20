@@ -964,3 +964,18 @@ fn images_are_shown_where_they_belong() {
     assert_eq!(sent(&mut r.app, wheel(MouseEventKind::ScrollUp)), (1, 0));
     assert_eq!(sent(&mut r.app, wheel(MouseEventKind::ScrollDown)), (1, 1));
 }
+
+#[test]
+fn a_command_that_has_ended_does_not_speak_for_the_person() {
+    let mut r = rig("news", 60, 60);
+    r.app.begin_turn("run it");
+    r.app.end_turn(End::Done);
+    r.app.begin_turn("[harness] 4711 has ended: make all");
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l == "■ A COMMAND IS OVER").unwrap();
+    assert_eq!(shown[at + 1], "  4711 has ended: make all");
+    assert_eq!(shown.iter().filter(|l| l.starts_with("■ YOU")).count(), 1);
+    r.app.end_turn(End::Done);
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.input.text(), "run it");
+}

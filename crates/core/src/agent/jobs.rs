@@ -40,8 +40,15 @@ impl Agent {
         self.jobs().iter().flat_map(Job::heads).map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
     }
 
-    /// Ends processes that commands left running, and what those started. Returns what became of each.
+    /// The person ends something that commands left running. Returns what became of each.
     pub async fn stop_jobs(&mut self, ids: &[i32]) -> Vec<String> {
+        let said = self.end_jobs(ids).await;
+        self.long.retain(|long| !ids.contains(&long.running.session)); // no news for the model
+        said
+    }
+
+    /// Ends processes that commands left running, and what those started. Returns what became of each.
+    pub(super) async fn end_jobs(&mut self, ids: &[i32]) -> Vec<String> {
         let mut said = Vec::new();
         for id in ids {
             let mut jobs = self.jobs().to_vec();
@@ -68,10 +75,13 @@ impl Agent {
         self.show_jobs();
         // The program may be killed before the round is over. The job goes on.
         let _ = self.session.save(&self.meta);
-        Some(format!("\n[still running: {}. To end it later, name its number in `stop`]", heads.join(", ")))
+        let heads = heads.join(", ");
+        Some(format!(
+            "\n[still running: {heads}. Give bash its number as `wait` to wait for it, or as `stop` to end it]"
+        ))
     }
 
-    fn show_jobs(&mut self) {
+    pub(super) fn show_jobs(&mut self) {
         let jobs = self.jobs().to_vec();
         self.emit(Event::Jobs(jobs));
     }

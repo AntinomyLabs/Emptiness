@@ -20,3 +20,6 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 anthropic = { workspace = true, features = ["reqwest-0_13"] }
 webpki-root-certs = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

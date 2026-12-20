@@ -73,8 +73,9 @@ impl Ui {
         Ok(Self { app, leaving: false, aside: None, asides: FuturesUnordered::new(), title: String::new(), keys: None })
     }
 
-    /// Waits until the person wants something.
-    pub async fn next_action(&mut self) -> io::Result<Action> {
+    /// Waits until the person wants something, or there is `news` for the model.
+    pub async fn next_action(&mut self, news: impl Future<Output = String>) -> io::Result<Action> {
+        let mut news = std::pin::pin!(news);
         loop {
             let due = self.draw()?;
             tokio::select! {
@@ -85,6 +86,7 @@ impl Ui {
                     }
                 }
                 Some(answer) = self.asides.next() => self.app.answer_aside(answer),
+                text = &mut news => return Ok(Action::Send(text)),
                 _ = sleep_until(due) => {}
             }
         }

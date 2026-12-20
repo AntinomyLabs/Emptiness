@@ -5,6 +5,7 @@ mod aside;
 mod cache;
 mod commands;
 mod jobs;
+mod long;
 mod turns;
 
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Cancel;
 use crate::ask::Person;
 use crate::auth::Accounts;
+use crate::bash;
 use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
@@ -28,6 +30,7 @@ use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, Transcript, message, said};
 use crate::undo::Undo;
 use cache::CacheEntry;
+use long::Long;
 
 pub use aside::{Answer, Aside};
 pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
@@ -38,6 +41,8 @@ const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
 const ATTEMPTS: u32 = 6;
 /// How often it is tried when no answer comes: for about a quarter of an hour.
 const REACHES: u32 = 30;
+/// How a message begins that is not from the person.
+pub const HARNESS: &str = "[harness] ";
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
 /// How many files the model is told about by name at once.
 const NAMED: usize = 20;
@@ -113,6 +118,8 @@ pub struct Agent {
     pub refresh_after: Option<Duration>,
     /// The wait before a failed request is tried again. It doubles each time, five times at most.
     pub retry_after: Duration,
+    /// How long a call waits for a command before it returns, and the command goes on.
+    pub patience: Duration,
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
@@ -127,6 +134,10 @@ pub struct Agent {
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
+    /// Commands that took longer than their call.
+    long: Vec<Long>,
+    /// The last turn ended by itself, so the model goes on when one of them has ended.
+    goes_on_alone: bool,
     /// What questions on the side have cost and is not in `meta` yet.
     spent_aside: Arc<Mutex<f64>>,
     /// The context was edited since the last request.
@@ -163,6 +174,7 @@ impl Agent {
             inbox: Inbox::default(),
             refresh_after: Some(REFRESH_AFTER),
             retry_after: Duration::from_secs(1),
+            patience: bash::PATIENCE,
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
@@ -174,6 +186,8 @@ impl Agent {
             undo,
             ends: Vec::new(),
             cache_entry: None,
+            long: Vec::new(),
+            goes_on_alone: false,
             spent_aside: Arc::default(),
             _lock: lock,
             events,
@@ -241,7 +255,9 @@ impl Agent {
             self.note_limits();
         }
         // Not among the notes: what a command printed is not for the harness to say.
-        for ran in std::mem::take(&mut self.meta.told.ran) {
+        let ended = self.ended_meanwhile().await;
+        self.jobs(); // an end that began this turn is told
+        for ran in std::mem::take(&mut self.meta.told.ran).into_iter().chain(ended) {
             self.transcript.push_user(&ran);
         }
         self.note_stale();
@@ -255,6 +271,7 @@ impl Agent {
         self.transcript.save()?;
         self.session.save(&self.meta)?;
         self.finish_turn().await;
+        self.goes_on_alone = matches!(end, Ok(End::Done));
         match &end {
             Ok(End::Interrupted) => self.log(Record::Interrupted),
             Ok(End::Stopped(why)) => self.log(Record::Stopped { why: why.clone() }),

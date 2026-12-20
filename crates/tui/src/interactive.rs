@@ -46,7 +46,7 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
         let action = match message.take_if(|_| !ui.leaving) {
             _ if ui.leaving => Action::Quit,
             Some(text) => Action::Send(text),
-            None => ui.next_action().await?,
+            None => ui.next_action(host.agent.next_end()).await?,
         };
         match action {
             Action::Quit if commands::leave_jobs(&mut ui, host).await? => break,

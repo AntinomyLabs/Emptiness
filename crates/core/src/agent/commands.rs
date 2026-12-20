@@ -1,11 +1,13 @@
 //! Runs what the model asks for, inside the sandbox unless the person allows more.
 
+use std::future::pending;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use super::long::{Long, enough};
 use super::{Agent, End, Event};
 use crate::bash;
 use crate::changes::Snapshot;
@@ -16,6 +18,7 @@ use crate::provider::Call;
 use crate::sandbox::Access;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
+const NOT_YET: &str = "[not run: what the call before it waited for goes on]";
 const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
                              command needs to leave it too, send the same command again, and the person is asked]";
 
@@ -23,9 +26,11 @@ const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside 
 const PERSONS_ROWS: usize = 30;
 
 /// What became of a call, with the text the model reads about it.
-enum Outcome {
+pub(super) enum Outcome {
     /// The command ran. Whether it did well is in the text. The images are those it was to show.
     Ran(String, Vec<PathBuf>),
+    /// It is not over yet, and what comes after it may need it.
+    GoesOn(String),
     NotRun(String),
     /// The person stopped it, and with it everything after it.
     Stopped(&'static str),
@@ -36,18 +41,29 @@ impl Agent {
     /// person stopped them.
     pub(super) async fn run_calls(&mut self, calls: Vec<Call>) -> io::Result<(Value, bool)> {
         let mut results = Vec::new();
-        let mut stopped = false;
+        let (mut stopped, mut goes_on) = (false, false);
         for (i, call) in calls.into_iter().enumerate() {
             let outcome = match &call.input {
                 _ if stopped => Outcome::Stopped(INTERRUPTED),
+                _ if goes_on => Outcome::NotRun(NOT_YET.into()),
                 Ok(input) => self.run_command(input, i + 1).await,
                 Err(why) => Outcome::NotRun(why.clone()),
             };
+            let news = match outcome {
+                Outcome::Ran(..) | Outcome::GoesOn(_) => {
+                    self.ended_meanwhile().await.map(|text| format!("\n\n{text}")).unwrap_or_default()
+                }
+                _ => String::new(),
+            };
             let (content, failed) = match outcome {
-                Outcome::Ran(text, pictures) if pictures.is_empty() => (text.into(), false),
+                Outcome::Ran(text, pictures) if pictures.is_empty() => ((text + &news).into(), false),
                 Outcome::Ran(text, pictures) => {
                     let shown = pictures.iter().map(|path| picture::block(path));
-                    ([json!({"type": "text", "text": text})].into_iter().chain(shown).collect(), false)
+                    ([json!({"type": "text", "text": text + &news})].into_iter().chain(shown).collect(), false)
+                }
+                Outcome::GoesOn(text) => {
+                    goes_on = true;
+                    ((text + &news).into(), false)
                 }
                 Outcome::NotRun(why) => (why.into(), true),
                 Outcome::Stopped(why) => {
@@ -66,6 +82,13 @@ impl Agent {
 
     /// Runs one command, the `number`th of this round.
     async fn run_command(&mut self, input: &bash::Input, number: usize) -> Outcome {
+        let mut waited = String::new();
+        if let Some(id) = input.wait {
+            match self.wait_for(id, &input.description).await {
+                Outcome::Ran(text, _) if !input.command.trim().is_empty() => waited = text + "\n",
+                outcome => return outcome,
+            }
+        }
         let access = match self.permission(input).await {
             Ok(access) => access,
             Err(outcome) => {
@@ -75,7 +98,7 @@ impl Agent {
                 return outcome;
             }
         };
-        let stopped = self.stop_jobs(&input.stop).await;
+        let stopped = self.end_jobs(&input.stop).await;
         self.keep_files(&input.command).await;
         self.look_at_ports(&input.command).await;
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
@@ -84,14 +107,21 @@ impl Agent {
                 if !stopped.is_empty() {
                     out.text = format!("[{}]\n{}", stopped.join("; "), out.text);
                 }
+                out.text.insert_str(0, &waited);
                 let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
-                if input.access == Some(Access::Full) && access.is_none() && out.code != Some(0) {
+                if input.access == Some(Access::Full) && access.is_none() && out.failed() {
                     out.text += ONLY_PROGRAMS;
-                } else if sandboxed && out.code != Some(0) {
+                } else if sandboxed && out.failed() {
                     out.text += &self.why_blocked(&input.command, &out.text);
                 }
                 let left = self.remember_job(&input.command, out.session).await;
-                Outcome::Ran(out.text + &left.unwrap_or_default(), pictures)
+                match out.rest {
+                    Some(running) => {
+                        self.long.push(Long { command: input.command.clone(), running });
+                        Outcome::GoesOn(out.text)
+                    }
+                    None => Outcome::Ran(out.text + &left.unwrap_or_default(), pictures),
+                }
             }
             Ok(None) => Outcome::Stopped("[interrupted by the person before this finished]"),
             Err(e) => Outcome::NotRun(format!("bash could not be started: {e}")),
@@ -102,12 +132,7 @@ impl Agent {
     /// message.
     pub async fn run_for_person(&mut self, command: &str) -> io::Result<End> {
         self.cancel.reset();
-        let input = bash::Input {
-            command: command.into(),
-            description: "run by you".into(),
-            timeout_s: Some(bash::MAX_TIMEOUT_S),
-            ..bash::Input::default()
-        };
+        let input = bash::Input { command: command.into(), description: "run by you".into(), ..bash::Input::default() };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let path = self.session.dir.join("outputs").join(format!("person_{now}.txt"));
         let (said, end) = match self.execute(&input, Some(Access::Full), &path, &[], true).await {
@@ -147,20 +172,19 @@ impl Agent {
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
                 command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
-                let cancel = self.cancel.clone();
-                self.keeping_cache(bash::run(command, input.timeout_s, path, &cancel)).await
+                let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
+                let enough = async {
+                    if by_person {
+                        pending().await // whoever runs it themself sees it, and can stop it
+                    }
+                    enough.await;
+                };
+                self.keeping_cache(bash::run(command, input.timeout_s, enough, path, &cancel)).await
             }
             Err(e) => Err(e),
         };
         let (result, ok, took) = match &outcome {
-            Ok(Some(out)) => {
-                let result = match (out.timed_out, out.code) {
-                    (true, _) => "timeout".into(),
-                    (_, Some(code)) => format!("exit {code}"),
-                    (_, None) => "signal".into(),
-                };
-                (result, out.code == Some(0) && !out.timed_out, out.took)
-            }
+            Ok(Some(out)) => (out.result(), !out.failed(), out.took),
             Ok(None) => ("stopped".into(), false, started.elapsed()),
             Err(_) => ("not run".into(), false, Duration::ZERO),
         };

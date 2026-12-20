@@ -2,8 +2,8 @@
 
 use std::io::{self, Read};
 
-use emptiness_core::End;
 use emptiness_core::transcript::{role, text_of};
+use emptiness_core::{End, bash};
 
 use crate::ended;
 use crate::format::{dollars, short};
@@ -16,8 +16,10 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     if message.trim().is_empty() {
         return Err("there is no message".into());
     }
-    host.agent
-        .note("nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work.");
+    host.agent.note(
+        "nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work. A command \
+               that is still running when you are done ends with it, unless you started it detached.",
+    );
     let end = {
         let turn = std::pin::pin!(host.agent.turn(&message));
         tokio::select! {
@@ -25,6 +27,8 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
             _ = ended() => return Err("interrupted".into()),
         }
     };
+    // A command that the model waited for until the end, and did not mean to leave behind.
+    bash::kill_running();
     let answer = host.agent.transcript().items().last().filter(|m| role(m) == "assistant").map(|m| text_of(m));
     match end {
         End::Done => {

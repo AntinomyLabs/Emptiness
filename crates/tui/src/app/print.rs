@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::time::Duration;
 
+use emptiness_core::agent::HARNESS;
 use emptiness_core::transcript::{Edit, SAID};
 use emptiness_core::{Answer, Finished, Miss, Record, picture};
 
@@ -93,7 +94,11 @@ impl<W: Write> App<W> {
         self.print(lines);
     }
 
+    /// What a turn begins with: the person's message, or news of a command that went on.
     pub(super) fn print_user_message(&mut self, text: &str) {
+        if let Some(news) = text.strip_prefix(HARNESS) {
+            return self.notice("a command is over", news);
+        }
         self.turns += 1;
         let number = Line::of(format!("({:02})", self.turns), Ink::Dim);
         let bold = Style { bold: true, ..Style::default() };

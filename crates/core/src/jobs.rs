@@ -69,6 +69,15 @@ impl Job {
         self.processes.iter().any(|known| about(known.id).is_some_and(|p| p.is(known)))
     }
 
+    pub fn session(&self) -> i32 {
+        self.session
+    }
+
+    /// The number the model knows it by.
+    pub fn number(&self) -> i32 {
+        self.heads().next().map_or(self.session, |process| process.id)
+    }
+
     pub fn processes(&self) -> &[Process] {
         &self.processes
     }

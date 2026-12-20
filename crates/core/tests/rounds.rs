@@ -909,6 +909,148 @@ async fn the_model_hears_of_a_job_it_has_forgotten() {
     assert_eq!(r.agent.stop_jobs(&[id, 1]).await, [format!("stopped {running}"), "1 is not running as a job".into()]);
 }
 
+/// The number in `goes on as 4711. …`, which a command that takes long is known by.
+fn number(body: &Value) -> i32 {
+    let text = body["messages"].to_string();
+    text.split("goes on as ").nth(1).expect(&text).split('.').next().unwrap().parse().unwrap()
+}
+
+/// What the calls of round `n` returned.
+fn results(body: &Value) -> Vec<String> {
+    let messages = body["messages"].as_array().unwrap();
+    let last = messages.iter().rfind(|m| m["content"][0]["type"] == "tool_result").unwrap();
+    last["content"].as_array().unwrap().iter().map(|r| r["content"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
+    let script = |n, body: &Value| {
+        let wait = |id, command| {
+            let mut call = bash(id, "", command);
+            call["input"]["wait"] = number(body).into();
+            call
+        };
+        now(match n {
+            0 => vec![
+                bash("t1", "", "echo begun; until [ -e go ]; do sleep 0.05; done; echo made > file; exit 4"),
+                bash("t2", "", "cat file"),
+            ],
+            1 => vec![wait("t3", "cat file"), bash("t4", "", "echo never")],
+            2 => vec![bash("t5", "", "touch go"), wait("t6", "cat file")],
+            _ => vec![say("Done.")],
+        })
+    };
+    let mut r = rig("long", Box::new(script));
+    r.agent.patience = Duration::from_millis(600);
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+
+    let first = results(&r.sent(1));
+    assert!(first[0].starts_with("begun\n[not over after "), "{first:?}");
+    assert!(first[1].starts_with("[not run: "), "it may need what is not there yet: {first:?}");
+    let second = results(&r.sent(2));
+    assert!(second[0].starts_with("[not over after ") && second[1].starts_with("[not run: "), "{second:?}");
+    let third = results(&r.sent(3));
+    assert!(third[1].starts_with("[exit 4, ") && third[1].contains("]\nmade\n[exit 0, "), "{third:?}");
+    assert!(r.agent.jobs().is_empty());
+    let shown: Vec<_> =
+        r.seen().into_iter().filter_map(|e| if let Event::Finished(f) = e { Some(f) } else { None }).collect();
+    let how: Vec<_> = shown.iter().map(|f| (f.command.starts_with("wait "), f.result.as_str())).collect();
+    assert_eq!(
+        how,
+        [(false, "running"), (true, "running"), (false, "exit 0"), (true, "exit 4"), (false, "exit 0")],
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_goes_on_when_a_command_has_ended_after_its_turn() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "until [ -e go ]; do sleep 0.05; done; echo the result"),
+            1 => say("It is running."),
+            2 => bash("t2", "", "until [ -e on ]; do sleep 0.05; done; echo another"),
+            3 => say("And so is that."),
+            4 => bash("t3", "", "touch on; sleep 1"),
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("long-news", Box::new(script));
+    r.agent.patience = Duration::from_millis(600);
+    r.agent.turn("go").await.unwrap();
+    let soon = Duration::from_millis(500);
+    assert!(tokio::time::timeout(soon, r.agent.next_end()).await.is_err(), "it is not over");
+    std::fs::write(r.dir.join("go"), "").unwrap();
+    let news = tokio::time::timeout(Duration::from_secs(20), r.agent.next_end()).await.unwrap();
+    assert!(news.starts_with("[harness] ") && news.contains(" has ended: until [ -e go ]"), "{news}");
+    r.agent.turn(&news).await.unwrap();
+    let sent = r.sent(2)["messages"].to_string();
+    assert!(sent.contains("the result\\n[exit 0, "), "{sent}");
+    assert!(tokio::time::timeout(soon, r.agent.next_end()).await.is_err(), "it is told once");
+
+    // One that ends while the model does something else is told with the result of that.
+    r.agent.turn("next").await.unwrap();
+    let last = results(&r.sent(5));
+    assert!(last[0].contains("which has ended: until [ -e on ]") && last[0].contains("another\n[exit 0, "), "{last:?}");
+}
+
+#[tokio::test]
+async fn a_job_can_be_waited_for() {
+    let script = |n, body: &Value| {
+        let text = body["messages"].to_string();
+        let job = || text.split("still running: ").nth(1).unwrap().split(' ').next().unwrap().parse::<i32>().unwrap();
+        now(vec![match n {
+            0 => bash("t1", "", "nohup sh -c 'sleep 1; echo made > file' > /dev/null 2>&1 &"),
+            1 => {
+                let mut call = bash("t2", "", "cat file");
+                call["input"]["wait"] = job().into();
+                call
+            }
+            3 => bash("t3", "", "sleep 0.7 > /dev/null 2>&1 &"),
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("long-job", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let waited = results(&r.sent(2));
+    assert!(waited[0].contains(" has ended]\nmade\n[exit 0, "), "{waited:?}");
+    let soon = Duration::from_millis(300);
+    assert!(tokio::time::timeout(soon, r.agent.next_end()).await.is_err(), "its end is known");
+
+    r.agent.turn("another").await.unwrap();
+    let news = tokio::time::timeout(Duration::from_secs(20), r.agent.next_end()).await.unwrap();
+    assert!(news.contains(" has ended: sleep 0.7"), "{news}");
+    r.agent.turn(&news).await.unwrap();
+    assert!(tokio::time::timeout(soon, r.agent.next_end()).await.is_err(), "once is enough");
+}
+
+#[tokio::test]
+async fn nobody_goes_on_after_a_turn_that_was_stopped() {
+    let script = |n, body: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "sleep 1.5"),
+            1 => {
+                let mut call = bash("t2", "", "");
+                call["input"]["wait"] = number(body).into();
+                call
+            }
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("long-stopped", Box::new(script));
+    r.agent.patience = Duration::from_millis(500);
+    let cancel = r.agent.cancel.clone();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        cancel.cancel();
+    };
+    let (end, ()) = tokio::join!(r.agent.turn("go"), stop);
+    assert_eq!(end.unwrap(), End::Interrupted);
+    assert_eq!(r.agent.jobs().len(), 1, "only the waiting was stopped");
+    assert!(tokio::time::timeout(Duration::from_secs(2), r.agent.next_end()).await.is_err());
+    r.agent.turn("and now?").await.unwrap();
+    assert!(r.sent(2)["messages"].to_string().contains("which has ended: sleep 1.5"), "{}", r.sent(2)["messages"]);
+}
+
 #[tokio::test]
 async fn an_undo_does_not_end_in_a_context_the_api_refuses() {
     let script = |_, body: &Value| match body["messages"].to_string().contains("REFUSED") {
@@ -1069,6 +1211,15 @@ async fn a_command_of_the_person_can_be_stopped() {
     assert_eq!(end.unwrap(), End::Interrupted);
     r.agent.turn("hello").await.unwrap();
     assert!(r.sent(0)["messages"].to_string().contains("[stopped by the person]"));
+}
+
+#[tokio::test]
+async fn a_command_of_the_person_runs_to_its_end() {
+    let mut r = rig("own-long", Box::new(|_, _| now(vec![say("I see.")])));
+    r.agent.patience = Duration::from_millis(100);
+    assert_eq!(r.agent.run_for_person("sleep 0.5; echo over").await.unwrap(), End::Done);
+    r.agent.turn("hello").await.unwrap();
+    assert!(r.sent(0)["messages"].to_string().contains("over\\n[exit 0, "));
 }
 
 #[tokio::test]

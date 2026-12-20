@@ -16,6 +16,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use emptiness_core::agent::HARNESS;
 use emptiness_core::{Agent, Answer, Cancel, End, Event, Inbox, Job, Meter, Mode, Sandbox};
 
 use crate::files::Files;
@@ -223,7 +224,9 @@ impl<W: Write> App<W> {
     }
 
     pub fn begin_turn(&mut self, text: &str) {
-        self.input.keep(text);
+        if !text.starts_with(HARNESS) {
+            self.input.keep(text);
+        }
         self.begin_message();
         self.print_user_message(text);
         self.work = Some(Work::new());

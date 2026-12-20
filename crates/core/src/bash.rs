@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 
 use crate::Cancel;
 use crate::jobs::alive_in;
 use crate::sandbox::Access;
 
-pub const DEFAULT_TIMEOUT_S: u64 = 120;
-pub const MAX_TIMEOUT_S: u64 = 86_400;
+/// How long a call waits for a command. One that takes longer goes on, and the model decides what to do about it.
+pub const PATIENCE: Duration = Duration::from_secs(120);
+const MAX_TIMEOUT_S: u64 = 86_400;
 /// How much of an output the model is shown. The middle of a longer one is left out.
 const SHOWN_BYTES: u64 = 40_000;
 
@@ -26,6 +28,7 @@ static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub description: String,
@@ -37,6 +40,8 @@ pub struct Input {
     /// Processes that earlier commands left running, to be ended before this one begins.
     #[serde(default)]
     pub stop: Vec<i32>,
+    /// Something that an earlier command left running, and that has to end before this one begins.
+    pub wait: Option<i32>,
 }
 
 impl Input {
@@ -47,6 +52,7 @@ impl Input {
             Some(t) if !(1..=MAX_TIMEOUT_S).contains(&t) => {
                 Err(format!("bash: timeout_s must be between 1 and {MAX_TIMEOUT_S}; the command was not run"))
             }
+            _ if input.command.trim().is_empty() && input.wait.is_none() => Err("bash: there is no command".into()),
             _ => Ok(input),
         }
     }
@@ -79,19 +85,22 @@ pub fn unfinished(json: &str) -> String {
 
 /// The tool as the model sees it. Every request begins with it: a change here costs each session its cache once.
 pub fn spec() -> Value {
+    let patience = PATIENCE.as_secs();
     json!({
         "name": "bash",
         "description": format!(
             "Run a command with bash -lc in the working directory. Returns stdout and stderr together, and the exit \
-             code. The command and everything it started is killed after timeout_s seconds (default \
-             {DEFAULT_TIMEOUT_S}). Start a job that should outlive the call detached, logging to a file: \
-             nohup CMD > LOG 2>&1 &. What is left running is reported with its number."
+             code. A call returns after {patience} seconds at the latest: a command that takes longer goes on, and you \
+             get what it printed so far and its number. So let a long one print how far it is. Start a server, and \
+             whatever has to go on when you are done, detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left \
+             running is reported with its number."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "the command is stopped after this many seconds"},
+                "timeout_s": {"type": "integer", "description": "for a command that may hang: it is killed \
+                              after this many seconds, with everything it started"},
                 "description": {
                     "type": "string",
                     "description": "what the command does, in a few plain words, in the person's language"
@@ -101,6 +110,14 @@ pub fn spec() -> Value {
                     "items": {"type": "integer"},
                     "description": "the numbers of jobs that earlier calls left running, to end them and all they \
                                     started before the command runs. The sandbox lets no command do that itself."
+                },
+                "wait": {
+                    "type": "integer",
+                    "description": format!(
+                        "the number of something an earlier call left running: first waits for it to end, {patience} \
+                         seconds at most, and returns what it printed meanwhile. The command runs only if it has ended. \
+                         To do nothing but wait, leave the command empty. A loop in a command may not see it end."
+                    )
                 },
                 "access": {
                     "type": "string",
@@ -128,51 +145,134 @@ pub struct Output {
     pub took: Duration,
     /// The number of its session, in which jobs may still be running.
     pub session: i32,
+    /// The command itself, when it goes on.
+    pub rest: Option<Running>,
 }
 
-/// Runs a command that is ready except for where its output goes. `None` when it was cancelled.
+impl Output {
+    /// How it ended, in a word.
+    pub fn result(&self) -> String {
+        match (&self.rest, self.timed_out, self.code) {
+            (Some(_), ..) => "running".into(),
+            (_, true, _) => "timeout".into(),
+            (.., Some(code)) => format!("exit {code}"),
+            (.., None) => "signal".into(),
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.rest.is_none() && (self.timed_out || self.code != Some(0))
+    }
+}
+
+/// Runs a command that is ready except for where its output goes, and waits for it until that is `enough`. `None` when
+/// it was cancelled.
 pub async fn run(
-    mut command: Command,
+    command: Command,
     timeout_s: Option<u64>,
+    enough: impl Future<Output = ()>,
     out: &Path,
     cancel: &Cancel,
 ) -> io::Result<Option<Output>> {
-    let timeout = Duration::from_secs(timeout_s.unwrap_or(DEFAULT_TIMEOUT_S));
-    let started = Instant::now();
-    let file = File::create(out)?;
-    command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    // A session of its own: killing it takes everything the command started along, and nothing in it can write to the
-    // terminal the interface is drawn on.
-    // SAFETY: setsid is async-signal-safe and touches no memory of this process.
-    unsafe {
-        command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
-    }
-    let mut child = command.spawn()?;
-    let group = Group::new(child.id());
-    let (status, timed_out) = tokio::select! {
-        status = child.wait() => (status?, false),
-        _ = tokio::time::sleep(timeout) => {
-            group.kill();
-            (child.wait().await?, true)
+    match Running::start(command, timeout_s, out)?.wait(enough, cancel).await? {
+        Waited::For(output) => Ok(Some(output)),
+        Waited::Cancelled(running) => {
+            kill(running.session);
+            let _ = running.ending.await;
+            Ok(None)
         }
-        _ = cancel.cancelled() => {
-            group.kill();
-            child.wait().await?;
-            return Ok(None);
-        }
-    };
-    let took = started.elapsed();
-    let mut text = read_shown(out)?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
     }
-    let code = status.code();
-    text += &match (timed_out, code) {
-        (true, _) => format!("[killed after {}s, with everything it started]", timeout.as_secs()),
-        (_, Some(code)) => format!("[exit {code}, {:.1}s]", took.as_secs_f64()),
-        (_, None) => format!("[ended by a signal, {:.1}s]", took.as_secs_f64()),
-    };
-    Ok(Some(Output { text, code, timed_out, took, session: group.0 }))
+}
+
+/// A command from its start until the model knows how it ended.
+#[derive(Debug)]
+pub struct Running {
+    /// The number of its session, and of the first process in it.
+    pub session: i32,
+    pub output: PathBuf,
+    /// How much of the output the model was shown.
+    shown: u64,
+    started: Instant,
+    ending: JoinHandle<io::Result<Ended>>,
+}
+
+#[derive(Debug)]
+struct Ended {
+    code: Option<i32>,
+    timed_out: bool,
+    took: Duration,
+}
+
+pub enum Waited {
+    For(Output),
+    Cancelled(Running),
+}
+
+impl Running {
+    fn start(mut command: Command, timeout_s: Option<u64>, out: &Path) -> io::Result<Self> {
+        let started = Instant::now();
+        let file = File::create(out)?;
+        command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
+        // A session of its own: killing it takes everything the command started along, and nothing in it can write to
+        // the terminal the interface is drawn on.
+        // SAFETY: setsid is async-signal-safe and touches no memory of this process.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut child = command.spawn()?;
+        let group = Group::new(child.id());
+        let session = group.0;
+        // On its own, so that the time limit holds and the end is noticed while nobody waits.
+        let ending = tokio::spawn(async move {
+            let limit = Duration::from_secs(timeout_s.unwrap_or(MAX_TIMEOUT_S));
+            let (status, timed_out) = tokio::select! {
+                status = child.wait() => (status?, false),
+                _ = tokio::time::sleep(limit) => {
+                    group.kill();
+                    (child.wait().await?, true)
+                }
+            };
+            Ok(Ended { code: status.code(), timed_out, took: started.elapsed() })
+        });
+        Ok(Self { session, output: out.into(), shown: 0, started, ending })
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.ending.is_finished()
+    }
+
+    /// Waits for the end until that is `enough`, and returns what was printed since the last time.
+    pub async fn wait(mut self, enough: impl Future<Output = ()>, cancel: &Cancel) -> io::Result<Waited> {
+        let ended = tokio::select! {
+            biased;
+            ended = &mut self.ending => Some(ended.map_err(io::Error::other)??),
+            _ = cancel.cancelled() => return Ok(Waited::Cancelled(self)),
+            _ = enough => None,
+        };
+        let session = self.session;
+        let (mut text, shown) = read_shown(&self.output, self.shown)?;
+        self.shown = shown;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let Some(Ended { code, timed_out, took }) = ended else {
+            let took = self.started.elapsed();
+            text += &format!(
+                "[not over after {:.0}s: it goes on as {session}. Give bash that number as `wait` to wait for it, or as \
+                 `stop` to end it]",
+                took.as_secs_f64()
+            );
+            let output = Output { text, code: None, timed_out: false, took, session, rest: Some(self) };
+            return Ok(Waited::For(output));
+        };
+        let seconds = took.as_secs_f64();
+        text += &match (timed_out, code) {
+            (true, _) => format!("[killed after {seconds:.0}s, with everything it started]"),
+            (_, Some(code)) => format!("[exit {code}, {seconds:.1}s]"),
+            (_, None) => format!("[ended by a signal, {seconds:.1}s]"),
+        };
+        Ok(Waited::For(Output { text, code, timed_out, took, session, rest: None }))
+    }
 }
 
 /// A command and everything it started, registered for as long as it runs. The number is that of its session, and of
@@ -225,28 +325,30 @@ pub fn kill_running() {
     }
 }
 
-/// The output as the model sees it: all of it, or its two ends and where the rest is.
-fn read_shown(path: &Path) -> io::Result<String> {
+/// The output after its first `from` bytes as the model sees it: all of it, or its two ends and where the rest is. And
+/// how much there is by now.
+fn read_shown(path: &Path, from: u64) -> io::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    if size <= SHOWN_BYTES {
-        let mut all = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut all)?;
-        return Ok(String::from_utf8_lossy(&all).into_owned());
-    }
+    let mut read = |from: u64, count: u64| -> io::Result<String> {
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(count).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let from = from.min(size); // the command may have emptied the file
     let half = SHOWN_BYTES / 2;
-    let mut head = vec![0; half as usize];
-    file.read_exact(&mut head)?;
-    file.seek(SeekFrom::Start(size - half))?;
-    let mut tail = Vec::with_capacity(half as usize);
-    file.take(half).read_to_end(&mut tail)?;
-    Ok(format!(
-        "{}\n[... {} bytes left out; all of it: {} ...]\n{}",
-        String::from_utf8_lossy(&head),
-        size - 2 * half,
-        path.display(),
-        String::from_utf8_lossy(&tail)
-    ))
+    let text = match size - from {
+        new if new <= SHOWN_BYTES => read(from, new)?,
+        new => format!(
+            "{}\n[... {} bytes left out; all of it: {} ...]\n{}",
+            read(from, half)?,
+            new - 2 * half,
+            path.display(),
+            read(size - half, half)?
+        ),
+    };
+    Ok((text, size))
 }
 
 /// The last lines of an output that is still being written, for a display.
@@ -271,6 +373,10 @@ pub fn output_path(session: &Path, round: u64, call: usize) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
+    use tokio::time::sleep;
+
     use super::*;
 
     async fn sh(name: &str, command: &str, timeout_s: Option<u64>, cancel: &Cancel) -> Option<Output> {
@@ -278,7 +384,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut bash = Command::new("bash");
         bash.args(["-c", command]).current_dir(&dir);
-        run(bash, timeout_s, &dir.join(name), cancel).await.unwrap()
+        run(bash, timeout_s, pending(), &dir.join(name), cancel).await.unwrap()
     }
 
     #[test]
@@ -332,6 +438,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_that_takes_longer_goes_on_and_can_be_waited_for() {
+        let file = std::env::temp_dir().join(format!("emptiness-bash-{}-long", std::process::id()));
+        let never = Cancel::new();
+        let long = async |line: &str, timeout_s| {
+            let mut bash = Command::new("bash");
+            bash.args(["-c", line]);
+            run(bash, timeout_s, sleep(Duration::from_millis(300)), &file, &never).await.unwrap().unwrap()
+        };
+        let wait = async |running: Running, patience_ms| match running
+            .wait(sleep(Duration::from_millis(patience_ms)), &never)
+            .await
+            .unwrap()
+        {
+            Waited::For(output) => output,
+            Waited::Cancelled(_) => panic!("nobody did"),
+        };
+        let mut out = long("echo one; sleep 1; echo two; exit 3", None).await;
+        assert!(out.text.starts_with("one\n[not over after 0s: it goes on as "), "{}", out.text);
+        assert!(out.result() == "running" && !out.failed());
+        out = wait(out.rest.unwrap(), 10).await;
+        assert!(out.text.starts_with("[not over after "), "what was shown is not shown again: {}", out.text);
+        out = wait(out.rest.unwrap(), 20_000).await;
+        assert!(out.text.starts_with("two\n[exit 3, ") && out.failed() && out.rest.is_none(), "{}", out.text);
+
+        // Its time limit holds while nobody waits.
+        out = long("sleep 30", Some(1)).await;
+        let running = out.rest.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(alive_in(running.session).is_empty());
+        assert!(wait(running, 20_000).await.timed_out);
+    }
+
+    #[tokio::test]
     async fn cancelling_returns_at_once() {
         let cancel = Cancel::new();
         let other = cancel.clone();
@@ -353,6 +492,8 @@ mod tests {
     fn input_is_checked() {
         assert!(Input::parse(r#"{"command": "ls", "description": "list"}"#).is_ok());
         assert!(Input::parse(r#"{"command": "ls"#).is_err());
+        assert!(Input::parse(r#"{"command": " ", "description": "none"}"#).is_err());
+        assert_eq!(Input::parse(r#"{"command": "", "wait": 7}"#).unwrap().wait, Some(7));
         assert!(Input::parse(r#"{"command": "ls", "timeout_s": 0}"#).is_err());
         assert!(Input::parse(r#"{"command": "ls", "timeout": 5}"#).is_err());
         assert_eq!(Input::parse(r#"{"command": "ls", "access": "full"}"#).unwrap().access, Some(Access::Full));

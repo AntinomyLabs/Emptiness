@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::terminal;
-use emptiness_core::agent::WORTH_A_WORD;
+use emptiness_core::agent::{HARNESS, WORTH_A_WORD};
 use emptiness_core::picture;
 use emptiness_core::provider::Provider;
 use emptiness_core::sandbox::projects;
@@ -284,7 +284,9 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
     }
     if !again {
         text += "\n/redo brings it back.";
-        ui.app.set_draft(&turn.message);
+        if !turn.message.starts_with(HARNESS) {
+            ui.app.set_draft(&turn.message);
+        }
     }
     ui.app.notice(label, &text);
 }
