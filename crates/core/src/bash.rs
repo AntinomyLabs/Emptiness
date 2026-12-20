@@ -444,7 +444,7 @@ mod tests {
         let long = async |line: &str, timeout_s| {
             let mut bash = Command::new("bash");
             bash.args(["-c", line]);
-            run(bash, timeout_s, sleep(Duration::from_millis(300)), &file, &never).await.unwrap().unwrap()
+            run(bash, timeout_s, sleep(Duration::from_millis(900)), &file, &never).await.unwrap().unwrap()
         };
         let wait = async |running: Running, patience_ms| match running
             .wait(sleep(Duration::from_millis(patience_ms)), &never)
@@ -454,8 +454,8 @@ mod tests {
             Waited::For(output) => output,
             Waited::Cancelled(_) => panic!("nobody did"),
         };
-        let mut out = long("echo one; sleep 1; echo two; exit 3", None).await;
-        assert!(out.text.starts_with("one\n[not over after 0s: it goes on as "), "{}", out.text);
+        let mut out = long("echo one; sleep 2; echo two; exit 3", None).await;
+        assert!(out.text.starts_with("one\n[not over after 1s: it goes on as "), "{}", out.text);
         assert!(out.result() == "running" && !out.failed());
         out = wait(out.rest.unwrap(), 10).await;
         assert!(out.text.starts_with("[not over after "), "what was shown is not shown again: {}", out.text);
@@ -463,9 +463,9 @@ mod tests {
         assert!(out.text.starts_with("two\n[exit 3, ") && out.failed() && out.rest.is_none(), "{}", out.text);
 
         // Its time limit holds while nobody waits.
-        out = long("sleep 30", Some(1)).await;
+        out = long("sleep 30", Some(2)).await;
         let running = out.rest.unwrap();
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(alive_in(running.session).is_empty());
         assert!(wait(running, 20_000).await.timed_out);
     }
