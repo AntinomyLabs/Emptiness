@@ -34,8 +34,11 @@ Run `/login` and choose a provider:
 |---|---|---|
 | Claude | Claude Console account or API key | `ANTHROPIC_API_KEY` |
 | DeepSeek | API key | `DEEPSEEK_API_KEY` |
+| Vercel AI Gateway | API key | `AI_GATEWAY_API_KEY` |
 
 API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
+
+The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead.
 
 ## Usage
 
@@ -48,7 +51,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, a full model ID, or the name of a DeepSeek model at a gateway |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, a full model ID, or a part of one such as `1017` |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
@@ -110,7 +113,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
-| `DEEPSEEK_BASE_URL` | Another server for the DeepSeek models, such as a gateway; it has to speak the Claude Messages format |
+| `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of DeepSeek's or the gateway; it has to speak the Claude Messages format |
 
 </details>
 
@@ -142,7 +145,7 @@ Limits are enforced by macOS (Seatbelt) for the command and everything it starts
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- No command gets the environment variables of the providers, which begin with `ANTHROPIC_` or `DEEPSEEK_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, or the variables a container was started with. `/login` is the safer way.
+- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_` or `AI_GATEWAY_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, or the variables a container was started with. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
@@ -178,7 +181,7 @@ The status line shows how much of the last request came from the cache, and `/co
 
 `/effort` leaves the cache as it is with Claude, which takes the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
 
-The cost is an estimate from list prices. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
+The cost is an estimate from list prices. A Token Pass counts DeepSeek at lower ones. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
 
 Sessions are kept in `~/.emptiness`, and each can be open in one window at a time. They contain command output and changed files, which may include sensitive data.
 

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use emptiness_core::Person;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
+use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::session::{Meta, Told};
 use emptiness_core::transcript::{self, SAID};
 use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session, picture};
@@ -23,10 +24,11 @@ fn agent(
     model: &str,
     effort: &str,
 ) -> (Agent, UnboundedReceiver<Event>) {
-    let keys = r#"{"claude": {"type": "api_key", "key": "c-key"}, "deepseek": {"type": "api_key", "key": "d-key"}}"#;
-    std::fs::write(home.join("auth.json"), keys).unwrap();
+    let key = |key: &str| serde_json::json!({"type": "api_key", "key": key});
+    let keys = serde_json::json!({"claude": key("c-key"), "deepseek": key("d-key"), "vercel": key("v-key")});
+    std::fs::write(home.join("auth.json"), keys.to_string()).unwrap();
     let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
-    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek)]);
+    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), Arc::new(Vercel::at(url))]);
     let mode = if Sandbox::supported() { Mode::Workspace } else { Mode::Yolo };
     let sandbox = Sandbox::new(mode, home, &session.cwd);
     let (tx, events) = unbounded_channel();
@@ -705,6 +707,25 @@ async fn deepseek_gets_a_request_of_its_own_and_its_thoughts_back() {
     assert!(seen.contains(&Event::Thought("First ".into())));
     let why = seen.iter().find_map(|e| if let Event::Retrying { why, .. } = e { Some(why.as_str()) } else { None });
     assert_eq!(why, Some("Request timed out"));
+}
+
+#[tokio::test]
+async fn the_gateway_gets_the_same_conversation_with_its_own_key() {
+    let script =
+        |n, _: &Value| now(vec![thought("Hm."), if n == 0 { bash("t1", "", "echo hi") } else { say("Done.") }]);
+    let mut r = rig("gateway", Box::new(script));
+    (r.agent.model, r.agent.effort) = (Model::find("1017").unwrap(), "max".into());
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
+    assert!(head.starts_with("post /v1/messages ") && head.contains("v-key") && !head.contains("d-key"), "{head}");
+    let last = r.sent(1);
+    assert_eq!(
+        (&last["model"], &last["thinking"]["type"]),
+        (&"deepseek/deepseek-v4.1-flash-1017".into(), &"adaptive".into())
+    );
+    assert_eq!(last["output_config"]["effort"], "max");
+    assert_eq!(last["messages"][1]["content"][0], thought("Hm."), "its thoughts go back");
+    assert!(last["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
 }
 
 #[tokio::test]

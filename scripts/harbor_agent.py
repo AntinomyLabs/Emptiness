@@ -2,8 +2,7 @@
 
 Build the programs for Linux first, with scripts/build-linux.sh. Then, in the root of this repository:
 
-    export DEEPSEEK_API_KEY=...
-    export DEEPSEEK_BASE_URL=https://ai-gateway.vercel.sh    # only for a gateway
+    export AI_GATEWAY_API_KEY=...    # or DEEPSEEK_API_KEY, with -m deepseek-flash
     PYTHONPATH=scripts uvx --python 3.12 harbor run -a harbor_agent:Emptiness \\
         -m deepseek/deepseek-v4.1-flash-1017 --effort max -d frontier-harness-eval/frontier-harness-eval-lite
 
@@ -67,6 +66,8 @@ class Emptiness(BaseInstalledAgent):
         return {name: value for name, value in values.items() if value}
 
     def owner(self):
+        if "/" in self.model_name:
+            return "AI_GATEWAY"
         return "DEEPSEEK" if "deepseek" in self.model_name else "ANTHROPIC"
 
     def populate_context_post_run(self, context):

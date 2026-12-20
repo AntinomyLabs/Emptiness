@@ -1,0 +1,96 @@
+//! The AI Gateway of Vercel, which passes a request on to whoever serves the model. It takes the Claude Messages format.
+//! <https://vercel.com/docs/ai-gateway/sdks-and-apis/anthropic-messages-api>
+
+use anthropic::ClientBuilder;
+use serde_json::json;
+
+use super::deepseek::{self, DEEPSEEK};
+use super::messages::Connection;
+use super::{BoxFuture, Delta, Failure, Model, Provider, Reply, Request, SignIn, ask_for_key};
+use crate::ask::Person;
+use crate::auth::{Auth, Key, Secret};
+
+const ID: &str = "vercel";
+const VARIABLE: &str = "AI_GATEWAY_API_KEY";
+const URL: &str = "https://ai-gateway.vercel.sh";
+
+/// DeepSeek models by their dates: the name that DeepSeek itself has for them means another one after every release. The
+/// prices are those in the gateway's list; what is paid in the end depends on who serves the request.
+pub const MODELS: [Model; 2] = [
+    Model {
+        id: "deepseek/deepseek-v4.1-flash-1214",
+        input: 0.25,
+        output: 1.0,
+        cache_read: 0.005,
+        cache_write: 0.25,
+        ..HERE
+    },
+    Model {
+        id: "deepseek/deepseek-v4.1-flash-1017",
+        input: 0.3,
+        output: 1.2,
+        cache_read: 0.007,
+        cache_write: 0.3,
+        ..HERE
+    },
+];
+
+const HERE: Model = Model { provider: ID, peak_hours: &[], ..DEEPSEEK };
+
+pub struct Vercel {
+    base_url: String,
+    connection: Connection,
+}
+
+impl Default for Vercel {
+    /// `AI_GATEWAY_BASE_URL` can name another server.
+    fn default() -> Self {
+        let other = std::env::var("AI_GATEWAY_BASE_URL").ok();
+        Self::at(&other.filter(|url| !url.is_empty()).unwrap_or(URL.into()))
+    }
+}
+
+impl Vercel {
+    pub fn at(url: &str) -> Self {
+        Self { base_url: url.into(), connection: Connection::default() }
+    }
+}
+
+impl Provider for Vercel {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn name(&self) -> &'static str {
+        "Vercel AI Gateway"
+    }
+
+    fn variable(&self) -> &'static str {
+        VARIABLE
+    }
+
+    fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
+        let text = "An API key from the AI Gateway page of vercel.com. Usage is taken from the Token Pass of that team, \
+                    if it has one, and then from its credits. A key that is restricted to the Token Pass never costs more.";
+        Box::pin(ask_for_key(person, "sign in to Vercel AI Gateway", text))
+    }
+
+    fn ambient(&self) -> Option<Auth> {
+        let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
+        Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
+    }
+
+    fn send<'a>(
+        &'a self,
+        auth: &'a Auth,
+        request: Request<'a>,
+        on: &'a mut dyn FnMut(Delta),
+    ) -> BoxFuture<'a, Result<Reply, Failure>> {
+        Box::pin(async move {
+            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
+            let body = deepseek::body(&request, json!({"type": "adaptive"}));
+            let call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
+            self.connection.send(call, request.model.thinking, on).await
+        })
+    }
+}

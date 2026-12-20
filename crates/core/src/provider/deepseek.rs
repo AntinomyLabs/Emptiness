@@ -19,7 +19,7 @@ const URL: &str = "https://api.deepseek.com/anthropic";
 const MAX_TOKENS: u32 = 128_000;
 
 /// What the models have in common.
-const DEEPSEEK: Model = Model {
+pub(super) const DEEPSEEK: Model = Model {
     id: "",
     provider: ID,
     window: 1_000_000,
@@ -51,15 +51,6 @@ pub const MODELS: [Model; 2] = [
         ..DEEPSEEK
     },
 ];
-
-/// One under the name that a gateway has for it, such as `deepseek/deepseek-v4.1-flash-1214`. The gateway is the server
-/// in `DEEPSEEK_BASE_URL`.
-pub fn at_gateway(name: &str) -> Option<Model> {
-    let (_, id) = name.split_once('/').filter(|(maker, _)| *maker == ID)?;
-    let like = MODELS[usize::from(id.contains("-pro"))];
-    // The other names live as long as the program too. The peak hours are those of DeepSeek's own server.
-    Some(Model { id: String::leak(name.into()), peak_hours: &[], ..like })
-}
 
 pub struct DeepSeek {
     base_url: String,
@@ -112,20 +103,25 @@ impl Provider for DeepSeek {
         Box::pin(async move {
             // Not `from_env`, which would add what is meant for Anthropic. No redirects: the key stays with this server.
             let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
-            let call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body(&request));
+            let call = self
+                .connection
+                .client(auth, builder)?
+                .post("/v1/messages")
+                .json_body(&body(&request, json!({"type": "enabled"})));
             self.connection.send(call, request.model.thinking, on).await
         })
     }
 }
 
-fn body<'a>(request: &Request<'a>) -> Body<'a, Conversation<'a>> {
+/// `thinking` is how the server wants to be told that the model is to think.
+pub(super) fn body<'a>(request: &Request<'a>, thinking: Value) -> Body<'a, Conversation<'a>> {
     Body {
         model: request.model.id,
         max_tokens: MAX_TOKENS,
         stream: true,
         system: request.prompt,
         tools: [bash::spec()],
-        thinking: json!({"type": "enabled"}),
+        thinking,
         output_config: json!({"effort": request.effort}),
         cache_control: None, // it caches by itself, for hours
         messages: Conversation { items: request.items, pictures: Pictures::of(request.items, request.model.sees) },
@@ -134,7 +130,7 @@ fn body<'a>(request: &Request<'a>) -> Body<'a, Conversation<'a>> {
 
 /// The conversation as it goes out: no system messages, never two messages of one side in a row, and thoughts in every
 /// reply, because a reply without any is refused. Those that came from somewhere else get empty ones.
-struct Conversation<'a> {
+pub(super) struct Conversation<'a> {
     items: &'a [Raw],
     /// For a model that sees none, this service has words of its own, which would not say where the image is.
     pictures: Pictures,

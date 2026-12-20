@@ -12,7 +12,7 @@ use crate::provider;
 /// The variables that are set and belong to a provider: `ANTHROPIC_API_KEY`, and others that begin like it.
 pub fn sign_ins() -> Vec<(OsString, OsString)> {
     let providers = provider::all();
-    let owners: Vec<&str> = providers.iter().filter_map(|p| p.variable().split_once('_')).map(|(o, _)| o).collect();
+    let owners: Vec<&str> = providers.iter().filter_map(|p| p.variable().strip_suffix("_API_KEY")).collect();
     env::vars_os().filter(|(name, _)| belongs(name, &owners)).collect()
 }
 
@@ -48,8 +48,8 @@ mod tests {
 
     #[test]
     fn variables_belong_to_a_provider_by_how_they_begin() {
-        let found = |name: &str| belongs(OsStr::new(name), &["ANTHROPIC", "DEEPSEEK"]);
-        assert!(found("ANTHROPIC_API_KEY") && found("ANTHROPIC_AUTH_TOKEN") && found("DEEPSEEK_API_KEY"));
-        assert!(!found("ANTHROPICS_KEY") && !found("MY_DEEPSEEK_KEY") && !found("PATH"));
+        let found = |name: &str| belongs(OsStr::new(name), &["ANTHROPIC", "AI_GATEWAY"]);
+        assert!(found("ANTHROPIC_API_KEY") && found("ANTHROPIC_AUTH_TOKEN") && found("AI_GATEWAY_API_KEY"));
+        assert!(!found("AI_KEY") && !found("ANTHROPICS_KEY") && !found("MY_ANTHROPIC_KEY") && !found("PATH"));
     }
 }

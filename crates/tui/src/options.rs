@@ -30,7 +30,7 @@ usage: emptiness [options] [message]
 
 Inside the sandbox commands run without asking. What needs more is asked about first.
 
-sign in:  /login, or set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY
+sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY or AI_GATEWAY_API_KEY
 also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
           EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
           EMPTINESS_KEEP_CACHE=off (or seconds, 240)";

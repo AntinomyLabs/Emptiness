@@ -9,6 +9,7 @@ mod certificates;
 pub mod claude;
 pub mod deepseek;
 mod messages;
+pub mod vercel;
 
 use std::ops::Range;
 use std::pin::Pin;
@@ -79,11 +80,15 @@ async fn ask_for_key(person: &Person, title: &str, text: &str) -> SignIn {
 }
 
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    vec![Arc::new(claude::Claude::default()), Arc::new(deepseek::DeepSeek::default())]
+    vec![
+        Arc::new(claude::Claude::default()),
+        Arc::new(deepseek::DeepSeek::default()),
+        Arc::new(vercel::Vercel::default()),
+    ]
 }
 
 pub fn models() -> Vec<Model> {
-    [claude::MODELS.as_slice(), &deepseek::MODELS].concat()
+    [claude::MODELS.as_slice(), &deepseek::MODELS, &vercel::MODELS].concat()
 }
 
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -127,13 +132,13 @@ pub struct Model {
 }
 
 impl Model {
-    /// By its ID, by a part of it such as `sonnet`, or by the name it has at a gateway. The first match is the newest.
+    /// By its ID, or by a part of it such as `sonnet`. The first match is the newest.
     pub fn find(name: &str) -> Option<Self> {
         let name = name.trim().to_lowercase();
         let all = models();
         let exact = all.iter().find(|m| m.id == name);
         let part = || all.iter().find(|m| !name.is_empty() && m.id.contains(&name));
-        exact.or_else(part).copied().or_else(|| deepseek::at_gateway(&name))
+        exact.or_else(part).copied()
     }
 
     /// `wanted`, or "high" if it does not know that one.
@@ -318,12 +323,11 @@ mod tests {
     }
 
     #[test]
-    fn a_model_can_have_the_name_it_has_at_a_gateway() {
-        let flash = Model::find("deepseek/deepseek-v4.1-flash-1214").unwrap();
-        assert_eq!((flash.id, flash.provider), ("deepseek/deepseek-v4.1-flash-1214", "deepseek"));
-        assert_eq!((flash.input, flash.effort("max")), (Model::find("deepseek-flash").unwrap().input, "max"));
-        let pro = Model::find("deepseek/deepseek-v4-pro").unwrap();
-        assert_eq!((pro.id, pro.output), ("deepseek/deepseek-v4-pro", 1.98));
+    fn a_gateway_has_models_of_others_by_their_dates() {
+        let old = Model::find("1017").unwrap();
+        assert_eq!((old.id, old.provider), ("deepseek/deepseek-v4.1-flash-1017", "vercel"));
+        assert_eq!(Model::find("deepseek/deepseek-v4.1-flash-1214").unwrap().provider, "vercel");
+        assert_eq!((old.effort("max"), old.effort("medium"), old.peak_hours.len()), ("max", "high", 0));
         assert!(Model::find("openai/gpt-6").is_none());
     }
 }
