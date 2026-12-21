@@ -27,7 +27,7 @@ use crate::picture;
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
-use crate::transcript::{Adopted, Edit, LATER, Transcript, message, said};
+use crate::transcript::{Adopted, Edit, LATER, Raw, Transcript, message, said};
 use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
@@ -35,12 +35,21 @@ use long::Long;
 pub use aside::{Answer, Aside};
 pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
 
-/// What a session is told at the beginning.
-const PROMPT: &str = include_str!("prompt.md").trim_ascii_end();
-/// How often a request is tried when the service answers with an error.
-const ATTEMPTS: u32 = 6;
+/// What every model is told at the beginning.
+const ALONE: &str = include_str!("prompt.md").trim_ascii_end();
+/// What only concerns one that works for somebody who is there.
+const PERSON: &str = include_str!("person.md").trim_ascii_end();
+const PROMPT: &str = concat!(include_str!("prompt.md"), "\n", include_str!("person.md")).trim_ascii_end();
+/// How often a request is tried when the service answers with an error: for about four minutes.
+const ATTEMPTS: u32 = 12;
+/// How often it is tried when replies break off halfway. Each of them is paid for.
+const LOST: u32 = 5;
 /// How often it is tried when no answer comes: for about a quarter of an hour.
 const REACHES: u32 = 30;
+/// How many replies in a row may be empty or cut off before the turn ends. Each of them is paid for.
+const IDLE: u32 = 3;
+/// The least a reply may be long, in tokens. With less there is no use in asking.
+const SHORTEST: u64 = 1000;
 /// How a message begins that is not from the person.
 pub const HARNESS: &str = "[harness] ";
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
@@ -89,6 +98,8 @@ pub enum Event {
         why: String,
         wait: Duration,
     },
+    /// A safety classifier declined, and another model is asked instead: why, and which one.
+    Declined(String),
     /// A message typed while the model worked has reached it.
     Delivered(String),
     Meter(Meter),
@@ -124,6 +135,12 @@ pub struct Agent {
     time: Option<(Instant, Duration)>,
     /// The model was told that little of it is left.
     warned: bool,
+    /// The work ends when the session has cost so many dollars.
+    pub budget: Option<f64>,
+    /// Nobody is there to answer.
+    alone: bool,
+    /// The model hears that its context is nearly full once no more than this is left of it.
+    room: u64,
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
@@ -200,6 +217,9 @@ impl Agent {
             patience: bash::PATIENCE,
             time: None,
             warned: false,
+            budget: None,
+            alone: false,
+            room: u64::MAX,
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
@@ -264,7 +284,7 @@ impl Agent {
             self.transcript.hand_over();
             self.meta.told.provider = self.model.provider.into();
             // Nothing of it is in the cache there.
-            (self.meta.told.prompt, self.meta.told.instructions) = (PROMPT.into(), PROMPT.into());
+            self.begin_with_instructions();
             self.meta.told.effort.clear();
         }
         self.note_effort();
@@ -295,8 +315,9 @@ impl Agent {
         self.flush_notes();
         self.transcript.save()?;
         self.session.save(&self.meta)?; // what it was told is known even if the turn never ends
-        let before = self.meta.seconds;
+        let (before, chosen) = (self.meta.seconds, self.model);
         let end = self.rounds(started, before).await;
+        self.model = chosen; // another one may have stood in for it
         self.meta.seconds = before + started.elapsed().as_secs_f64();
         self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
@@ -312,27 +333,35 @@ impl Agent {
     }
 
     async fn rounds(&mut self, started: Instant, before: f64) -> io::Result<End> {
-        let mut empty = 0;
+        let mut idle = 0;
         loop {
+            let limit = self.longest_reply();
             let reply = match self.request_reply().await? {
                 Ok(reply) => reply,
                 Err(end) => return Ok(end),
             };
             self.count_usage(&reply);
             if let Stop::Refusal(category) = &reply.stop {
-                return Ok(End::Stopped(format!(
-                    "declined by a safety classifier ({category}); nothing of it was kept"
-                )));
+                let why = format!("declined by a safety classifier ({category})");
+                let Some(other) = self.model.stand_in(category) else {
+                    return Ok(End::Stopped(format!("{why}; nothing of it was kept")));
+                };
+                self.model = other;
+                let why = format!("{why}; {} answers for the rest of this turn", other.id);
+                self.log(Record::Retried { why: why.clone(), wait: 0.0 });
+                self.emit(Event::Declined(why));
+                continue;
             }
             let silent = reply.message.is_none() || (reply.calls.is_empty() && reply.text.trim().is_empty());
-            if silent && reply.stop == Stop::Done {
-                empty += 1;
-                if empty == 3 {
-                    return Ok(End::Stopped("three empty replies in a row".into()));
+            let empty = silent && reply.stop == Stop::Done;
+            idle = if empty || reply.stop == Stop::MaxTokens { idle + 1 } else { 0 };
+            let stuck = || End::Stopped(format!("{IDLE} replies in a row were empty or cut off at the output limit"));
+            if empty {
+                if idle == IDLE {
+                    return Ok(stuck());
                 }
                 continue;
             }
-            empty = 0;
             self.transcript.push(reply.message.unwrap_or_else(|| said("[cut off]")));
 
             if !reply.calls.is_empty() {
@@ -348,9 +377,12 @@ impl Agent {
             }
             match reply.stop {
                 Stop::ContextFull => return Ok(End::Stopped(CONTEXT_FULL.into())),
-                Stop::MaxTokens => {
-                    self.meta.told.notes.push("[harness] your reply was cut off at the output limit.".into())
-                }
+                Stop::MaxTokens if idle == IDLE => return Ok(stuck()),
+                Stop::MaxTokens => self.note(&format!(
+                    "your reply was cut off at the output limit of {} tokens, thoughts included, and none of its \
+                     commands ran. Take a smaller step.",
+                    grouped(limit.into())
+                )),
                 _ if matches!(self.transcript.items().last(), Some(m) if crate::transcript::role(m) == "assistant") => {
                     return Ok(End::Done);
                 }
@@ -366,6 +398,7 @@ impl Agent {
             let seconds = before + started.elapsed().as_secs_f64();
             self.meta.told.notes.push(self.status(seconds));
             self.note_time();
+            self.note_room();
             self.flush_notes();
             self.transcript.save()?;
             self.session.save(&self.meta)?;
@@ -376,13 +409,35 @@ impl Agent {
         &self.session.cwd
     }
 
+    /// Nobody can answer the model in this run, so it need not hear how to work with somebody.
+    pub fn work_alone(&mut self) {
+        self.alone = true;
+        if self.transcript.is_empty() {
+            self.begin_with_instructions();
+        }
+    }
+
+    pub(crate) fn instructions(&self) -> &'static str {
+        if self.alone { ALONE } else { PROMPT }
+    }
+
+    fn begin_with_instructions(&mut self) {
+        let now = self.instructions();
+        (self.meta.told.prompt, self.meta.told.instructions) = (now.into(), now.into());
+    }
+
     /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
     fn note_instructions(&mut self) {
-        if self.meta.told.instructions != PROMPT {
-            let note = newer_instructions(&self.meta.told.instructions, PROMPT);
-            self.meta.told.notes.push(note);
-            self.meta.told.instructions = PROMPT.into();
-        }
+        let (told, now) = (&self.meta.told.instructions, self.instructions());
+        let note = match &**told {
+            // More than one needs who works alone does no harm.
+            PROMPT => return,
+            ALONE if self.alone => return,
+            ALONE => format!("[harness] somebody is there to answer you from now on.\n{PERSON}"),
+            old => newer_instructions(old, now),
+        };
+        self.meta.told.notes.push(note);
+        self.meta.told.instructions = now.into();
     }
 
     /// Where a change of the effort can be said inside the conversation it is, and what came before stays in the cache.
@@ -439,29 +494,35 @@ impl Agent {
             self.warned = true;
             let (left, all) = (minutes(left), minutes(limit));
             self.note(&format!(
-                "{left} of {all} minutes are left: make sure that what you have works and is where it belongs, then \
-                 reply."
+                "{left} of {all} minutes are left. What you have by then should work and be where it belongs."
             ));
         }
     }
 
-    /// What the model is told about its own use of context, money and time.
+    /// Once a fifth of the context is left the model hears it, and again whenever half of that is gone: when it is
+    /// full, nobody can shorten it who works alone.
+    fn note_room(&mut self) {
+        let left = self.model.window.saturating_sub(self.meta.told.context);
+        if left > self.model.window / 5 {
+            self.room = u64::MAX;
+        } else if left <= self.room {
+            self.room = left / 2;
+            self.note(&format!(
+                "only {} tokens of your context are left, and the work ends when it is full. Shorten transcript.json \
+                 now, by one large edit.",
+                grouped(left)
+            ));
+        }
+    }
+
+    /// What the model is told after every round. What it has cost is for the person: the model can do nothing about it.
     fn status(&self, seconds: f64) -> String {
-        let m = &self.meta;
         let time = match self.time {
             Some((begun, limit)) => format!("{:.1} of {} min", begun.elapsed().as_secs_f64() / 60.0, minutes(limit)),
             None => format!("{:.1} min", seconds / 60.0),
         };
-        format!(
-            "[harness] round {} | context {} / {} tokens | in {} (cached {}) out {} | ${:.2} | {time}",
-            m.round,
-            grouped(m.told.context),
-            grouped(self.model.window),
-            grouped(m.usage.sent()),
-            grouped(m.usage.cache_read),
-            grouped(m.usage.output),
-            m.cost,
-        )
+        let (context, window) = (grouped(self.meta.told.context), grouped(self.model.window));
+        format!("[harness] context {context} / {window} tokens | {time}")
     }
 
     fn flush_notes(&mut self) {
@@ -541,7 +602,7 @@ impl Agent {
         m.told.context = u.context();
         m.usage.add(u);
         m.last = *u;
-        let cost = self.model.cost(u);
+        let cost = if reply.is_free() { 0.0 } else { self.model.cost(u) };
         m.cost += cost + std::mem::take(&mut *self.spent_aside.lock().unwrap());
         let round = m.round;
         let (model, served_by, id) = (reply.model.clone(), reply.served_by.clone(), reply.id.clone());
@@ -555,8 +616,13 @@ impl Agent {
 
     /// One reply, through retries and through an edit that the API does not accept.
     async fn request_reply(&mut self) -> io::Result<Result<Reply, End>> {
-        let (mut failed, mut unreached, mut stripped) = (0, 0, false);
+        let (mut failed, mut unreached, mut lost, mut stripped, mut undone) = (0, 0, 0, false, None);
         loop {
+            if self.affordable() < SHORTEST {
+                let spent = self.meta.cost;
+                let why = format!("the rest of the budget does not pay for another request: ${spent:.2} are spent");
+                return Ok(Err(End::Stopped(why)));
+            }
             self.emit(Event::Thinking);
             let failure = match self.send().await {
                 Some(Ok(reply)) => {
@@ -566,16 +632,29 @@ impl Agent {
                 Some(Err(failure)) => failure,
                 None => return Ok(Err(End::Interrupted)),
             };
+            self.meta.cost += self.model.cost(&failure.spent);
             if failure.rejects_thinking() && !stripped {
                 stripped = true;
                 self.transcript.strip_thinking(0);
                 self.transcript.save()?;
                 continue;
             }
-            if failure.rejects_history() && self.roll_back(&failure)? {
-                continue;
+            if failure.rejects_request() {
+                if let Some(edited) = self.roll_back(&failure)? {
+                    undone = Some(edited);
+                    continue;
+                }
+                // The context before the edit is refused as well, so it was not for the edit, which is good still.
+                if let Some((edited, context)) = undone.take() {
+                    self.transcript.replace(edited, true)?;
+                    self.meta.told.context = context;
+                }
             }
-            let (tried, most) = if failure.status == 0 { (&mut unreached, REACHES) } else { (&mut failed, ATTEMPTS) };
+            let (tried, most) = match failure.status {
+                0 => (&mut unreached, REACHES),
+                _ if failure.spent != Usage::default() => (&mut lost, LOST),
+                _ => (&mut failed, ATTEMPTS),
+            };
             *tried += 1;
             if !failure.retry || *tried == most || failure.context_full() {
                 return Ok(Err(End::Stopped(explain(&failure))));
@@ -588,6 +667,24 @@ impl Agent {
                 _ = self.cancel.cancelled() => return Ok(Err(End::Interrupted)),
             }
         }
+    }
+
+    /// How long a reply may be now. Many services refuse a request if the context and the longest reply together do not
+    /// fit into the window. A twentieth of it is left for what came since the context was counted.
+    fn longest_reply(&self) -> u32 {
+        let left = self.model.window.saturating_sub(self.meta.told.context + self.model.window / 20);
+        left.clamp(SHORTEST, self.model.max_tokens.max(SHORTEST as u32).into()).min(self.affordable()) as u32
+    }
+
+    /// How many tokens of a reply the rest of the budget pays for, once the context is sent.
+    fn affordable(&self) -> u64 {
+        let price = self.model.cost(&Usage { output: 1, ..Usage::default() });
+        let Some(budget) = self.budget.filter(|_| price > 0.0) else { return u64::MAX };
+        let context = self.meta.told.context;
+        let context = if context > 0 { context } else { self.transcript.tokens() as u64 };
+        let (read, write) = self.model.cache_cost(context);
+        let sending = if self.edited || self.cache_gone() { write } else { read };
+        ((budget - self.meta.cost - sending) / price) as u64 // nothing when it is less than that
     }
 
     /// Sends the context once. `None` when the person stopped it; what they could read until then is kept.
@@ -609,7 +706,7 @@ impl Agent {
             });
         };
         let request = Request {
-            model: self.model,
+            model: Model { max_tokens: self.longest_reply(), ..self.model },
             effort: self.first_effort(),
             prompt: &self.meta.told.prompt,
             items: self.transcript.items(),
@@ -650,10 +747,12 @@ impl Agent {
         outcome
     }
 
-    fn roll_back(&mut self, failure: &Failure) -> io::Result<bool> {
-        if !self.transcript.rollback()? {
-            return Ok(false);
-        }
+    /// Undoes an edit that the API refused. Returns the edited context, and how large it was.
+    fn roll_back(&mut self, failure: &Failure) -> io::Result<Option<(Vec<Raw>, u64)>> {
+        let edited = self.transcript.tokens() as u64;
+        let Some(items) = self.transcript.rollback()? else { return Ok(None) };
+        let undone = (items, self.meta.told.context);
+        self.meta.told.context = undone.1 * self.transcript.tokens() as u64 / edited.max(1);
         self.meta.told.notes.push(format!(
             "[harness] the API refused your edited context, so the last accepted one is back. What you did since then \
              is missing from it, but its effects on disk remain. The error: {}",
@@ -663,7 +762,7 @@ impl Agent {
         self.transcript.save()?;
         self.log(Record::EditRefused { why: failure.text.clone() });
         self.emit(Event::EditRefused(failure.text.clone()));
-        Ok(true)
+        Ok(Some(undone))
     }
 }
 
@@ -705,6 +804,7 @@ mod tests {
 
     #[test]
     fn a_newer_program_says_only_what_changed_in_its_instructions() {
+        assert!(PROMPT.starts_with(ALONE) && PROMPT.ends_with(PERSON));
         let old = PROMPT.replacen("Every round", "Each round", 1);
         let note = newer_instructions(&old, PROMPT);
         assert!(note.len() < PROMPT.len() / 2, "{note}");

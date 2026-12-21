@@ -38,6 +38,7 @@ pub(super) const DEEPSEEK: Model = Model {
     system_notes: false,
     sees: true,
     retires: None,
+    deputy: None,
 };
 
 /// The prices are those outside the peak hours. Writing to the cache costs nothing extra.
@@ -148,18 +149,19 @@ impl Provider for DeepSeek {
         Box::pin(async move {
             // Not `from_env`, which would add what is meant for Anthropic. No redirects: the key stays with this server.
             let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
-            let call = self
-                .connection
-                .client(auth, builder)?
-                .post("/v1/messages")
-                .json_body(&body(&request, json!({"type": "enabled"})));
+            let call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body(
+                &request,
+                json!({"type": "enabled"}),
+                true,
+            ));
             self.connection.send(call, request.model.thinking, on).await
         })
     }
 }
 
-/// `thinking` is how the server wants to be told that the model is to think.
-pub(super) fn body<'a>(request: &Request<'a>, thinking: Value) -> Body<'a, Conversation<'a>> {
+/// `thinking` is how the server wants to be told that the model is to think, and `always` whether it refuses a reply
+/// without any thoughts.
+pub(super) fn body<'a>(request: &Request<'a>, thinking: Value, always: bool) -> Body<'a, Conversation<'a>> {
     Body {
         model: request.model.id,
         max_tokens: request.model.max_tokens,
@@ -173,18 +175,20 @@ pub(super) fn body<'a>(request: &Request<'a>, thinking: Value) -> Body<'a, Conve
             items: request.items,
             pictures: Pictures::of(request.items, request.model.sees),
             system_notes: request.model.system_notes,
+            always,
         },
     }
 }
 
-/// The conversation as it goes out: never two messages of one side in a row, and thoughts in every reply, because a
-/// reply without any is refused. Those that came from somewhere else get empty ones. System messages become user text
-/// where the model does not take them.
+/// The conversation as it goes out: never two messages of one side in a row. Where a reply without thoughts is refused,
+/// those that came from somewhere else get empty ones. System messages become user text where the model does not take
+/// them.
 pub(super) struct Conversation<'a> {
     items: &'a [Raw],
     /// For a model that sees none, this service has words of its own, which would not say where the image is.
     pictures: Pictures,
     system_notes: bool,
+    always: bool,
 }
 
 impl Serialize for Conversation<'_> {
@@ -200,13 +204,13 @@ impl Serialize for Conversation<'_> {
         let mut seq = s.serialize_seq(None)?;
         for turn in sides.chunk_by(|a, b| a.0 == b.0) {
             match turn {
-                [(side, item)] if has_thoughts(item) || role(item) == *side && *side != "assistant" => {
+                [(side, item)] if role(item) == *side && !self.lacks_thoughts(turn) => {
                     match self.pictures.put_in(item) {
                         Some(v) => seq.serialize_element(&v)?,
                         None => seq.serialize_element(item)?,
                     }
                 }
-                _ => seq.serialize_element(&joined(turn, &self.pictures))?,
+                _ => seq.serialize_element(&self.joined(turn))?,
             }
         }
         seq.end()
@@ -218,20 +222,25 @@ fn has_thoughts(item: &Raw) -> bool {
     item.get().contains("\"thinking\"")
 }
 
-/// The messages of one side as one.
-fn joined(turn: &[(&str, &Raw)], pictures: &Pictures) -> Value {
-    let mut blocks = Vec::new();
-    let side = turn[0].0;
-    if side == "assistant" && !turn.iter().any(|(_, item)| has_thoughts(item)) {
-        blocks.push(json!({"type": "thinking", "thinking": "", "signature": ""}));
+impl Conversation<'_> {
+    fn lacks_thoughts(&self, turn: &[(&str, &Raw)]) -> bool {
+        self.always && turn[0].0 == "assistant" && !turn.iter().any(|(_, item)| has_thoughts(item))
     }
-    for (_, item) in turn {
-        match pictures.put_in(item).unwrap_or_else(|| parse(item))["content"].take() {
-            Value::Array(content) => blocks.extend(content),
-            text => blocks.push(json!({"type": "text", "text": text})),
+
+    /// The messages of one side as one.
+    fn joined(&self, turn: &[(&str, &Raw)]) -> Value {
+        let mut blocks = Vec::new();
+        if self.lacks_thoughts(turn) {
+            blocks.push(json!({"type": "thinking", "thinking": "", "signature": ""}));
         }
+        for (_, item) in turn {
+            match self.pictures.put_in(item).unwrap_or_else(|| parse(item))["content"].take() {
+                Value::Array(content) => blocks.extend(content),
+                text => blocks.push(json!({"type": "text", "text": text})),
+            }
+        }
+        json!({"role": turn[0].0, "content": blocks})
     }
-    json!({"role": side, "content": blocks})
 }
 
 #[cfg(test)]
@@ -241,7 +250,18 @@ mod tests {
 
     fn sent(items: &[Raw], system_notes: bool) -> Value {
         let pictures = Pictures::of(items, true);
-        serde_json::to_value(Conversation { items, pictures, system_notes }).unwrap()
+        serde_json::to_value(Conversation { items, pictures, system_notes, always: true }).unwrap()
+    }
+
+    #[test]
+    fn empty_thoughts_are_only_for_those_who_ask_for_them() {
+        let items = [message("user", "hi".into()), said("No thoughts."), message("user", "and?".into())];
+        let body = |always| {
+            let pictures = Pictures::of(&items, true);
+            serde_json::to_value(Conversation { items: &items, pictures, system_notes: false, always }).unwrap()
+        };
+        assert_eq!(body(true)[1]["content"][0]["type"], "thinking");
+        assert_eq!(body(false)[1], parse(&items[1]), "as it came");
     }
 
     fn roles(v: &Value) -> Vec<&str> {

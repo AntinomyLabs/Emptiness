@@ -23,6 +23,11 @@ use tokio::process::Command;
 pub use self::linux::Guard;
 use crate::{programs, variables};
 
+/// How the model gets past the limits. Said with them, so that it is not said where there are none.
+const ASKING: &str = "Work inside this needs nobody's consent, so plan to stay inside: a temporary file belongs in $TMPDIR. \
+                      When a command cannot do its job there, set access on that call and give the reason, and the person is \
+                      asked. If they say no, do without; never look for a way around.";
+
 /// Caches that tools keep in the home directory. Inside the sandbox they get one of their own, which no command outside
 /// it ever reads.
 const CACHES: [(&str, &str); 5] = [
@@ -178,8 +183,11 @@ impl Sandbox {
 
     /// The limits, as the model is told about them.
     pub fn describe(&self) -> String {
-        let limits = self.limits();
-        if self.mode == Mode::Yolo || self.outside.is_empty() {
+        if self.mode == Mode::Yolo {
+            return self.limits();
+        }
+        let limits = format!("{} {ASKING}", self.limits());
+        if self.outside.is_empty() {
             return limits;
         }
         let programs: Vec<String> = self.outside.iter().map(|p| format!("{p:?}")).collect();

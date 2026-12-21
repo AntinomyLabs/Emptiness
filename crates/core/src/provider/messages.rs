@@ -7,6 +7,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::{fs, slice};
 
 use anthropic::error::RequestError;
@@ -104,15 +105,13 @@ impl From<CallError> for Failure {
                 text: api.message().map_or_else(|| api.to_string(), str::to_string),
                 retry: api.is_retryable(),
                 retry_after: api.retry_after(),
+                spent: Usage::default(),
             },
             CallError::Timeout(_) | CallError::Connection(_) => Self::unreached(e.to_string()),
-            CallError::Request(RequestError::MissingCredentials { .. }) => Self {
-                status: 0,
-                text: "the sign-in is no longer there; sign in again with /login".into(),
-                retry: false,
-                retry_after: None,
-            },
-            _ => Self { status: 0, text: e.to_string(), retry: false, retry_after: None },
+            CallError::Request(RequestError::MissingCredentials { .. }) => {
+                Self::fatal("the sign-in is no longer there; sign in again with /login")
+            }
+            _ => Self::fatal(e.to_string()),
         }
     }
 }
@@ -125,9 +124,10 @@ impl From<StreamError> for Failure {
                 text: event.message().map_or_else(|| event.to_string(), str::to_string),
                 retry: event.is_retryable(),
                 retry_after: event.retry_after(),
+                spent: Usage::default(),
             },
             StreamError::Timeout(_) | StreamError::Connection(_) | StreamError::Decode(_) => Self::lost(e.to_string()),
-            _ => Self { status: 0, text: e.to_string(), retry: false, retry_after: None },
+            _ => Self::fatal(e.to_string()),
         }
     }
 }
@@ -231,28 +231,45 @@ pub fn count(usage: &mut Usage, v: &Value) {
     set(&mut usage.output, "output_tokens");
 }
 
-async fn read(mut events: ServerSentEvents, thinking: Thinking, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
+/// How long a server may say that it is there, and nothing else. A model that thinks in silence can take many minutes.
+const SILENCE: Duration = Duration::from_secs(20 * 60);
+
+async fn read(events: ServerSentEvents, thinking: Thinking, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
     let mut reply = Assembly::new(thinking);
+    match follow(events, &mut reply, on).await {
+        Ok(()) => Ok(reply.finish()),
+        Err(failure) => Err(Failure { spent: reply.spent(), ..failure }),
+    }
+}
+
+async fn follow(mut events: ServerSentEvents, reply: &mut Assembly, on: &mut dyn FnMut(Delta)) -> Result<(), Failure> {
+    let mut heard = Instant::now();
     while let Some(event) = events.try_next().await? {
-        if event.data().is_empty() {
-            continue; // a comment that keeps the connection open
+        let v: Value = match event.data() {
+            "" => Value::Null,
+            data => serde_json::from_str(data).map_err(|e| Failure::lost(format!("unreadable event: {e}")))?,
+        };
+        // Something between that only keeps the connection open, which it could do forever.
+        if v.is_null() || event.event() == "ping" || v["type"] == "ping" {
+            if heard.elapsed() > SILENCE {
+                return Err(Failure::lost("nothing of the reply has come for a long time"));
+            }
+            continue;
         }
-        let v: Value =
-            serde_json::from_str(event.data()).map_err(|e| Failure::lost(format!("unreadable event: {e}")))?;
+        heard = Instant::now();
         // DeepSeek reports a timeout with an error that has no type.
         if v["error"].is_object() {
             let error = &v["error"];
             let kind = error["type"].as_str().unwrap_or("timeout_error");
             return Err(Failure {
                 status: if kind == "invalid_request_error" { 400 } else { 200 },
-                text: error["message"].as_str().unwrap_or(kind).to_string(),
                 retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"),
-                retry_after: None,
+                ..Failure::fatal(error["message"].as_str().unwrap_or(kind))
             });
         }
         reply.event(&v, on);
         if reply.finished {
-            return Ok(reply.finish());
+            return Ok(());
         }
     }
     Err(Failure::lost("the stream ended before the reply did"))
@@ -292,6 +309,15 @@ impl Assembly {
             refusal: String::new(),
             finished: false,
         }
+    }
+
+    /// What a reply has cost that ends here. The server counts what was written only at the end, so until then it is
+    /// three characters a token of what came; thoughts that stay hidden are not among them.
+    fn spent(&self) -> Usage {
+        let said =
+            |block: &Value| ["text", "thinking"].iter().filter_map(|key| block[key].as_str()).map(str::len).sum();
+        let written: usize = self.blocks.iter().map(said).chain(self.parts.iter().map(|p| p.input.len())).sum();
+        Usage { output: self.usage.output.max(written as u64 / 3), ..self.usage }
     }
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(Delta)) {
@@ -392,6 +418,8 @@ impl Assembly {
     }
 
     fn finish(mut self) -> Reply {
+        // Not every server says where a block ends, and a call without a result would be refused from then on.
+        (0..self.blocks.len()).for_each(|at| self.close_call(at));
         let stop = match self.stop.as_str() {
             "refusal" => Stop::Refusal(self.refusal),
             "max_tokens" => Stop::MaxTokens,
@@ -402,6 +430,11 @@ impl Assembly {
             for (_, call) in &mut self.calls {
                 call.input = Err("not run: the reply ended in the middle of this call".into());
             }
+        }
+        // What came before a refusal is not to be used.
+        if matches!(stop, Stop::Refusal(_)) {
+            self.blocks.clear();
+            self.calls.clear();
         }
         // In the order the model wrote them, which need not be the order in which they ended.
         self.calls.sort_by_key(|(at, _)| *at);
@@ -470,6 +503,17 @@ mod tests {
 
     fn delta(d: Value) -> Value {
         json!({"type": "content_block_delta", "delta": d})
+    }
+
+    #[test]
+    fn a_call_counts_when_the_server_does_not_say_that_it_is_whole() {
+        let call = |id: &str| start(json!({"type": "tool_use", "id": id, "name": "bash", "input": {}}));
+        let written = |json: &str| delta(json!({"type": "input_json_delta", "partial_json": json}));
+        let end = json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}});
+        let events = [call("a"), written(r#"{"command": "ls"}"#), call("b"), written(r#"{"command": "l"#), end];
+        let (reply, _) = assemble(Thinking::Plain, &events);
+        assert_eq!(reply.calls[0].input.as_ref().unwrap().command, "ls");
+        assert!(reply.calls[1].id == "b" && reply.calls[1].input.is_err(), "half of one gets an answer too");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 
 use emptiness_core::transcript::{role, text_of};
-use emptiness_core::{End, agent, bash};
+use emptiness_core::{End, Event, agent, bash};
 
 use crate::ended;
 use crate::format::{dollars, short};
@@ -16,6 +16,7 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     if message.trim().is_empty() {
         return Err("there is no message".into());
     }
+    host.agent.work_alone();
     let mut note = "nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work. \
                     A command that is still running when you are done ends with it, unless you started it detached."
         .to_string();
@@ -33,6 +34,11 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     };
     // A command that the model waited for until the end, and did not mean to leave behind.
     bash::kill_running();
+    while let Ok(event) = host.feed.events.try_recv() {
+        if let Event::Declined(why) = event {
+            eprintln!("[{why}]");
+        }
+    }
     let answer = host.agent.transcript().items().last().filter(|m| role(m) == "assistant").map(|m| text_of(m));
     match end {
         End::Done => {

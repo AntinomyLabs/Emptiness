@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 pub enum Answer {
     /// Content blocks, and the pause between two pieces of them.
     Reply(Vec<Value>, Duration),
+    /// Content blocks, and how the reply ends in the place of what they would mean.
+    Ends(Vec<Value>, Value),
     Error(u16, &'static str),
     /// Drops the connection without an answer.
     Away,
@@ -187,6 +189,7 @@ fn refreshed(mut s: TcpStream, mut usage: Value, answer: Option<(u16, u64)>) -> 
 }
 
 fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> {
+    let ended = |stop: &str| Some(json!({"stop_reason": stop}));
     let (blocks, pause, end) = match answer {
         Answer::Error(status, text) => {
             let kind = if status == 400 { "invalid_request_error" } else { "overloaded_error" };
@@ -197,15 +200,19 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
                 body.len()
             );
         }
-        Answer::Reply(blocks, pause) => (blocks, pause, true),
+        Answer::Reply(blocks, pause) => {
+            let calls = blocks.iter().any(|b| b["type"] == "tool_use");
+            (blocks, pause, ended(if calls { "tool_use" } else { "end_turn" }))
+        }
+        Answer::Ends(blocks, stop) => (blocks, Duration::ZERO, Some(stop)),
         Answer::Away => return Ok(()),
         Answer::GivesUp(why) => {
             let error = json!({"error": {"message": why}});
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close";
             return write!(s, "{head}\r\n\r\n: keep-alive\n\ndata: {error}\n\n");
         }
-        Answer::Cut(text) | Answer::Hang(text) if text.is_empty() => (vec![], Duration::ZERO, false),
-        Answer::Cut(text) => (vec![say(text)], Duration::ZERO, false),
+        Answer::Cut(text) | Answer::Hang(text) if text.is_empty() => (vec![], Duration::ZERO, None),
+        Answer::Cut(text) => (vec![say(text)], Duration::ZERO, None),
         Answer::Hang(text) => {
             stream(&mut s, &[say(text)], Duration::ZERO, usage)?;
             std::thread::sleep(Duration::from_secs(30));
@@ -213,12 +220,9 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
         }
     };
     stream(&mut s, &blocks, pause, usage)?;
-    if end {
-        let stop = if blocks.iter().any(|b| b["type"] == "tool_use") { "tool_use" } else { "end_turn" };
-        event(
-            &mut s,
-            json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 50}}),
-        )?;
+    if let Some(stop) = end {
+        let output = if blocks.is_empty() { 0 } else { 50 };
+        event(&mut s, json!({"type": "message_delta", "delta": stop, "usage": {"output_tokens": output}}))?;
         event(&mut s, json!({"type": "message_stop"}))?;
     }
     Ok(())

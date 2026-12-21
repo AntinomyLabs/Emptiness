@@ -6,14 +6,16 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use emptiness_core::Person;
+use emptiness_core::provider::Provider;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
+use emptiness_core::provider::server::Server;
 use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::session::{Meta, Told};
 use emptiness_core::transcript::{self, SAID};
 use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session, picture};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Everything an agent needs, signed in with stored keys to the stand-in at `url`.
@@ -25,10 +27,13 @@ fn agent(
     effort: &str,
 ) -> (Agent, UnboundedReceiver<Event>) {
     let key = |key: &str| serde_json::json!({"type": "api_key", "key": key});
-    let keys = serde_json::json!({"claude": key("c-key"), "deepseek": key("d-key"), "vercel": key("v-key")});
+    let keys = serde_json::json!({
+        "claude": key("c-key"), "deepseek": key("d-key"), "vercel": key("v-key"), "server": key("s-key"),
+    });
     std::fs::write(home.join("auth.json"), keys.to_string()).unwrap();
     let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
-    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), Arc::new(Vercel::at(url))]);
+    let (gateway, server) = (Arc::new(Vercel::at(url)), Arc::new(Server::at(url)));
+    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), gateway, server]);
     let mode = if Sandbox::supported() { Mode::Workspace } else { Mode::Yolo };
     let sandbox = Sandbox::new(mode, home, &session.cwd);
     let (tx, events) = unbounded_channel();
@@ -104,7 +109,7 @@ async fn commands_run_and_an_edit_of_the_context_is_what_the_model_sees_next() {
 
     assert!(second["messages"][2]["content"][0]["content"].as_str().unwrap().len() > 5000);
     assert_eq!(second["messages"][3]["role"], "system");
-    assert!(second["messages"][3]["content"].as_str().unwrap().starts_with("[harness] round 1 | context "));
+    assert!(second["messages"][3]["content"].as_str().unwrap().starts_with("[harness] context "));
 
     let m = third["messages"].as_array().unwrap();
     assert_eq!(m[2]["content"][0]["content"], "wrote file.txt");
@@ -174,7 +179,7 @@ async fn an_edit_the_api_refuses_is_undone_and_no_message_is_lost() {
         "refused",
         Box::new(|n, _| match n {
             0 => now(vec![bash("t1", "edit", &edit("m[0]['content'] = [{'type': 'nonsense'}]"))]),
-            1 => Answer::Error(400, "messages.0.content.0.type: unknown block type"),
+            1 => Answer::Error(400, "words that only this service has for it"),
             _ => now(vec![say("Back.")]),
         }),
     );
@@ -209,6 +214,21 @@ async fn a_lost_connection_and_an_overload_are_retried() {
 }
 
 #[tokio::test]
+async fn who_works_alone_hears_of_a_person_once_there_is_one() {
+    let mut r = rig("alone", Box::new(|_, _| now(vec![say("Done.")])));
+    r.agent.work_alone();
+    r.agent.turn("go").await.unwrap();
+    let first = r.sent(0)["system"].to_string();
+    assert!(first.contains("coding agent") && !first.contains("person"), "{first}");
+    let mut r = r.restarted("opus", "high");
+    r.agent.turn("and?").await.unwrap();
+    r.agent.turn("well?").await.unwrap();
+    assert_eq!(r.sent(2)["system"], r.sent(0)["system"], "the beginning stays, and with it the cache");
+    let told = r.sent(2)["messages"].to_string();
+    assert_eq!((told.matches("Surprise the person").count(), told.contains("newer now")), (1, false), "{told}");
+}
+
+#[tokio::test]
 async fn the_model_knows_how_long_the_work_may_take() {
     let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "sleep 1.7") } else { say("Done.") }]);
     let mut r = rig("limit", Box::new(script));
@@ -219,6 +239,208 @@ async fn the_model_knows_how_long_the_work_may_take() {
     assert!(told.contains("0 of 0 minutes are left"), "a fifth of the time is left: {told}");
     let shown = [900, 100, 2].map(|s| emptiness_core::agent::minutes(Duration::from_secs(s)));
     assert_eq!(shown, ["15", "1.7", "0"]);
+}
+
+fn declined(category: &str, blocks: Vec<Value>) -> Answer {
+    Answer::Ends(blocks, json!({"stop_reason": "refusal", "stop_details": {"type": "refusal", "category": category}}))
+}
+
+#[tokio::test]
+async fn another_model_answers_when_a_classifier_declines() {
+    let script = |n, _: &Value| match n {
+        0 => now(vec![bash("t1", "", "echo hi")]),
+        // In the middle of a command: it is not run, and nothing of it is sent again.
+        1 => declined("cyber", vec![say("I will"), bash("t2", "", "touch no")]),
+        2 => declined("cyber", vec![]),
+        3 => now(vec![bash("t3", "", "touch yes")]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("declined", Box::new(script));
+    let asked = r.agent.model;
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let models: Vec<Value> = (0..5).map(|n| r.sent(n)["model"].clone()).collect();
+    let names = ["claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-5"];
+    assert_eq!(models, names);
+    let texts = |n| r.sent(n)["messages"].to_string().replace(r#""cache_control":{"type":"ephemeral"},"#, "");
+    let asked_for = |n| texts(n).replace(r#","cache_control":{"type":"ephemeral"}"#, "");
+    assert_eq!(asked_for(2), asked_for(1), "the same question");
+    assert!(r.dir.join("yes").exists() && !r.dir.join("no").exists());
+    let whys = r.seen().into_iter().filter_map(|e| if let Event::Declined(why) = e { Some(why) } else { None });
+    let whys: Vec<String> = whys.collect();
+    assert_eq!(whys.len(), 2);
+    assert_eq!(whys[0], "declined by a safety classifier (cyber); claude-opus-5-5 answers for the rest of this turn");
+    let costs = r
+        .agent
+        .history()
+        .into_iter()
+        .filter_map(|h| if let Record::Round { cost, .. } = h { Some(cost) } else { None });
+    let costs: Vec<f64> = costs.collect();
+    assert!(costs[1] > 0.0 && costs[2] == 0.0, "free only before the first word: {costs:?}");
+
+    assert_eq!(r.agent.model, asked);
+    r.agent.turn("again").await.unwrap();
+    assert_eq!(r.sent(5)["model"], "claude-opus-5-6", "the next turn begins with the one that was chosen");
+}
+
+#[tokio::test]
+async fn a_refusal_that_is_to_stand_ends_the_turn() {
+    for category in ["general_harms", "reasoning_extraction"] {
+        let mut r = rig(category, Box::new(move |_, _| declined(category, vec![say("Well")])));
+        let End::Stopped(why) = r.agent.turn("go").await.unwrap() else { panic!() };
+        assert_eq!(why, format!("declined by a safety classifier ({category}); nothing of it was kept"));
+        assert_eq!(r.mock.requests.lock().unwrap().len(), 1);
+    }
+    let mut r = rig("all-decline", Box::new(|_, _| declined("cyber", vec![])));
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 3, "each of them once");
+}
+
+#[tokio::test]
+async fn replies_that_are_cut_off_come_to_an_end() {
+    let cut = || Answer::Ends(vec![bash("t1", "", "touch no")], json!({"stop_reason": "max_tokens"}));
+    let mut r = rig("cut", Box::new(move |_, _| cut()));
+    let End::Stopped(why) = r.agent.turn("go").await.unwrap() else { panic!() };
+    assert_eq!(why, "3 replies in a row were empty or cut off at the output limit");
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 3);
+    assert!(!r.dir.join("no").exists());
+    let told = r.sent(1)["messages"].to_string();
+    assert!(told.contains("the output limit of 128,000 tokens, thoughts included"), "{told}");
+
+    // One that gets somewhere in between makes them start to count anew. An empty one does not.
+    let script = move |n, _: &Value| match n {
+        2 => now(vec![bash("t2", "", "echo hi")]),
+        4 => now(vec![]),
+        n if n < 6 => cut(),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("cut-between", Box::new(script));
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn the_model_hears_that_its_context_is_nearly_full() {
+    let script = |n: usize, _: &Value| match n {
+        0..=5 => now(vec![bash(&format!("t{n}"), "", "seq 1 500")]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("room", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    assert!(!r.sent(6)["messages"].to_string().contains("of your context are left"));
+
+    let mut r = rig("little-room", Box::new(script));
+    r.agent.model.window = 6000;
+    r.agent.turn("go").await.unwrap();
+    let told = r.sent(6)["messages"].to_string();
+    let times = told.matches("tokens of your context are left").count();
+    assert!((1..=3).contains(&times), "not after every round: {times}");
+}
+
+#[tokio::test]
+async fn a_reply_may_be_only_as_long_as_there_is_room() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "true") } else { say("Done.") }]);
+    let mut r = rig("reply", Box::new(script));
+    r.agent.model = Model { window: 10_000, max_tokens: 9_000, ..r.agent.model };
+    r.agent.turn("go").await.unwrap();
+    let context = r.seen().iter().find_map(|e| if let Event::Meter(m) = e { Some(m.context) } else { None }).unwrap();
+    assert_eq!((&r.sent(0)["max_tokens"], &r.sent(1)["max_tokens"]), (&9_000.into(), &(9_500 - context).into()));
+}
+
+#[tokio::test]
+async fn the_work_ends_when_its_budget_is_used_up() {
+    let mut r = rig("budget", Box::new(|n, _: &Value| now(vec![bash(&format!("t{n}"), "", "true")])));
+    let price = r.agent.model.output / 1e6;
+    r.agent.budget = Some(5_000.0 * price);
+    let end = r.agent.turn("go").await.unwrap();
+    assert!(matches!(&end, End::Stopped(why) if why.contains("the budget does not pay for")), "{end:?}");
+    let (cost, asked) = (r.agent.meter().cost, r.mock.requests.lock().unwrap().len());
+    assert!((4_000.0 * price..=5_000.0 * price).contains(&cost), "{cost}");
+    let longest = |n| r.sent(n)["max_tokens"].as_u64().unwrap();
+    assert!((4_000..=5_000).contains(&longest(0)), "no reply can cost more than is left: {}", longest(0));
+    assert!((1_000..longest(0)).contains(&longest(asked - 1)), "{}", longest(asked - 1));
+}
+
+#[tokio::test]
+async fn a_budget_pays_for_what_is_sent_too() {
+    // The context grows to about a million tokens, which cost far more than the rest of the budget.
+    let grow = edit("m.insert(1, {'role': 'user', 'content': [{'type': 'text', 'text': 'word ' * 600000}]})");
+    let mut r = rig("sending", Box::new(move |_, _: &Value| now(vec![bash("t1", "", &grow)])));
+    r.agent.budget = Some(0.5);
+    let end = r.agent.turn("go").await.unwrap();
+    assert!(matches!(&end, End::Stopped(why) if why.contains("budget")), "{end:?}");
+    assert!(r.agent.meter().cost < 0.5 && r.mock.requests.lock().unwrap().len() == 1);
+
+    // What a file of a prompt costs is known before the first request.
+    let mut r = rig("sending-first", Box::new(|_, _: &Value| now(vec![say("Done.")])));
+    r.agent.budget = Some(0.5);
+    assert!(matches!(r.agent.turn(&"word ".repeat(600_000)).await.unwrap(), End::Stopped(_)));
+    assert!(r.mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replies_that_break_off_are_paid_for_and_not_asked_for_forever() {
+    let mut r = rig("cut-off", Box::new(|_, _: &Value| Answer::Cut("Much was said before the connection was lost.")));
+    r.agent.retry_after = Duration::from_millis(1);
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 5);
+    let cost = r.agent.meter().cost;
+    assert!(cost > 0.0);
+
+    let mut r = rig("cut-off-budget", Box::new(|_, _: &Value| Answer::Cut("Much was said, and then it was lost.")));
+    (r.agent.retry_after, r.agent.budget) = (Duration::from_millis(1), Some(0.0201 + cost / 5.0));
+    let end = r.agent.turn("go").await.unwrap();
+    assert!(matches!(&end, End::Stopped(why) if why.contains("budget")), "{end:?}");
+}
+
+#[tokio::test]
+async fn an_edit_stays_when_it_was_not_the_reason() {
+    let mut r = rig(
+        "no-credit",
+        Box::new(|n, _| match n {
+            0 => now(vec![bash("t1", "", "seq 1 3000")]),
+            1 => now(vec![bash("t2", "edit", &edit("m[2]['content'][0]['content'] = 'short'"))]),
+            2 | 3 => Answer::Error(400, "your credit balance is too low"),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(why) if why.contains("credit")));
+    let small = r.agent.meter().context;
+    assert_eq!(r.agent.turn("paid now").await.unwrap(), End::Done);
+    let sent = r.sent(4)["messages"].to_string();
+    assert!(sent.contains("\"short\"") && sent.contains("paid now") && !sent.contains("refused your edited"), "{sent}");
+    assert!(r.sent(3)["messages"].to_string().contains("2999") && small < 4_000, "{small}");
+}
+
+#[tokio::test]
+async fn an_undone_edit_leaves_the_size_of_what_came_back() {
+    let mut r = rig(
+        "size",
+        Box::new(|n, _| match n {
+            0 => now(vec![bash("t1", "", "seq 1 3000")]),
+            1 => now(vec![bash("t2", "edit", &edit("m[2]['content'][0]['content'] = 'short'"))]),
+            2 => Answer::Error(400, "no"),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    r.agent.model = Model { window: 20_000, max_tokens: 19_000, ..r.agent.model };
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let room = |n| r.sent(n)["max_tokens"].as_u64().unwrap();
+    assert!(room(3) + 1_000 < room(2), "{} {}", room(2), room(3));
+}
+
+#[tokio::test]
+async fn commands_run_again_after_one_took_the_folder_away() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "rm -rf \"$PWD\""),
+            1 => bash("t2", "", "echo here again"),
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("gone", Box::new(script));
+    r.agent.sandbox = Sandbox::new(Mode::Yolo, &r.home, &r.dir);
+    r.agent.turn("go").await.unwrap();
+    assert!(r.sent(2)["messages"].to_string().contains("here again\\n[exit 0"), "{}", r.sent(2)["messages"]);
 }
 
 #[tokio::test]
@@ -236,7 +458,7 @@ async fn the_journal_has_everything_the_model_was_told() {
     assert_eq!(notes.len(), 2, "{notes:#?}");
     let first = r.sent(1)["messages"][0].to_string();
     assert!(first.contains(&serde_json::to_string(notes[0]).unwrap().trim_matches('"').to_string()), "{first}");
-    assert!(notes[1].starts_with("[harness] round 1"), "{}", notes[1]);
+    assert!(notes[1].starts_with("[harness] context "), "{}", notes[1]);
 }
 
 #[tokio::test]
@@ -247,9 +469,10 @@ async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
     assert_eq!(r.agent.turn("hi").await.unwrap(), End::Done);
 
     let failing = |n: usize, _: &Value| if n < 4 { Answer::Away } else { Answer::Error(529, "Overloaded") };
-    for (name, script, tried) in
-        [("failing", Box::new(failing) as Script, 4 + 6), ("away", Box::new(|_, _: &Value| Answer::Away) as Script, 30)]
-    {
+    for (name, script, tried) in [
+        ("failing", Box::new(failing) as Script, 4 + 12),
+        ("away", Box::new(|_, _: &Value| Answer::Away) as Script, 30),
+    ] {
         let mut r = rig(name, script);
         r.agent.retry_after = Duration::from_millis(1);
         assert!(matches!(r.agent.turn("hi").await.unwrap(), End::Stopped(_)));
@@ -315,7 +538,7 @@ async fn a_session_goes_on_after_a_restart() {
     agent.turn("second").await.unwrap();
     let second = r.sent(1);
     assert_eq!(second["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(second["model"], "claude-sonnet-5-5");
+    assert_eq!(second["model"], "claude-sonnet-5-6");
     assert!(!second["messages"][2].to_string().contains("<environment>"));
 }
 
@@ -391,8 +614,6 @@ async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
     assert!(edited == third && last < third, "the edit changed what comes after it: {rates:?}");
     let all = r.agent.meter().usage;
     assert!(all.hit_rate().unwrap() > 30.0 && all.hit_rate().unwrap() < 90.0, "{all:?}");
-    let told = r.sent(3)["messages"].to_string();
-    assert!(told.contains("(cached "), "the model sees it too");
 }
 
 /// The sessions of an older version go on with what that one said at the beginning, and hear what is new at the end.
@@ -765,7 +986,7 @@ async fn deepseek_gets_a_request_of_its_own_and_its_thoughts_back() {
     let m = last["messages"].as_array().unwrap();
     assert_eq!(m[2]["content"][0]["content"], "1..2000");
     assert_eq!(m[3]["content"][0], thought("Too long."), "kept after the edit before it");
-    assert!(m[2]["content"][1]["text"].as_str().unwrap().starts_with("[harness] round 1"), "a note is user text");
+    assert!(m[2]["content"][1]["text"].as_str().unwrap().starts_with("[harness] context "), "a note is user text");
 
     let seen = r.seen();
     assert!(seen.contains(&Event::Thought("First ".into())));
@@ -792,6 +1013,23 @@ async fn the_gateway_gets_the_same_conversation_with_its_own_key() {
     assert_eq!(last["output_config"]["effort"], "max");
     assert_eq!(last["messages"][1]["content"][0], thought("Hm."), "its thoughts go back");
     assert!(last["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+}
+
+#[tokio::test]
+async fn a_server_of_ones_own_gets_what_it_was_said_to_take() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "echo hi") } else { say("Done.") }]);
+    let mut r = rig("server", Box::new(script));
+    let like = Server::at("").unknown();
+    r.agent.model = Model { id: "zai-org/GLM-5.3-Flash", window: 100_000, max_tokens: 5000, ..like };
+    r.agent.effort = "low".into();
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
+    assert!(head.starts_with("post /v1/messages "), "{head}");
+    assert!(head.contains("x-api-key: s-key") && head.contains("authorization: bearer s-key"), "{head}");
+    let last = r.sent(1);
+    assert_eq!((&last["model"], &last["max_tokens"]), (&"zai-org/GLM-5.3-Flash".into(), &5000.into()));
+    assert_eq!(last["output_config"]["effort"], "low");
+    assert!(last["messages"].to_string().contains("/ 100,000 tokens"));
 }
 
 #[tokio::test]

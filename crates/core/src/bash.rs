@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -86,7 +87,7 @@ pub fn unfinished(json: &str) -> String {
 
 /// The tool as the model sees it. Every request begins with it: a change here costs each session its cache once.
 pub fn spec() -> Value {
-    let patience = PATIENCE.as_secs();
+    let (patience, shown) = (PATIENCE.as_secs(), SHOWN_BYTES);
     json!({
         "name": "bash",
         "description": format!(
@@ -94,7 +95,8 @@ pub fn spec() -> Value {
              code. A call returns after {patience} seconds at the latest: a command that takes longer goes on, and you \
              get what it printed so far and its number. So let a long one print how far it is. Start a server, and \
              whatever has to go on when you are done, detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left \
-             running is reported with its number."
+             running is reported with its number. Of an output over {shown} characters the middle is left out, and you \
+             are told where all of it is."
         ),
         "input_schema": {
             "type": "object",
@@ -110,7 +112,7 @@ pub fn spec() -> Value {
                     "type": "array",
                     "items": {"type": "integer"},
                     "description": "the numbers of jobs that earlier calls left running, to end them and all they \
-                                    started before the command runs. The sandbox lets no command do that itself."
+                                    started before the command runs. In a sandbox no command can do that itself."
                 },
                 "wait": {
                     "type": "integer",
@@ -123,8 +125,8 @@ pub fn spec() -> Value {
                 "access": {
                     "type": "string",
                     "enum": ["network", "full"],
-                    "description": "only for a command that the sandbox would stop: network opens the network, full \
-                                    runs it without a sandbox. The person is asked first."
+                    "description": "only for a command that a sandbox would stop: network opens the network, full \
+                                    runs it outside"
                 },
                 "reason": {
                     "type": "string",
@@ -200,6 +202,8 @@ pub struct Running {
 #[derive(Debug)]
 struct Ended {
     code: Option<i32>,
+    /// The one that ended it, where one did.
+    signal: i32,
     timed_out: bool,
     took: Duration,
 }
@@ -233,7 +237,8 @@ impl Running {
                     (child.wait().await?, true)
                 }
             };
-            Ok(Ended { code: status.code(), timed_out, took: started.elapsed() })
+            let signal = status.signal().unwrap_or(0);
+            Ok(Ended { code: status.code(), signal, timed_out, took: started.elapsed() })
         });
         Ok(Self { session, output: out.into(), shown: 0, started, ending })
     }
@@ -256,7 +261,7 @@ impl Running {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        let Some(Ended { code, timed_out, took }) = ended else {
+        let Some(Ended { code, signal, timed_out, took }) = ended else {
             let took = self.started.elapsed();
             text += &format!(
                 "[not over after {:.0}s: it goes on as {session}. Give bash that number as `wait` to wait for it, or as \
@@ -270,7 +275,7 @@ impl Running {
         text += &match (timed_out, code) {
             (true, _) => format!("[killed after {seconds:.0}s, with everything it started]"),
             (_, Some(code)) => format!("[exit {code}, {seconds:.1}s]"),
-            (_, None) => format!("[ended by a signal, {seconds:.1}s]"),
+            (_, None) => format!("[ended by signal {signal}, {seconds:.1}s]"),
         };
         Ok(Waited::For(Output { text, code, timed_out, took, session, rest: None }))
     }

@@ -7,17 +7,24 @@ use std::env;
 use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
-use crate::provider;
+use crate::provider::{self, server};
 
 /// The variables that are set and belong to a provider: `ANTHROPIC_API_KEY`, and others that begin like it.
 pub fn sign_ins() -> Vec<(OsString, OsString)> {
-    let providers = provider::all();
-    let owners: Vec<&str> = providers.iter().filter_map(|p| p.variable().strip_suffix("_API_KEY")).collect();
+    let owners = owners();
     env::vars_os().filter(|(name, _)| belongs(name, &owners)).collect()
 }
 
-fn belongs(name: &OsStr, owners: &[&str]) -> bool {
-    let rest = |owner: &&str| name.as_bytes().strip_prefix(owner.as_bytes());
+/// How the variables of the providers begin. A key of one's own server may be set without the rest, and then that is not
+/// among the providers.
+fn owners() -> Vec<String> {
+    let providers = provider::all();
+    let keys = providers.iter().map(|p| p.variable()).chain([server::VARIABLE]);
+    keys.filter_map(|key| key.strip_suffix("_API_KEY")).map(str::to_string).collect()
+}
+
+fn belongs(name: &OsStr, owners: &[impl AsRef<str>]) -> bool {
+    let rest = |owner: &_| name.as_bytes().strip_prefix(AsRef::<str>::as_ref(owner).as_bytes());
     owners.iter().filter_map(rest).any(|rest| rest.starts_with(b"_"))
 }
 
@@ -45,6 +52,11 @@ pub unsafe fn hide_sign_ins() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_without_the_rest_of_its_server_is_known_too() {
+        assert!(owners().contains(&"EMPTINESS_SERVER".to_string()) && owners().contains(&"ANTHROPIC".to_string()));
+    }
 
     #[test]
     fn variables_belong_to_a_provider_by_how_they_begin() {

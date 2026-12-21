@@ -10,6 +10,11 @@ Build the programs for Linux first, with scripts/build-linux.sh. Then, in the ro
 RUNTA_TOKEN set, `uvx --from 'harbor[runta]'` and `-e runta`. The results are in `jobs`, with every session, and
 `harbor view jobs` shows them step by step.
 
+Any other server that speaks the Claude Messages format will do too: set EMPTINESS_SERVER_URL and
+EMPTINESS_SERVER_API_KEY, and for its model EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS. The name of the model
+is what follows -m.
+
+`--ak budget=3` ends each trial when it has cost three dollars.
 `--ak prompt_template_path=scripts/arena_rules.md.j2` tells the model the rules of FrontierHarness Arena.
 """
 
@@ -29,12 +34,13 @@ PROGRAMS = Path(__file__).resolve().parent.parent / "target" / "linux"
 LONGEST_TEXT = 20_000
 # What the start of the program takes of the agent's time.
 START = 10
+OWN = "EMPTINESS_SERVER"
 SERVERS = {"AI_GATEWAY": "Vercel AI Gateway", "DEEPSEEK": "DeepSeek", "ANTHROPIC": "Anthropic"}
 
 
 class Emptiness(BaseInstalledAgent):
     capabilities = AgentCapabilities(reasoning_effort=True, atif=True)
-    CLI_FLAGS = [CliFlag("reasoning_effort", "--effort")]
+    CLI_FLAGS = [CliFlag("reasoning_effort", "--effort"), CliFlag("budget", "--budget")]
 
     @staticmethod
     def name():
@@ -58,9 +64,14 @@ class Emptiness(BaseInstalledAgent):
         # The session is written where Harbor collects it, so that it is there after a timeout too.
         folders = f"~/.emptiness {logs}/trace {logs}/sessions"
         prepare = f"mkdir -p {folders} && ln -sfn {logs}/trace {logs}/sessions ~/.emptiness/"
-        command = f"emptiness {self.arguments()} -- {shlex.quote(instruction)}"
+        # From a file: on the command line, `pkill -f` with a name out of the task would end this program too.
+        task = self.logs_dir / "task.md"
+        task.write_text(instruction)
+        task.chmod(0o644)
+        await environment.upload_file(task, "/tmp/emptiness-task.md")
+        command = f"emptiness {self.arguments()} </tmp/emptiness-task.md"
         await self.exec_as_agent(
-            environment, f"{prepare} && {command} 2>&1 </dev/null | tee {logs}/answer.txt", env=self.sign_in()
+            environment, f"{prepare} && {command} 2>&1 | tee {logs}/answer.txt", env=self.sign_in()
         )
 
     def arguments(self):
@@ -86,13 +97,23 @@ class Emptiness(BaseInstalledAgent):
 
     def sign_in(self):
         """The key and the server of the model's provider, and of no other."""
-        values = {name: self._get_env(name) for name in (f"{self.owner()}_API_KEY", f"{self.owner()}_BASE_URL")}
+        ends = ("API_KEY", "URL", "WINDOW", "MAX_TOKENS") if self.owner() == OWN else ("API_KEY", "BASE_URL")
+        values = {f"{self.owner()}_{end}": self._get_env(f"{self.owner()}_{end}") for end in ends}
+        if self.owner() == OWN:
+            values[f"{OWN}_MODEL"] = self.model_name
         return {name: value for name, value in values.items() if value}
 
     def owner(self):
+        if self._get_env(f"{OWN}_URL"):
+            return OWN
         if "/" in self.model_name:
             return "AI_GATEWAY"
         return "DEEPSEEK" if "deepseek" in self.model_name else "ANTHROPIC"
+
+    def server(self):
+        if self.owner() == OWN:
+            return self._get_env(f"{OWN}_URL")
+        return self._get_env(f"{self.owner()}_BASE_URL") or SERVERS[self.owner()]
 
     def populate_context_post_run(self, context):
         journals = [path.read_text().splitlines() for path in self.logs_dir.glob("trace/*/journal.jsonl")]
@@ -102,7 +123,9 @@ class Emptiness(BaseInstalledAgent):
         context.n_input_tokens = total["input"] + total["cache_read"] + total["cache_write"]
         context.n_cache_tokens = total["cache_read"]
         context.n_output_tokens = total["output"]
-        context.cost_usd = sum(r["cost"] for r in rounds)
+        # Not only the rounds: replies that broke off and keeping the cache during long commands are paid for as well.
+        metas = [json.loads(path.read_text()) for path in self.logs_dir.glob("sessions/*/.state/meta.json")]
+        context.cost_usd = max(sum(r["cost"] for r in rounds), sum(meta.get("cost", 0) for meta in metas))
         context.metadata = {"rounds": len(rounds)}
         if steps := self.steps(records):
             agent = {
@@ -111,7 +134,7 @@ class Emptiness(BaseInstalledAgent):
                 "model_name": self.model_name,
                 "tool_definitions": [definition(r["tool"]) for r in records if r.get("tool")] or None,
                 "extra": {
-                    "server": self._get_env(f"{self.owner()}_BASE_URL") or SERVERS[self.owner()],
+                    "server": self.server(),
                     "served_by": sorted({r["served_by"] for r in rounds if r.get("served_by")}),
                     "arguments": self.arguments(),
                 },

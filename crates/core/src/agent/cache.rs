@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Agent, Event, grouped};
+use super::{Agent, Event, SHORTEST, grouped};
 use crate::journal::Miss;
 use crate::provider::{Request, Usage};
 use crate::transcript::Edit;
@@ -53,7 +53,8 @@ impl Agent {
         let (after, cache_entry, life) = (self.refresh_after?, self.cache_entry.as_ref()?, self.model.cache_life?);
         let (read, write) = self.model.cache_cost(cache_entry.tokens);
         let age = cache_entry.read_at.elapsed().unwrap_or_default();
-        (age < life && cache_entry.spent + read < write - read).then(|| after.saturating_sub(age))
+        let worth = cache_entry.spent + read < write - read && self.affordable() >= SHORTEST;
+        (age < life && worth).then(|| after.saturating_sub(age))
     }
 
     async fn refresh_cache(&mut self) {

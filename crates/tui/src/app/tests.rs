@@ -135,7 +135,7 @@ fn a_turn_from_start_to_end() {
             "",
             &"─".repeat(60),
             "› Add a message while it works",
-            "  CLAUDE-OPUS-5-5 / HIGH   WORKSPACE          0 / 1M   $0.00"
+            "  CLAUDE-OPUS-5-6 / HIGH   WORKSPACE          0 / 1M   $0.00"
         ]
         .map(|s| s.replace("                                    0S", "                                   0S"))
     );
@@ -611,6 +611,10 @@ fn a_thought_is_shown_while_it_lasts_only_when_unfolded() {
     // A reply that failed leaves nothing of its thoughts.
     r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(1) });
     assert!(!shown(&mut r));
+    r.app.handle_event(Event::Declined("declined; another answers".into()));
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l == "↳ Asking another model").unwrap();
+    assert_eq!(shown[at + 1].trim(), "declined; another answers");
 }
 
 #[test]

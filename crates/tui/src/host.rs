@@ -51,6 +51,7 @@ impl Host {
         let agent = Agent::new(accounts.clone(), session, options.model, &options.effort, sandbox, sender.clone());
         let mut agent = agent.map_err(|e| e.to_string())?;
         agent.refresh_after = options.keep_cache;
+        agent.budget = options.budget.map(|dollars| agent.meter().cost + dollars);
         if let Some(limit) = options.time_limit {
             agent.limit_time(limit);
         }

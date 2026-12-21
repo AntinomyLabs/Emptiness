@@ -1,9 +1,9 @@
 //! Runs what the model asks for, inside the sandbox unless the person allows more.
 
 use std::future::pending;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 use serde_json::{Value, json};
 
@@ -168,7 +168,10 @@ impl Agent {
         let images = self.session.dir.join(picture::FOLDER);
         let had = picture::in_folder(&images);
         let started = Instant::now();
-        let line = with_programs(self.session.home(), &input.command);
+        // A command can have moved the folder away, and without one nothing would run any more.
+        let _ = fs::create_dir_all(&self.session.cwd);
+        let found_in = std::env::var("PATH").unwrap_or_default();
+        let line = with_programs(self.session.home(), &found_in, &input.command);
         let guard = self.sandbox.guard(access);
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
@@ -333,11 +336,13 @@ impl Agent {
     }
 }
 
-/// The command, with this program's own folder among those where programs are looked for. Set in the environment it
-/// would be lost: on some systems a login shell sets all of them anew.
-fn with_programs(home: &Path, command: &str) -> String {
-    let folder = home.join("bin").display().to_string().replace('\'', r"'\''");
-    format!("PATH='{folder}':$PATH; {command}")
+/// The command, with programs looked for where this one finds them, and in its own folder. A login shell puts its
+/// folders first, or sets all of them anew: then the tools of an image or an active environment would be out of reach.
+fn with_programs(home: &Path, path: &str, command: &str) -> String {
+    let quoted = |text: &str| text.replace('\'', r"'\''");
+    let own = quoted(&home.join("bin").display().to_string());
+    let path = if path.is_empty() { String::new() } else { format!("'{}':", quoted(path)) };
+    format!("PATH='{own}':{path}$PATH; {command}")
 }
 
 /// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
@@ -363,13 +368,18 @@ mod tests {
     fn programs_are_found_whatever_the_login_shell_does() {
         let home = std::env::temp_dir().join(format!("emptiness-it's home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join("bin")).unwrap();
-        let mine = home.join("bin/mine");
-        std::fs::write(&mine, "#!/bin/sh\necho $1\n").unwrap();
-        std::fs::set_permissions(&mine, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        for (folder, name) in [("bin", "mine"), ("tools", "cc")] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+            let program = home.join(folder).join(name);
+            std::fs::write(&program, format!("#!/bin/sh\necho {name} $1\n")).unwrap();
+            std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
         std::fs::write(home.join(".bash_profile"), "PATH=/usr/bin:/bin\n").unwrap();
-        let line = with_programs(&home, "mine found; false");
+        let line = with_programs(&home, &home.join("tools").display().to_string(), "mine found; cc first; false");
         let out = std::process::Command::new("bash").args(["-lc", &line]).env("HOME", &home).output().unwrap();
-        assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), out.status.code()), ("found\n", Some(1)));
+        assert_eq!(
+            (String::from_utf8_lossy(&out.stdout).as_ref(), out.status.code()),
+            ("mine found\ncc first\n", Some(1))
+        );
     }
 }

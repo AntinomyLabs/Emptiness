@@ -270,15 +270,22 @@ impl Transcript {
         self.save()
     }
 
-    /// Goes back to the last accepted context, keeping what the person has said since.
-    pub fn rollback(&mut self) -> io::Result<bool> {
+    /// Goes back to the last accepted context, keeping what the person has said since. Returns the one it leaves, if
+    /// there is anything to undo.
+    pub fn rollback(&mut self) -> io::Result<Option<Vec<Raw>>> {
         if !self.pending || !self.good.exists() {
-            return Ok(false);
+            return Ok(None);
         }
-        self.items = parse(&fs::read(&self.good)?).map_err(io::Error::other)?;
-        self.items.append(&mut self.since_good);
+        let mut good = parse(&fs::read(&self.good)?).map_err(io::Error::other)?;
+        good.append(&mut self.since_good);
         self.pending = false;
-        Ok(true)
+        Ok(Some(std::mem::replace(&mut self.items, good)))
+    }
+
+    /// About how many tokens the messages are.
+    pub fn tokens(&self) -> usize {
+        let (text, images) = weigh(&self.items);
+        text / TOKEN_CHARS + images * IMAGE_TOKENS
     }
 
     /// Takes the file if someone changed it since it was written. The round under way is not in the file yet; it is
@@ -809,7 +816,7 @@ mod tests {
         assert!(now[7].contains("an image"));
         assert_eq!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Unchanged);
         // Still an edit that the API may refuse.
-        assert!(t.edit_pending() && t.rollback().unwrap());
+        assert!(t.edit_pending() && t.rollback().unwrap().is_some());
         assert!(!t.items().iter().any(|m| m.get().contains("an image")));
     }
 
@@ -873,10 +880,10 @@ mod tests {
         t.adopt_edit(1000, Thinking::Signed).unwrap();
         t.push_user("one more thing");
         t.save().unwrap();
-        assert!(t.rollback().unwrap());
+        assert!(t.rollback().unwrap().is_some());
         assert_eq!(t.items().len(), 6);
         assert!(t.items()[5].get().contains("one more thing"));
-        assert!(!t.rollback().unwrap());
+        assert!(t.rollback().unwrap().is_none());
     }
 
     #[test]
@@ -888,7 +895,7 @@ mod tests {
         t.accepted().unwrap();
         edit(&t, |m| m.truncate(1));
         t.adopt_edit(100, Thinking::Signed).unwrap();
-        assert!(t.rollback().unwrap());
+        assert!(t.rollback().unwrap().is_some());
         assert_eq!(t.items().len(), 3);
     }
 
@@ -905,7 +912,7 @@ mod tests {
         t.save().unwrap();
         let mut t = Transcript::open(&d.join("s"), &d.join("trace")).unwrap();
         assert_eq!(t.items().len(), 1);
-        assert!(t.rollback().unwrap());
+        assert!(t.rollback().unwrap().is_some());
         assert_eq!(t.items().len(), 3);
         t.save().unwrap();
         assert!(!Transcript::open(&d.join("s"), &d.join("trace")).unwrap().edit_pending());

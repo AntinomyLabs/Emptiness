@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::{Agent, PROMPT};
+use super::Agent;
 use crate::auth::Accounts;
 use crate::provider::{Failure, Model, Request};
 use crate::session::name_of;
@@ -44,9 +44,9 @@ impl Agent {
         let effort = if anew { self.model.effort(&self.effort) } else { self.first_effort() };
         Aside {
             accounts: self.accounts.clone(),
-            model: self.model,
+            model: Model { max_tokens: self.longest_reply(), ..self.model },
             effort: effort.to_string(),
-            prompt: if anew { PROMPT.into() } else { told.prompt.clone() },
+            prompt: if anew { self.instructions().into() } else { told.prompt.clone() },
             ends: self.ends.clone(),
             transcript: self.transcript.path().to_path_buf(),
             foreign: if anew { self.transcript.items().len() } else { 0 },

@@ -10,6 +10,7 @@ pub mod claude;
 pub mod deepseek;
 mod list;
 mod messages;
+pub mod server;
 pub mod vercel;
 
 use std::ops::Range;
@@ -93,12 +94,17 @@ async fn ask_for_key(person: &Person, title: &str, text: &str) -> SignIn {
     }
 }
 
+/// Whoever names a server of their own means to use it, so it comes first.
 pub fn all() -> Vec<Arc<dyn Provider>> {
-    vec![
+    let mut all: Vec<Arc<dyn Provider>> = vec![
         Arc::new(claude::Claude::default()),
         Arc::new(deepseek::DeepSeek::default()),
         Arc::new(vercel::Vercel::default()),
-    ]
+    ];
+    if let Ok(Some(named)) = server::named() {
+        all.insert(0, Arc::new(server::Server::at(&named.url)));
+    }
+    all
 }
 
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -145,6 +151,8 @@ pub struct Model {
     pub sees: bool,
     /// The day it goes out of service, such as `2027-02-05`, once that is known.
     pub retires: Option<&'static str>,
+    /// The one to ask when a safety classifier declines what this one was asked.
+    pub deputy: Option<&'static str>,
 }
 
 impl Model {
@@ -152,14 +160,20 @@ impl Model {
     pub fn find(name: &str) -> Option<Self> {
         let name = name.trim().to_lowercase();
         let all = models();
-        let exact = all.iter().find(|m| m.id == name);
-        let part = || all.iter().find(|m| !name.is_empty() && m.id.contains(&name));
+        let exact = all.iter().find(|m| m.id.eq_ignore_ascii_case(&name));
+        let part = || all.iter().find(|m| !name.is_empty() && m.id.to_lowercase().contains(&name));
         exact.or_else(part).copied()
     }
 
     /// `wanted`, if it knows that one.
     pub fn effort<'a>(&self, wanted: &'a str) -> &'a str {
         if self.efforts.contains(&wanted) { wanted } else { self.default_effort }
+    }
+
+    /// Who may answer after a refusal of this category. For these two the provider wants the refusal to stand.
+    pub fn stand_in(&self, category: &str) -> Option<Self> {
+        let stands = matches!(category, "general_harms" | "reasoning_extraction");
+        self.deputy.filter(|_| !stands).and_then(Self::find)
     }
 
     pub fn has_price(&self) -> bool {
@@ -256,6 +270,14 @@ pub struct Reply {
     pub id: String,
 }
 
+impl Reply {
+    /// A refusal before the first word costs nothing, except in these categories.
+    pub fn is_free(&self) -> bool {
+        let billed = ["bio", "frontier_llm", "reasoning_extraction"];
+        self.usage.output == 0 && matches!(&self.stop, Stop::Refusal(category) if !billed.contains(&&**category))
+    }
+}
+
 /// What arrives while the reply is being written.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -276,16 +298,18 @@ pub struct Failure {
     pub text: String,
     pub retry: bool,
     pub retry_after: Option<Duration>,
+    /// What came before it broke off, which is paid for all the same. What the model wrote is estimated.
+    pub spent: Usage,
 }
 
 impl Failure {
     pub fn fatal(text: impl Into<String>) -> Self {
-        Self { status: 0, text: text.into(), retry: false, retry_after: None }
+        Self { status: 0, text: text.into(), retry: false, retry_after: None, spent: Usage::default() }
     }
 
     /// The service could not be reached.
     pub fn unreached(text: impl Into<String>) -> Self {
-        Self { status: 0, text: text.into(), retry: true, retry_after: None }
+        Self { retry: true, ..Self::fatal(text) }
     }
 
     /// It began to answer, and the rest did not come.
@@ -293,10 +317,10 @@ impl Failure {
         Self { status: 200, ..Self::unreached(text) }
     }
 
-    /// The history itself was refused, which an edit can cause.
-    pub fn rejects_history(&self) -> bool {
-        let names = ["messages", "tool_", "image", "thinking", "reasoning"];
-        matches!(self.status, 400 | 422) && !self.context_full() && names.iter().any(|n| self.text.contains(n))
+    /// What was sent is not accepted as it is, which an edit of the context can cause. Every service says it in words of
+    /// its own.
+    pub fn rejects_request(&self) -> bool {
+        matches!(self.status, 400 | 422) && !self.context_full()
     }
 
     pub fn rejects_thinking(&self) -> bool {
@@ -304,8 +328,9 @@ impl Failure {
     }
 
     pub fn context_full(&self) -> bool {
-        let names = ["prompt is too long", "exceed context limit", "maximum context length"];
-        self.status == 413 || names.iter().any(|n| self.text.contains(n))
+        let names = ["prompt is too long", "prompt too long", "context limit", "context length", "context window"];
+        let text = self.text.to_lowercase();
+        self.status == 413 || self.status != 429 && names.iter().any(|n| text.contains(n))
     }
 }
 

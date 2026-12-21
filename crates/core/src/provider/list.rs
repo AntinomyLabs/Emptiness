@@ -12,7 +12,7 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{EFFORTS, Model, Provider, all, claude, deepseek, vercel};
+use super::{EFFORTS, Model, Provider, all, claude, deepseek, server, vercel};
 
 /// How long to wait for a list. The person waits for it too.
 pub(super) const PATIENCE: Duration = Duration::from_secs(5);
@@ -50,7 +50,7 @@ static LISTED: Mutex<Vec<Model>> = Mutex::new(Vec::new());
 /// All models. Of each provider those this program knows come first, because the first that fits a short name is taken.
 pub fn models() -> Vec<Model> {
     let listed = LISTED.lock().unwrap();
-    let mut models = Vec::new();
+    let mut models: Vec<Model> = server::named().iter().flatten().map(|named| named.model).collect();
     for known in [claude::MODELS.as_slice(), &deepseek::MODELS, &vercel::MODELS] {
         let theirs = || listed.iter().filter(|m| m.provider == known[0].provider);
         models.extend(known.iter().map(|m| theirs().find(|l| l.id == m.id).unwrap_or(m)));
@@ -121,7 +121,7 @@ fn take(provider: &dyn Provider, list: &[Listed]) {
 }
 
 /// A word that lives as long as the program. The same one is not kept twice.
-fn forever(word: &str) -> &'static str {
+pub(super) fn forever(word: &str) -> &'static str {
     static WORDS: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
     let mut words = WORDS.lock().unwrap();
     if let Some(kept) = words.get(word) {

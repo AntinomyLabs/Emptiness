@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, chown};
 use std::path::Path;
 
 const USAGE: &str = "\
@@ -48,8 +49,12 @@ fn write(file: &Path, old: &str, new: &str) -> io::Result<()> {
     let file = fs::canonicalize(file)?;
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let beside = file.with_file_name(format!(".{name}.edit-{}", std::process::id()));
-    let written =
-        fs::write(&beside, new).and_then(|()| fs::set_permissions(&beside, fs::metadata(&file)?.permissions()));
+    let written = fs::write(&beside, new).and_then(|()| {
+        let was = fs::metadata(&file)?;
+        // Root can give it back to its owner. Others own what they may write, or keep what they get.
+        let _ = chown(&beside, Some(was.uid()), Some(was.gid()));
+        fs::set_permissions(&beside, was.permissions())
+    });
     if fs::read(&file)? != old.as_bytes() {
         let _ = fs::remove_file(&beside);
         return Err(changed());

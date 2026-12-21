@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use emptiness_core::agent::REFRESH_AFTER;
+use emptiness_core::provider::server;
 use emptiness_core::session::home;
 use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, models};
 use futures_util::future::join_all;
@@ -28,12 +29,16 @@ usage: emptiness [options] [message]
       --add-dir DIR     another folder that commands may write in; can be repeated
       --time-limit TIME how long the work may take, such as 15m or 900s: the
                         model is told, and hears it when little is left
+      --budget DOLLARS  with --print: ends the work when it has cost that much
   -h, --help
   -V, --version
 
 Inside the sandbox commands run without asking. What needs more is asked about first.
 
 sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY or AI_GATEWAY_API_KEY
+server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL,
+          EMPTINESS_SERVER_MODEL and EMPTINESS_SERVER_API_KEY, and for the model
+          EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens)
 also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
           EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
           EMPTINESS_KEEP_CACHE=off (or seconds, 240)";
@@ -51,6 +56,7 @@ pub struct Options {
     pub network: bool,
     pub folders: Vec<PathBuf>,
     pub time_limit: Option<Duration>,
+    pub budget: Option<f64>,
 }
 
 /// Reads the command line. `None` when it only asked for a text that is printed already.
@@ -59,7 +65,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
     let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
     let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
-    let mut time_limit = None;
+    let (mut time_limit, mut budget) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -84,6 +90,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
             "--network" => network = true,
             "--add-dir" => folders.push(value("--add-dir")?.into()),
             "--time-limit" => time_limit = Some(duration(&value("--time-limit")?)?),
+            "--budget" => budget = Some(dollars(&value("--budget")?)?),
             "--" => message.extend(args.by_ref()),
             a if a.starts_with('-') && a.len() > 1 => return Err(format!("unknown option {a}; see emptiness --help")),
             _ => message.push(arg),
@@ -92,15 +99,23 @@ pub async fn parse() -> Result<Option<Options>, String> {
     if print && choose {
         return Err("--resume asks which session; with --print use --continue".into());
     }
+    if budget.is_some() && !print {
+        return Err("--budget is for --print".into());
+    }
+    let named = server::named().as_ref().map_err(Clone::clone)?;
     // What was chosen the last time, or else a model there is a sign-in for.
     let accounts = Accounts::new(&home());
-    let model = match model {
-        Some(name) => pick_model(&name, &accounts).await?,
-        None => settings::get("model")
+    let model = match (model, named) {
+        (Some(name), _) => pick_model(&name, &accounts).await?,
+        (None, Some(named)) => named.model,
+        (None, None) => settings::get("model")
             .and_then(|m| Model::find(&m))
             .or_else(|| accounts.first_model())
             .unwrap_or(models()[0]),
     };
+    if budget.is_some() && !model.has_price() {
+        return Err(format!("--budget needs prices, and those of {} are not known", model.id));
+    }
     let effort = match effort {
         Some(level) => pick_effort(&level, &EFFORTS)?,
         None => {
@@ -119,6 +134,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
         network,
         folders,
         time_limit,
+        budget,
     }))
 }
 
@@ -138,6 +154,12 @@ fn duration(text: &str) -> Result<Duration, String> {
         .filter(|s| s.is_finite() && *s >= 1.0)
         .map(Duration::from_secs_f64)
         .ok_or(format!("--time-limit takes a time such as 15m or 900s, not {text}"))
+}
+
+/// Such as 3 or $2.50.
+fn dollars(text: &str) -> Result<f64, String> {
+    let sum = text.trim_start_matches('$').parse().ok().filter(|sum: &f64| sum.is_finite() && *sum > 0.0);
+    sum.ok_or(format!("--budget takes dollars such as 3 or 2.50, not {text}"))
 }
 
 /// When the prompt cache is refreshed during a long command. It lives for five minutes.
@@ -200,5 +222,11 @@ mod tests {
         let read = |text| duration(text).map(|d| d.as_secs());
         assert_eq!((read("900"), read("90s"), read("15m"), read("2h")), (Ok(900), Ok(90), Ok(900), Ok(7200)));
         assert!(read("15 minutes").is_err() && read("0s").is_err() && read("m").is_err());
+    }
+
+    #[test]
+    fn a_budget_is_more_than_nothing() {
+        assert_eq!((dollars("3"), dollars("$2.50")), (Ok(3.0), Ok(2.5)));
+        assert!(["0", "-1", "inf", "NaN", "three"].iter().all(|text| dollars(text).is_err()));
     }
 }

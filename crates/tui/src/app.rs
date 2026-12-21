@@ -339,22 +339,26 @@ impl<W: Write> App<W> {
             Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Missed(miss) => self.print_miss(&miss),
             Event::Retrying { why, wait } => {
-                let again = self.stream.is_some();
-                let text = format!("↳ Retrying in {}", seconds(wait).to_lowercase());
-                let note = if again { "  the reply starts over" } else { "" };
-                let mut lines = vec![Line::of(text, Ink::Mute).with(note, Ink::Dim)];
-                lines.extend(indented(&why, Ink::Dim, self.width));
-                self.print(lines);
-                if let Some(work) = &mut self.work {
-                    work.start_over("WAITING");
-                }
+                self.begin_again(format!("↳ Retrying in {}", seconds(wait).to_lowercase()), &why)
             }
+            Event::Declined(why) => self.begin_again("↳ Asking another model".into(), &why),
             Event::Delivered(text) => {
                 self.input.keep(&text);
                 self.print_user_message(&text);
             }
             Event::Meter(meter) => self.meter = meter,
             Event::Jobs(jobs) => self.jobs = jobs,
+        }
+    }
+
+    /// The reply so far counts for nothing, and another one is to come.
+    fn begin_again(&mut self, text: String, why: &str) {
+        let note = if self.stream.is_some() { "  the reply starts over" } else { "" };
+        let mut lines = vec![Line::of(text, Ink::Mute).with(note, Ink::Dim)];
+        lines.extend(indented(why, Ink::Dim, self.width));
+        self.print(lines);
+        if let Some(work) = &mut self.work {
+            work.start_over("WAITING");
         }
     }
 }

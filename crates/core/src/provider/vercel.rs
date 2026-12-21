@@ -106,7 +106,7 @@ impl Provider for Vercel {
     ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
             let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
-            let body = deepseek::body(&request, json!({"type": "adaptive"}));
+            let body = deepseek::body(&request, json!({"type": "adaptive"}), true);
             let mut call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
             // Without it, requests of one conversation may go where its cache is not.
             if !request.session.is_empty() {

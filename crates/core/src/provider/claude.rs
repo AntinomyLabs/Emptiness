@@ -32,7 +32,7 @@ const CLAUDE: Model = Model {
     id: "",
     provider: ID,
     window: 1_000_000,
-    max_tokens: 64_000,
+    max_tokens: 128_000,
     input: 0.0,
     output: 0.0,
     cache_read: 0.0,
@@ -46,29 +46,52 @@ const CLAUDE: Model = Model {
     system_notes: true,
     sees: true,
     retires: None,
+    deputy: None,
 };
 
 /// The newest first: a name such as `sonnet` finds the first that fits.
-pub const MODELS: [Model; 5] = [
-    Model { id: "claude-opus-5-5", input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0, ..CLAUDE },
-    Model { id: "claude-fable-5-2", input: 8.0, output: 40.0, cache_read: 0.2, cache_write: 10.0, ..CLAUDE },
-    Model { id: "claude-sonnet-5-5", input: 2.0, output: 10.0, cache_read: 0.1, cache_write: 2.5, ..CLAUDE },
-    Model { id: "claude-opus-5", input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25, ..CLAUDE },
+pub const MODELS: [Model; 7] = [
+    Model { id: "claude-opus-5-6", deputy: Some("claude-opus-5-5"), ..OPUS },
     Model {
-        id: "claude-sonnet-5",
-        input: 2.0,
-        output: 10.0,
+        id: "claude-fable-5-2",
+        input: 8.0,
+        output: 40.0,
         cache_read: 0.2,
-        cache_write: 2.5,
-        effort_inside: false,
-        system_notes: false,
+        cache_write: 10.0,
+        deputy: OPUS.deputy,
         ..CLAUDE
     },
+    Model { id: "claude-sonnet-5-6", deputy: Some("claude-sonnet-5-5"), ..SONNET },
+    OPUS,
+    SONNET,
+    Model { id: "claude-opus-5", input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25, ..CLAUDE },
+    Model { id: "claude-sonnet-5", cache_read: 0.2, effort_inside: false, system_notes: false, deputy: None, ..SONNET },
 ];
+
+const OPUS: Model = Model {
+    id: "claude-opus-5-5",
+    input: 4.0,
+    output: 20.0,
+    cache_read: 0.2,
+    cache_write: 5.0,
+    deputy: Some("claude-opus-5"),
+    ..CLAUDE
+};
+
+const SONNET: Model = Model {
+    id: "claude-sonnet-5-5",
+    input: 2.0,
+    output: 10.0,
+    cache_read: 0.1,
+    cache_write: 2.5,
+    deputy: Some("claude-sonnet-5"),
+    ..CLAUDE
+};
 
 /// These say what they do between commands in thinking blocks, which `display: "updates"` makes readable. The older ones
 /// do it in text blocks, and refuse that.
-const WITH_UPDATES: [&str; 3] = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"];
+const WITH_UPDATES: [&str; 5] =
+    ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5"];
 
 /// Signs in with an API key, or with whatever the SDK finds: environment variables, or the Claude Console account that
 /// `ant auth login` signed in to.
@@ -334,7 +357,7 @@ mod tests {
 
     #[test]
     fn models_and_cost() {
-        assert_eq!(Model::find("sonnet").unwrap().id, "claude-sonnet-5-5");
+        assert_eq!(["opus", "sonnet"].map(|m| Model::find(m).unwrap().id), ["claude-opus-5-6", "claude-sonnet-5-6"]);
         assert_eq!(Model::find("claude-opus-5").unwrap().id, "claude-opus-5");
         assert!(Model::find("").is_none() && Model::find("gpt").is_none());
         let u = Usage { input: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000, output: 1_000_000 };
