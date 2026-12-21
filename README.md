@@ -170,6 +170,7 @@ Large images are made smaller, to 2000 pixels at most. When there are too many f
 
 The conversation is stored in a JSON file that the model can read and edit with `bash`. It decides what to drop, shorten or rewrite; there is no automatic compaction. After every round it is told the context size, the cost and the time.
 
+- An edit makes everything after its first change uncached once. One that can wait goes to `later.json` beside the context, and is used when the cache is gone anyway: after it expired, or with another model.
 - If an edit leaves the file unusable, the previous version is kept and the model is told why.
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`. When the model removes something you said, the interface names it.

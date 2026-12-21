@@ -27,7 +27,7 @@ use crate::picture;
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
-use crate::transcript::{Adopted, Edit, Transcript, message, said};
+use crate::transcript::{Adopted, Edit, LATER, Transcript, message, said};
 use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
@@ -256,6 +256,9 @@ impl Agent {
         let started = Instant::now();
         self.cancel.reset();
         self.adopt_edit(true)?;
+        if self.cache_gone() {
+            self.take_later()?;
+        }
         self.begin_turn().await?;
         if self.meta.told.provider != self.model.provider {
             self.transcript.hand_over();
@@ -337,6 +340,7 @@ impl Agent {
                 let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
                 self.adopt_edit(false)?;
+                self.look_at_later();
                 if stopped {
                     self.meta.told.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
@@ -490,17 +494,42 @@ impl Agent {
                 if let Some(effort) = effort.filter(|e| !by_person && self.transcript.effort().as_ref() != Some(e)) {
                     self.transcript.restore_effort(&effort, edit.first_changed);
                 }
+                // Paid in full once more only if the cache would still have it.
+                let price = if self.cache_gone() { String::new() } else { self.price_of(&edit) };
                 self.meta.told.notes.push(format!(
-                    "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{}",
+                    "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{price}",
                     edit.messages_before,
                     edit.messages_after,
                     grouped(self.meta.told.context),
-                    self.price_of(&edit)
                 ));
                 self.log(Record::Edited { edit: edit.clone(), by_person });
                 self.emit(Event::Edited { edit, by_person });
                 self.emit(Event::Meter(self.meter()));
             }
+        }
+        Ok(())
+    }
+
+    /// Tells the model whether the edit it left for later can be used, when it is new.
+    fn look_at_later(&mut self) {
+        match self.transcript.look_at_later() {
+            Some(Ok(())) => self.note(&format!("{LATER} is kept: it is used when the cache is gone anyway.")),
+            Some(Err(why)) => self.note(&format!("{LATER} cannot be used as it is: {why}")),
+            None => {}
+        }
+    }
+
+    /// Uses the edit that the model left for when the cache is gone anyway.
+    fn take_later(&mut self) -> io::Result<()> {
+        match self.transcript.take_later() {
+            Some(Ok(())) => {
+                self.note(&format!("the cache was gone, so the edit in {LATER} is used now."));
+                let edited = self.edited;
+                self.adopt_edit(false)?;
+                self.edited = edited; // the cache was lost for another reason
+            }
+            Some(Err(why)) => self.note(&format!("{LATER} was not used: {why}")),
+            None => {}
         }
         Ok(())
     }

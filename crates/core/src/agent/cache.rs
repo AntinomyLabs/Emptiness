@@ -125,6 +125,16 @@ impl Agent {
         Some(Miss { tokens, cost: write - read, why })
     }
 
+    /// Whether the next request finds nothing in the cache, whatever it sends: then an edit costs nothing more.
+    pub(super) fn cache_gone(&self) -> bool {
+        let asked = format!("{} {}", self.model.id, self.first_effort());
+        let other = !self.meta.asked.is_empty() && self.meta.asked != asked;
+        let answered = UNIX_EPOCH + Duration::from_secs(self.meta.answered_at);
+        let read_at = self.cache_entry.as_ref().map_or(answered, |entry| entry.read_at);
+        let expired = self.model.cache_life.is_some_and(|life| read_at.elapsed().unwrap_or_default() > life);
+        other || expired || self.meta.told.provider != self.model.provider
+    }
+
     /// What an edit of the context costs, so that the model can tell whether the next one is worth it.
     pub(super) fn price_of(&self, edit: &Edit) -> String {
         if edit.tokens_resent == 0 {

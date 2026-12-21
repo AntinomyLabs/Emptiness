@@ -480,6 +480,32 @@ async fn an_edit_that_costs_the_cache_is_accounted_for() {
 }
 
 #[tokio::test]
+async fn an_edit_that_can_wait_is_used_once_the_cache_is_gone() {
+    let later = "python3 - <<'PY'\nimport json, os\nd = os.environ['EMPTINESS_SESSION']\n\
+                 t = json.load(open(d + '/transcript.json'))\nt['messages'][2]['content'][0]['content'] = 'gone'\n\
+                 json.dump(t, open(d + '/later.json', 'w'))\nPY";
+    let mut r = rig(
+        "later",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t1", "list", "seq 1 3000")]),
+            1 => now(vec![bash("t2", "later", later)]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    r.agent.turn("go").await.unwrap();
+    assert!(r.sent(2)["messages"].to_string().contains("later.json is kept"));
+    r.agent.turn("again").await.unwrap();
+    assert!(r.sent(3)["messages"].to_string().contains("2999"), "while the cache lasts it waits");
+
+    r.agent.model = Model::find("sonnet").unwrap();
+    r.agent.turn("and with another model").await.unwrap();
+    let told = r.sent(4)["messages"].to_string();
+    assert!(!told.contains("2999") && told.contains("gone"), "{told}");
+    assert!(told.contains("the edit in later.json is used now") && !told.contains("paid in full once more"), "{told}");
+    assert!(!r.agent.session.dir.join("later.json").exists());
+}
+
+#[tokio::test]
 async fn an_image_the_api_cannot_read_is_taken_back_out() {
     let image = "m.append({'role': 'user', 'content': [{'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'AAAA'}}]})";
     let change = edit(image);
