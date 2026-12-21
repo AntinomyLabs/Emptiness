@@ -75,7 +75,7 @@ impl Aside {
         items.push(from_person(&format!("{ASIDE}\n\n{question}"), &self.transcript));
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
-        let request = Request { model, effort, prompt, items: &items, ends, session };
+        let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
         let reply = provider.send(&auth, request, &mut |_| {}).await?;

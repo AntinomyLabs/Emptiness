@@ -24,7 +24,7 @@ use crate::bash;
 use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
-use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Usage, models};
+use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Thinking, Usage, models};
 use crate::sandbox::Sandbox;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, LATER, Raw, Transcript, message, said};
@@ -691,14 +691,16 @@ impl Agent {
     async fn send(&mut self) -> Option<Result<Reply, Failure>> {
         let (sent, read_at, started) = (self.transcript.items().len(), SystemTime::now(), Instant::now());
         let (mut heard, mut thought_for) = (String::new(), Duration::ZERO);
+        // Where nobody watches, the record is all that shows later why the model did something.
+        let thoughts = self.alone;
         let mut on = |delta: Delta| {
             let _ = self.events.send(match delta {
                 Delta::Text(t) => {
                     heard.push_str(&t);
                     Event::Text(t)
                 }
-                Delta::Update(t) => Event::Update(t),
-                Delta::Thought(t) => {
+                Delta::Update(t) if !thoughts => Event::Update(t),
+                Delta::Update(t) | Delta::Thought(t) => {
                     thought_for = started.elapsed();
                     Event::Thought(t)
                 }
@@ -712,6 +714,7 @@ impl Agent {
             items: self.transcript.items(),
             ends: &self.ends,
             session: self.session.name(),
+            thoughts,
         };
         let reply = async {
             let provider = self.accounts.provider(&self.model);
@@ -731,8 +734,9 @@ impl Agent {
                 if self.ends.len() > 3 {
                     self.ends.remove(0);
                 }
-                let (thinking, seconds) = (self.model.thinking, thought_for.as_secs_f64());
-                let records = reply.message.iter().flat_map(|m| journal::of_reply(m, thinking, seconds));
+                let thoughts = thoughts || self.model.thinking == Thinking::Plain;
+                let seconds = thought_for.as_secs_f64();
+                let records = reply.message.iter().flat_map(|m| journal::of_reply(m, thoughts, seconds));
                 records.for_each(|record| self.log(record));
             }
             Some(Err(_)) => {}

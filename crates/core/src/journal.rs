@@ -174,15 +174,15 @@ impl Journal {
     }
 }
 
-/// The thoughts and the words of one reply.
-pub fn of_reply(message: &Raw, thinking: Thinking, seconds: f64) -> Vec<Record> {
+/// The thoughts and the words of one reply. Without `thoughts`, thinking blocks hold what is meant for the person.
+pub fn of_reply(message: &Raw, thoughts: bool, seconds: f64) -> Vec<Record> {
     let v: Value = serde_json::from_str(message.get()).unwrap_or_default();
     let record = |block: &Value| {
         let text = |field: &str| block[field].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string);
         match block["type"].as_str()? {
-            "thinking" => Some(match (text("thinking")?, thinking) {
-                (text, Thinking::Plain) => Record::Thought { text, seconds },
-                (text, Thinking::Signed) => Record::Update { text },
+            "thinking" => Some(match text("thinking")? {
+                text if thoughts => Record::Thought { text, seconds },
+                text => Record::Update { text },
             }),
             "text" => Some(Record::Answer { text: text("text")? }),
             _ => None,
@@ -197,7 +197,7 @@ fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
     let mut records = Vec::new();
     for (i, (item, v)) in items.iter().zip(&values).enumerate() {
         if role(item) == "assistant" {
-            records.extend(of_reply(item, thinking, 0.0));
+            records.extend(of_reply(item, thinking == Thinking::Plain, 0.0));
             let results = values.get(i + 1).map(blocks).unwrap_or_default();
             for call in blocks(v).iter().filter(|b| b["type"] == "tool_use") {
                 let result = results.iter().find(|r| r["tool_use_id"] == call["id"]);

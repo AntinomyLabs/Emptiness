@@ -71,6 +71,7 @@ impl Agent {
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
             session: self.session.name(),
+            thoughts: self.alone,
         };
         let provider = self.accounts.provider(&self.model);
         let outcome = match self.accounts.auth(&*provider).await {

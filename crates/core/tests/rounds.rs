@@ -229,6 +229,32 @@ async fn who_works_alone_hears_of_a_person_once_there_is_one() {
 }
 
 #[tokio::test]
+async fn what_claude_thought_is_on_record_where_nobody_watches() {
+    let script = |_, _: &Value| now(vec![think("The test is wrong, not the code."), say("Done.")]);
+    let kinds = |r: &Rig| {
+        let of = |record: &Record| match record {
+            Record::Thought { text, .. } => Some(format!("thought: {text}")),
+            Record::Update { text } => Some(format!("update: {text}")),
+            _ => None,
+        };
+        r.agent.history().iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let mut r = rig("thoughts", Box::new(script));
+    r.agent.work_alone();
+    r.agent.turn("go").await.unwrap();
+    assert_eq!(r.sent(0)["thinking"]["display"], "summarized");
+    assert_eq!(kinds(&r), ["thought: The test is wrong, not the code."]);
+    r.agent.turn("and?").await.unwrap();
+    let back = &r.sent(1)["messages"][1]["content"][0];
+    assert_eq!(back["thinking"], "The test is wrong, not the code.", "it goes back as it came");
+
+    let mut r = rig("updates", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    assert_eq!(r.sent(0)["thinking"]["display"], "updates");
+    assert_eq!(kinds(&r), ["update: The test is wrong, not the code."]);
+}
+
+#[tokio::test]
 async fn the_model_knows_how_long_the_work_may_take() {
     let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "sleep 1.7") } else { say("Done.") }]);
     let mut r = rig("limit", Box::new(script));

@@ -347,6 +347,8 @@ pub struct Request<'a> {
     pub ends: &'a [usize],
     /// The name of the conversation, for a service that keeps its cache where the last request went.
     pub session: &'a str,
+    /// What Claude thought is wanted too, in summary, and not only what it says between commands.
+    pub thoughts: bool,
 }
 
 #[cfg(test)]

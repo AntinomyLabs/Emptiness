@@ -213,7 +213,11 @@ impl Provider for Claude {
 }
 
 fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>> {
-    let display = if WITH_UPDATES.contains(&request.model.id) { "updates" } else { "omitted" };
+    let display = match WITH_UPDATES.contains(&request.model.id) {
+        _ if request.thoughts => "summarized",
+        true => "updates",
+        false => "omitted",
+    };
     let mut tool = bash::spec();
     tool["eager_input_streaming"] = true.into();
     Body {
