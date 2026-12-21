@@ -19,8 +19,9 @@ use crate::sandbox::Access;
 /// How long a call waits for a command. One that takes longer goes on, and the model decides what to do about it.
 pub const PATIENCE: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_S: u64 = 86_400;
-/// How much of an output the model is shown. The middle of a longer one is left out.
-const SHOWN_BYTES: u64 = 40_000;
+/// How much of an output the model is shown. The middle of a longer one is left out: it stays in the file, where the
+/// model can look for what it needs, and does not fill the context of every later round.
+const SHOWN_BYTES: u64 = 10_000;
 
 /// The process groups of the commands that are running.
 static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -484,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_output_keeps_its_ends() {
         let out = sh("d", "echo first; yes x | head -c 3000000; echo last", None, &Cancel::new()).await.unwrap();
-        assert!(out.text.len() < 41_000);
+        assert!(out.text.len() < 11_000);
         assert!(out.text.starts_with("first\n") && out.text.contains("bytes left out") && out.text.contains("last\n["));
     }
 

@@ -375,7 +375,8 @@ async fn the_hit_rate_rises_with_every_round_and_falls_after_an_edit() {
     let mut r = rig(
         "cache",
         Box::new(move |n, _| match n {
-            0 => now(vec![bash("t1", "list", "seq 1 3000")]),
+            // Each output is cut to its ends where it is long: two make one larger round.
+            0 => now(vec![bash("t1", "list", "seq 1 2000"), bash("t1b", "list on", "seq 2001 4000")]),
             1 => now(vec![bash("t2", "look", "echo ok")]),
             2 => now(vec![bash("t3", "shorten", &change)]),
             _ => now(vec![say("Done.")]),
@@ -462,7 +463,7 @@ async fn an_edit_that_costs_the_cache_is_accounted_for() {
         "missed",
         Box::new(move |n, _| match n {
             0 => now(vec![bash("t1", "list", "seq 1 500")]),
-            1 => now(vec![bash("t2", "list more", "seq 1 6000")]),
+            1 => now(vec![bash("t2", "list more", "seq 1 2000"), bash("t2b", "and more", "seq 2001 4000")]),
             2 => now(vec![bash("t3", "look", "echo ok")]),
             3 => now(vec![bash("t4", "shorten", &change)]),
             _ => now(vec![say("Done.")]),
