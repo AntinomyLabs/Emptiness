@@ -9,12 +9,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use tokio::process::Command;
 
@@ -25,6 +24,10 @@ use crate::programs;
 const BUBBLEWRAP: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
 /// What git takes settings from, or programs to run.
 const SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "hooks"];
+
+/// Where the shared files have the /proc of the shared processes: a folder that every /proc has. Bubblewrap itself is not
+/// one of these, and needs the other.
+const PROCESSES: &str = "/proc/driver";
 
 /// Why there is no sandbox, if bubblewrap is missing or cannot work here.
 pub(super) fn missing() -> Option<String> {
@@ -52,6 +55,8 @@ struct Shared {
     user: File,
     net: File,
     pid: File,
+    /// The files as they are, and [`PROCESSES`], which only the holder can mount.
+    files: File,
 }
 
 /// The shared processes, and a new holder if the one before has ended, as it should not.
@@ -73,13 +78,13 @@ fn share() -> io::Result<Shared> {
     let bubblewrap = bubblewrap().ok_or(io::ErrorKind::NotFound)?;
     // Its processes are bubblewrap's first and the shell: the others are the commands'. It ends when this program has,
     // and none of theirs is left.
-    let wait = "read -r _; while set -- /proc/[0-9]*; [ $# -gt 2 ]; do sleep 5; done";
+    let wait = format!("echo ready >&2; read -r _; while set -- {PROCESSES}/[0-9]*; [ $# -gt 2 ]; do sleep 5; done");
     let mut holder = programs::start(bubblewrap)
-        .args(["--unshare-user", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc"])
-        .args(["--info-fd", "1", "--", "sh", "-c", wait])
+        .args(["--unshare-user", "--unshare-net", "--unshare-pid", "--dev-bind", "/", "/", "--proc", PROCESSES])
+        .args(["--info-fd", "1", "--", "sh", "-c", &wait])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let told = holder.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let made = join_holder(&mut holder);
@@ -87,12 +92,12 @@ fn share() -> io::Result<Shared> {
         let _ = holder.kill();
         let _ = holder.wait();
     }
-    let (user, net, pid) = made?;
-    Ok(Shared { holder: Mutex::new(holder), _told: told, user, net, pid })
+    let [user, net, pid, files] = made?;
+    Ok(Shared { holder: Mutex::new(holder), _told: told, user, net, pid, files })
 }
 
 /// Its namespaces, once they can be joined.
-fn join_holder(holder: &mut Child) -> io::Result<(File, File, File)> {
+fn join_holder(holder: &mut Child) -> io::Result<[File; 4]> {
     // It says where its first process is, in an object that ends the output.
     let (mut info, mut byte) = (Vec::new(), [0]);
     let mut out = holder.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -101,19 +106,13 @@ fn join_holder(holder: &mut Child) -> io::Result<(File, File, File)> {
     }
     let pid = serde_json::from_slice::<serde_json::Value>(&info).ok().and_then(|v| v["child-pid"].as_u64());
     let pid = pid.ok_or(io::Error::other("bubblewrap did not say where it is"))?;
-    // Before it is told who is who in them, none can be joined.
-    let mapped = || fs::read_to_string(format!("/proc/{pid}/uid_map")).is_ok_and(|map| !map.is_empty());
-    for _ in 0..300 {
-        if mapped() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !mapped() {
-        return Err(io::Error::other("bubblewrap did not start its process"));
+    // Its shell runs once they are set up, which is when they can be joined.
+    let said = BufReader::new(holder.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?);
+    if !said.lines().map_while(Result::ok).any(|line| line == "ready") {
+        return Err(io::Error::other("bubblewrap did not start its shell"));
     }
     let open = |kind: &str| File::open(format!("/proc/{pid}/ns/{kind}"));
-    Ok((open("user")?, open("net")?, open("pid")?))
+    Ok([open("user")?, open("net")?, open("pid")?, open("mnt")?])
 }
 
 fn bubblewrap() -> Option<&'static str> {
@@ -125,7 +124,7 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     let mut m = Mounts::default();
     m.ro(Path::new("/"));
     // Devices of its own: the person's terminals are out of reach.
-    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm", "--proc", "/proc"]);
+    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm", "--bind", PROCESSES, "/proc"]);
     let (open, repositories) = sandbox.open();
     open.iter().for_each(|dir| m.rw(dir));
     // A sandbox that could change the place its own limits are read from would be none.
@@ -151,10 +150,11 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     for dir in sandbox.hidden(session).into_iter().filter(|dir| dir.is_dir()) {
         m.0.extend(["--tmpfs".into(), dir.clone().into(), "--remount-ro".into(), dir.into()]);
     }
-    // With root's rights over its mounts a command could open them again. Nobody else has any here.
+    // With root's rights over its mounts a command could open them again, and as the same user as the holder it could
+    // reach all files through it. Nobody else has any here, and bubblewrap makes them another user by itself.
     // SAFETY: it only asks who runs this.
     if unsafe { libc::geteuid() } == 0 {
-        m.args(&["--cap-drop", "ALL"]);
+        m.args(&["--unshare-user", "--cap-drop", "ALL"]);
     }
     let mut command = Command::new(bubblewrap().unwrap_or(BUBBLEWRAP[0]));
     command.args(m.0).args(["--", "bash"]);
@@ -162,8 +162,8 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     Ok(command)
 }
 
-/// Before bubblewrap starts: the processes of the other commands and, without the network, their network, which
-/// bubblewrap cannot join by itself; and no Unix sockets.
+/// Before bubblewrap starts: the processes of the other commands, the files that show them and, without the network,
+/// their network, which bubblewrap cannot join by itself; and no Unix sockets.
 #[cfg(target_os = "linux")]
 fn confine(command: &mut Command, shared: &'static Shared, online: bool) {
     use std::os::fd::AsRawFd;
@@ -171,16 +171,25 @@ fn confine(command: &mut Command, shared: &'static Shared, online: bool) {
     let namespaces = [
         Some((shared.user.as_raw_fd(), libc::CLONE_NEWUSER)),
         (!online).then_some((shared.net.as_raw_fd(), libc::CLONE_NEWNET)),
+        Some((shared.files.as_raw_fd(), libc::CLONE_NEWNS)),
         Some((shared.pid.as_raw_fd(), libc::CLONE_NEWPID)),
     ];
     let filter = kernel::no_unix_sockets();
     // SAFETY: between fork and exec there are only system calls. The handles are never closed.
     unsafe {
         command.pre_exec(move || {
+            // Whoever joins other files is at their root.
+            let mut folder = [0; libc::PATH_MAX as usize];
+            if libc::getcwd(folder.as_mut_ptr(), folder.len()).is_null() {
+                return Err(io::Error::last_os_error());
+            }
             for (fd, kind) in namespaces.into_iter().flatten() {
                 if libc::setns(fd, kind) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+            }
+            if libc::chdir(folder.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
             }
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(io::Error::last_os_error());

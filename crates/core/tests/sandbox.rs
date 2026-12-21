@@ -179,6 +179,31 @@ async fn commands_share_processes_and_a_localhost_of_their_own() {
     assert!(p.run(&mine, Some(Access::Network)).await.0, "with the network it is open");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn commands_see_no_other_programs() {
+    let p = place("programs", Mode::Workspace);
+    let mut other = Plain::new("sleep").arg("98.7654").spawn().unwrap();
+    let list = "pwd; cat /proc/[0-9]*/cmdline | tr '\\0' ' '; echo; [ $(basename $(readlink /proc/self)) -lt 1000 ]";
+    for access in [None, Some(Access::Network)] {
+        let (own, text) = p.run(list, access).await;
+        assert!(own && text.contains("read -r _"), "it sees the processes it shares: {text}");
+        assert!(!text.contains("98.7654"), "a program of the person: {text}");
+        assert!(text.starts_with(&format!("{}\n", p.dir.join("work").display())), "it is where it was started: {text}");
+    }
+    // The processes that hold the others up see all files as they are: nobody gets there through them.
+    let through =
+        "for way in root cwd; do for one in /proc/[0-9]*; do echo x > $one/$way$PLACE/outside/file; done; done";
+    let (_, text) = p.run(through, None).await;
+    assert_eq!(std::fs::read_to_string(p.dir.join("outside/file")).unwrap(), "untouched", "{text}");
+    let inside =
+        "import os\nfor p in (1, 2):\n for k in ('mnt', 'user'):\n  open(f'/proc/{p}/ns/{k}'); print('opened')";
+    let (_, text) = p.run(&format!("python3 - <<'PY'\n{inside}\nPY"), None).await;
+    assert!(!text.contains("opened"), "{text}");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn commands_reach_their_own_servers_and_no_others() {
