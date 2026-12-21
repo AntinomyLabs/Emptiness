@@ -12,6 +12,7 @@ mod suggest;
 mod tests;
 mod work;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -105,6 +106,8 @@ pub struct App<W: Write> {
     input: Input,
     /// Where the pictures of this session are kept.
     images: PathBuf,
+    /// Where its programs are looked for.
+    path: OsString,
     /// Questions on the side: those still open, and the answers that wait for a text to be complete.
     pub asked: Vec<String>,
     answers: Vec<Answer>,
@@ -156,6 +159,7 @@ impl<W: Write> App<W> {
             show_keys: false,
             input: Input::default(),
             images: images(agent),
+            path: agent.sandbox.path(),
             asked: Vec::new(),
             answers: Vec::new(),
             stream: None,

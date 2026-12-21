@@ -13,7 +13,7 @@ pub mod keychain;
 pub mod look;
 pub mod picture;
 pub mod ports;
-mod programs;
+pub mod programs;
 pub mod provider;
 pub mod sandbox;
 pub mod session;

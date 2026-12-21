@@ -3,9 +3,9 @@
 //! A provider only knows how to obtain and renew a credential; it is stored here, and the interface does the asking. A
 //! stored sign-in comes before one from the environment, because someone chose it here.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -84,19 +84,31 @@ pub enum Key {
     Ambient,
 }
 
+/// Where the file of sign-ins is, in this program's directory. In a folder of its own, which stays closed to commands
+/// also when the file in it is replaced.
+pub const FOLDER: &str = "sign-ins";
+
 /// The sign-ins, one for each provider: in the Keychain, or where there is none in `auth.json`, which nobody else can
 /// read. Every change reads them again under a lock, so that two processes cannot undo each other's.
 #[derive(Debug, Clone)]
 pub struct Store {
+    /// This program's directory.
+    home: PathBuf,
     path: PathBuf,
+    /// Where earlier versions had it.
+    before: PathBuf,
     keychain: Option<Keychain>,
 }
 
 impl Store {
     pub fn new(home: &Path, keychain: Option<Keychain>) -> Self {
-        let store = Self { path: home.join("auth.json"), keychain };
-        // A file from an earlier version moves into the Keychain. If that fails it stays, and is read as before.
-        if store.keychain.is_some() && store.path.exists() {
+        let folder = home.join(FOLDER);
+        // Before the first command: what comes later is not closed to one that runs already.
+        let _ = DirBuilder::new().recursive(true).mode(0o700).create(&folder);
+        let (path, before) = (folder.join("auth.json"), home.join("auth.json"));
+        let store = Self { home: home.into(), path, before, keychain };
+        // A file from an earlier version moves. If that fails it stays, and is read as before.
+        if store.before.exists() || store.keychain.is_some() && store.path.exists() {
             let _ = store.load().and_then(|all| store.save(&all));
         }
         store
@@ -120,10 +132,12 @@ impl Store {
             None => None,
         }
         .unwrap_or_default();
-        match fs::read(&self.path) {
-            Ok(raw) => all.extend(parse(&raw, self.path.display().to_string())?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        for path in [&self.path, &self.before] {
+            match fs::read(path) {
+                Ok(raw) => all.extend(parse(&raw, path.display().to_string())?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(all)
     }
@@ -135,17 +149,15 @@ impl Store {
             } else {
                 keychain.write(&serde_json::to_string(all)?)?
             }
-            return match fs::remove_file(&self.path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+            return remove(&self.path).and(remove(&self.before));
         }
         let tmp = self.path.with_extension("json.tmp");
         let _ = fs::remove_file(&tmp);
         let mut file = File::options().write(true).create_new(true).mode(0o600).open(&tmp)?;
         file.write_all(&serde_json::to_vec_pretty(all)?)?;
         file.sync_all()?;
-        fs::rename(tmp, &self.path)
+        fs::rename(tmp, &self.path)?;
+        remove(&self.before)
     }
 
     pub fn read(&self, provider: &str) -> io::Result<Option<Credential>> {
@@ -199,6 +211,14 @@ impl Store {
     }
 }
 
+/// Removes a file, if there is one.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The providers, and the sign-ins to them.
 #[derive(Clone)]
 pub struct Accounts {
@@ -231,8 +251,7 @@ impl Accounts {
     /// Asks which models there are now, for [`provider::models`] from here on.
     pub async fn ask_for_models(&self, provider: &dyn Provider) -> Result<(), Failure> {
         let list = provider.list(&self.auth(provider).await?).await?;
-        let home = self.store.path.parent().unwrap_or(Path::new("."));
-        provider::keep(home, provider, list).map_err(|e| Failure::fatal(e.to_string()))
+        provider::keep(&self.store.home, provider, list).map_err(|e| Failure::fatal(e.to_string()))
     }
 
     /// What is left to spend, where the provider tells and can be reached.

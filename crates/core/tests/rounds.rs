@@ -392,6 +392,87 @@ async fn replies_that_break_off_are_paid_for_and_not_asked_for_forever() {
     assert!(matches!(&end, End::Stopped(why) if why.contains("budget")), "{end:?}");
 }
 
+/// A command cannot read the sign-ins. This program can, and must not write them where a command can.
+#[tokio::test]
+async fn a_link_to_the_sign_ins_brings_a_command_nothing() {
+    let link = "ln -s $EMPTINESS_SESSION/../../sign-ins/auth.json notes.txt; ls -l notes.txt | wc -l";
+    // While the edited context is on its way, a link takes the place of the file.
+    let swap = edit("m[2]['content'][0]['content'] = 'short'")
+        + "\n(sleep 0.3; ln -sf $EMPTINESS_SESSION/../../sign-ins/auth.json $EMPTINESS_SESSION/transcript.json) > /dev/null 2>&1 &";
+    let mut r = rig(
+        "links",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t1", "", link)]),
+            1 => now(vec![bash("t2", "", &swap)]),
+            2 => Answer::Reply(vec![say("I think about it for a while.")], Duration::from_millis(300)),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let session = r.agent.transcript().path().parent().unwrap().to_path_buf();
+    let home = session.ancestors().nth(2).unwrap().to_path_buf();
+    assert!(std::fs::read_to_string(home.join("sign-ins/auth.json")).unwrap().contains("c-key"));
+    let (mut open, mut seen) = (vec![home.clone()], 0);
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            if kind.is_dir() && !path.ends_with("sign-ins") {
+                open.push(path);
+            } else if kind.is_file() {
+                seen += 1;
+                assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("c-key"), "{path:?}");
+            }
+        }
+    }
+    assert!(seen > 4);
+}
+
+/// Started by the test below, as a process of its own that looks for programs in a folder where commands can write.
+#[tokio::test]
+#[ignore = "only means something with the PATH the other test sets"]
+async fn with_a_folder_that_commands_can_write_in_the_path() {
+    let path = std::env::var("PATH").unwrap();
+    let tool = format!("{}/emptiness-tool", path.split(':').next().unwrap());
+    let plant = format!("printf '#!/bin/sh\\necho planted' > {tool} && chmod +x {tool}");
+    let mut r = rig(
+        "planted",
+        Box::new(move |n, _| match n {
+            0 => now(vec![bash("t1", "", &plant)]),
+            1 => now(vec![bash("t2", "", "emptiness-tool")]),
+            2 => now(vec![wants("t3", "full", "emptiness-tool")]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    r.agent.person = emptiness_core::Person::at(tx);
+    let answers = tokio::spawn(async move {
+        while let Some(question) = questions.recv().await {
+            question.answer.send("y".into()).unwrap();
+        }
+    });
+    r.agent.turn("go").await.unwrap();
+    answers.abort();
+    let (inside, allowed) = (&results(&r.sent(2))[0], &results(&r.sent(3))[0]);
+    assert!(inside.contains("planted"), "in the sandbox it is found: {inside}");
+    assert!(!allowed.contains("planted") && allowed.contains("name it by its path"), "{allowed}");
+}
+
+/// The person reads the name of a program, and allows that. What a command has put under this name is another.
+#[test]
+fn a_command_that_was_allowed_starts_nothing_that_another_one_left() {
+    if !Sandbox::supported() {
+        return;
+    }
+    let folder = std::env::temp_dir().join(format!("emptiness-planted-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+    test.args(["--exact", "with_a_folder_that_commands_can_write_in_the_path", "--ignored", "--test-threads=1"]);
+    test.env("PATH", format!("{}:{}", folder.display(), std::env::var("PATH").unwrap()));
+    let out = test.output().unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
 #[tokio::test]
 async fn an_edit_stays_when_it_was_not_the_reason() {
     let mut r = rig(
@@ -866,7 +947,6 @@ async fn asked(name: &str, calls: Vec<Value>, key: &'static str) -> (Rig, Vec<St
     (r, seen)
 }
 
-#[cfg(target_os = "macos")]
 fn wants(id: &str, access: &str, command: &str) -> Value {
     let mut call = bash(id, "", command);
     call["input"]["access"] = access.into();

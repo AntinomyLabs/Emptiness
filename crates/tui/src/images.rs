@@ -1,17 +1,19 @@
 //! Pictures for a message: from the clipboard, or from a file whose path was pasted or dropped.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use emptiness_core::picture;
+use emptiness_core::{picture, programs};
 
 const NONE: &str = "There is no image in the clipboard";
 
-/// Adds the picture in the clipboard to the session.
-pub fn from_clipboard(folder: &Path) -> Result<PathBuf, String> {
-    let target = std::env::temp_dir().join(format!("emptiness-clipboard-{}.png", std::process::id()));
-    let found = clipboard(&target, "");
+/// Adds the picture in the clipboard to the session. `path` is where programs are looked for.
+pub fn from_clipboard(folder: &Path, path: &OsStr) -> Result<PathBuf, String> {
+    // Beside the pictures, where a command cannot have left a link of that name.
+    let target = folder.with_file_name(".state").join("clipboard.png");
+    let found = clipboard(&target, "", path);
     // It can be a file that was copied, and not what is in it.
     let added = if is_picture(&found) { from_file(&found, folder) } else { Err(NONE.into()) };
     let _ = fs::remove_file(target);
@@ -46,7 +48,7 @@ fn is_picture(path: &Path) -> bool {
 /// Writes the picture in the clipboard to `target` and returns that, or the path of a file that was copied. `name` is
 /// another clipboard than the one everybody uses, for the test.
 #[cfg(target_os = "macos")]
-fn clipboard(target: &Path, name: &str) -> PathBuf {
+fn clipboard(target: &Path, name: &str, _path: &OsStr) -> PathBuf {
     const SCRIPT: &str = "
         ObjC.import('AppKit');
         function run([target, name]) {
@@ -62,18 +64,19 @@ fn clipboard(target: &Path, name: &str) -> PathBuf {
             }
             return data.writeToFileAtomically(target, true) ? target : '';
         }";
-    let mut command = Command::new("/usr/bin/osascript");
+    let mut command = programs::start("/usr/bin/osascript");
     command.args(["-l", "JavaScript", "-e", SCRIPT]).arg(target).arg(name);
     let out = command.stdin(Stdio::null()).stderr(Stdio::null()).output();
     out.map(|out| String::from_utf8_lossy(&out.stdout).trim_end().into()).unwrap_or_default()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clipboard(target: &Path, _name: &str) -> PathBuf {
+fn clipboard(target: &Path, _name: &str, path: &OsStr) -> PathBuf {
     let ways: [&[&str]; 2] =
         [&["wl-paste", "--type", "image/png"], &["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]];
     let read = |way: &&[&str]| {
-        let mut command = Command::new(way[0]);
+        let mut command = programs::start(way[0]);
+        command.env("PATH", path);
         let out = command.args(&way[1..]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         (!out.stdout.is_empty()).then(|| fs::write(target, out.stdout).ok())?
     };
@@ -82,6 +85,9 @@ fn clipboard(target: &Path, _name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    use std::process::Command;
+
     use super::*;
 
     fn save(file: &Path) {
@@ -132,11 +138,11 @@ mod tests {
             assert!(Command::new("/usr/bin/osascript").args(args).status().unwrap().success());
         };
         put("");
-        assert_eq!(clipboard(&target, &name), PathBuf::new());
+        assert_eq!(clipboard(&target, &name, OsStr::new("")), PathBuf::new());
         put("board.setDataForType($.NSData.dataWithContentsOfFile(file), 'public.png')");
-        assert_eq!(clipboard(&target, &name), target);
+        assert_eq!(clipboard(&target, &name, OsStr::new("")), target);
         assert!(image::open(&target).is_ok());
         put("board.setStringForType($.NSURL.fileURLWithPath(file).absoluteString, 'public.file-url')");
-        assert_eq!(clipboard(&target, &name), shot);
+        assert_eq!(clipboard(&target, &name, OsStr::new("")), shot);
     }
 }

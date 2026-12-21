@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub use self::linux::Guard;
-use crate::{programs, variables};
+use crate::{auth, programs, variables};
 
 /// How the model gets past the limits. Said with them, so that it is not said where there are none.
 const ASKING: &str = "Work inside this needs nobody's consent, so plan to stay inside: a temporary file belongs in $TMPDIR. \
@@ -181,6 +181,13 @@ impl Sandbox {
         (open, repositories)
     }
 
+    /// What commands cannot even read: the sign-ins, and what this program records, where the text of a file could be
+    /// that a command only has a link to.
+    pub(crate) fn hidden(&self, session: &Path) -> Vec<PathBuf> {
+        let ant = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/anthropic/credentials");
+        vec![self.home.join(auth::FOLDER), self.home.join("trace"), real(session).join(".state"), real(&ant)]
+    }
+
     /// The limits, as the model is told about them.
     pub fn describe(&self) -> String {
         if self.mode == Mode::Yolo {
@@ -225,6 +232,13 @@ impl Sandbox {
         }
     }
 
+    /// Where a command finds its programs. Outside the sandbox, none in a folder that another command could write in:
+    /// the person allowed `git push`, and not whatever is called `git` in the project.
+    pub fn path_for(&self, access: Option<Access>) -> OsString {
+        let trusted = self.mode != Mode::Yolo && access == Some(Access::Full);
+        if trusted { self.path() } else { std::env::var_os("PATH").unwrap_or_default() }
+    }
+
     /// `line` for bash, held to the limits unless `access` lifts them. No command gets the sign-ins of this program.
     pub fn command(&self, line: &str, access: Option<Access>, session: &Path) -> io::Result<Command> {
         let mut command = if self.mode == Mode::Yolo || access == Some(Access::Full) {
@@ -250,6 +264,8 @@ impl Sandbox {
             variables.push(("TMPDIR", session.join("tmp")));
         } else {
             variables.extend(CACHES.map(|(variable, name)| (variable, self.home.join("cache").join(name))));
+            // The model is told to use it, and few Linux systems set it.
+            variables.push(("TMPDIR", std::env::temp_dir()));
         }
         for (_, dir) in &variables {
             fs::create_dir_all(dir)?;

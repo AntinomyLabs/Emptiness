@@ -34,10 +34,20 @@ struct Place {
 fn place(name: &str, mode: Mode) -> Place {
     let dir = Folder(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&*dir);
-    for sub in ["work/sub", "outside", "home/sessions/one/.state", "home/sessions/one/outputs", "home/sessions/two"] {
+    for sub in [
+        "work/sub",
+        "outside",
+        "home/sessions/one/.state",
+        "home/sessions/one/outputs",
+        "home/sessions/two",
+        "home/sign-ins",
+        "home/trace/one",
+    ] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    std::fs::write(dir.join("home/auth.json"), "a key").unwrap();
+    for hidden in ["home/sign-ins/auth.json", "home/trace/one/journal.jsonl", "home/sessions/one/.state/good.json"] {
+        std::fs::write(dir.join(hidden), "a key").unwrap();
+    }
     std::fs::write(dir.join("outside/file"), "untouched").unwrap();
     git(&dir.join("work"), &["init", "-q"]);
     let sandbox = Sandbox::new(mode, &dir.join("home"), &dir.join("work/sub"));
@@ -116,11 +126,14 @@ async fn nothing_is_written_outside_the_workspace() {
             "ln $PLACE/outside/file hard && echo x > hard",
             "mv $PLACE/work \"$TMPDIR/emptiness-moved-$$\"",
             // This program's own files, where the next command's limits and its output come from.
-            "touch $PLACE/home/auth.json",
-            "cat $PLACE/home/auth.json",
+            "touch $PLACE/home/sign-ins/auth.json",
+            "cat $PLACE/home/sign-ins/auth.json",
+            "ln -s $PLACE/home/sign-ins/auth.json key && cat key",
+            "cat $PLACE/home/trace/one/journal.jsonl",
+            "cat $PLACE/home/sessions/one/.state/good.json",
             "head -c 1 ~/Library/Keychains/login.keychain-db",
             "touch $PLACE/home/sessions/two/x",
-            "mkdir -p $PLACE/home/trace/one && echo x >> $PLACE/home/trace/one/journal.jsonl",
+            "echo x >> $PLACE/home/trace/one/journal.jsonl",
             "ln -s ~/.zshrc $PLACE/home/sessions/one/outputs/r0001_1.txt",
             "touch $PLACE/home/sessions/one/.state/meta.json",
             "mv $PLACE/home/sessions/one/outputs $PLACE/home/sessions/one/o",
@@ -360,6 +373,49 @@ async fn another_worktree_takes_no_settings_from_a_command() {
     assert!(!ran.exists(), "git started a program");
 }
 
+/// What would let a command out on Linux by the kernel's own means.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_kernel_opens_no_way_out() {
+    let p = place("kernel", Mode::Workspace);
+    let ring = "python3 -c 'import ctypes, sys; b = ctypes.create_string_buffer(256); \
+                sys.exit(ctypes.CDLL(None).syscall(425, 4, b) < 0)'";
+    p.check(
+        false,
+        &[
+            ring,
+            "mount -o remount,rw,bind / && echo x > $PLACE/outside/file",
+            "unshare -Urm bash -c 'mount -o remount,rw,bind / && echo x > $PLACE/outside/file'",
+            "unshare -Urm bash -c 'umount $PLACE/home/sign-ins && cat $PLACE/home/sign-ins/auth.json'",
+            "umount $PLACE/home/sign-ins && cat $PLACE/home/sign-ins/auth.json",
+        ],
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(p.dir.join("outside/file")).unwrap(), "untouched");
+}
+
+/// Replacing the file, as a sign-in does, takes a cover off that was on the file alone.
+#[tokio::test]
+async fn sign_ins_stay_closed_to_a_command_that_runs_already() {
+    let p = place("replaced", Mode::Workspace);
+    let key = p.dir.join("home/sign-ins/auth.json");
+    let line =
+        "touch waits; for i in $(seq 50); do sleep 0.1; [ -e go ] && break; done; ! cat $PLACE/home/sign-ins/auth.json";
+    let replace = async {
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if p.dir.join("work/waits").exists() {
+                break;
+            }
+        }
+        std::fs::write(key.with_extension("tmp"), "a new key").unwrap();
+        std::fs::rename(key.with_extension("tmp"), &key).unwrap();
+        std::fs::write(p.dir.join("work/go"), "").unwrap();
+    };
+    let ((closed, text), ()) = tokio::join!(p.run(line, None), replace);
+    assert!(closed && !text.contains("new key"), "{text}");
+}
+
 /// Started by the test below, as a process of its own that was given a key.
 #[tokio::test]
 #[ignore = "only means something with the variables the other test sets"]
@@ -382,6 +438,14 @@ async fn with_a_key_in_the_environment() {
     let read = if cfg!(target_os = "macos") { 2 } else { 1 };
     assert!(text.matches("OTHER=stays").count() == read, "{text}");
     assert!(!text.contains("made-up-key"), "{text}");
+    // Nor what this program itself starts, whose variables a command could ask for.
+    let own = emptiness_core::programs::start("env").output().unwrap();
+    let own = String::from_utf8_lossy(&own.stdout);
+    assert!(!own.contains("made-up-key") && own.contains("OTHER=stays"), "{own}");
+    if cfg!(target_os = "linux") {
+        let (_, text) = p.run("cat /proc/[0-9]*/environ | tr '\\0' '\\n'", None).await;
+        assert!(!text.contains("made-up-key"), "{text}");
+    }
     let (_, text) = p.run("env", Some(Access::Full)).await;
     assert!(!text.contains("made-up-key") && text.contains("OTHER=stays"), "nor outside the sandbox: {text}");
 }

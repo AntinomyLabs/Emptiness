@@ -4,11 +4,11 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use emptiness_core::Agent;
+use emptiness_core::{Agent, programs};
 
 /// A script for the shell, which finds no program that a command could have put there.
 fn shell(agent: &Agent, script: &str, path: &Path) -> Command {
-    let mut command = Command::new("/bin/sh");
+    let mut command = programs::start("/bin/sh");
     command.env("PATH", agent.sandbox.path()).args(["-c", script, "sh"]).arg(path);
     command
 }

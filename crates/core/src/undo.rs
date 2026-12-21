@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::changes::paths;
 use crate::journal::Record;
+use crate::programs;
 use crate::sandbox::{projects, real, too_wide};
 
 const MAX_FILES: usize = 20_000;
@@ -127,7 +128,17 @@ impl Undo {
         (self.before, self.unkept) = (None, Some(format!("The files could not be kept: {why}.")));
     }
 
+    /// Whether the working directory is still the one it was. A command can put a link in its place that leads out of
+    /// the sandbox, and files would be written there.
+    fn in_place(&self) -> io::Result<()> {
+        if real(&self.cwd) == self.cwd {
+            return Ok(());
+        }
+        Err(io::Error::other(format!("a link has taken the place of {}", self.cwd.display())))
+    }
+
     fn try_cover(&mut self, command: &str) -> io::Result<()> {
+        self.in_place()?;
         self.prepare()?;
         let known = |covered: &[PathBuf], path: &Path| covered.iter().any(|c| path.starts_with(c));
         let mut files = Vec::new();
@@ -174,6 +185,7 @@ impl Undo {
 
     /// The tree of what is covered.
     fn files_now(&mut self) -> io::Result<String> {
+        self.in_place()?;
         let mut files = Vec::new();
         for path in &self.covered {
             files.extend(self.files_below(path)?.files);
@@ -337,6 +349,7 @@ impl Undo {
 
     /// Makes the files as they were before a turn, or, with `again`, as they were after it.
     pub fn restore(&self, turn: &Files, again: bool) -> io::Result<Restored> {
+        self.in_place()?;
         let (from, to) = if again { (&turn.before, &turn.after) } else { (&turn.after, &turn.before) };
         let index = self.index.with_extension("now");
         let git = |args: &[&str]| output(self.git(&self.cwd, &index).args(args), b"");
@@ -418,7 +431,7 @@ impl Undo {
         }
         let store = self.store.to_string_lossy();
         output(
-            Command::new(&self.git).args(["init", "-q", "--bare", "--template=", &store]).stdout(Stdio::null()),
+            programs::start(&self.git).args(["init", "-q", "--bare", "--template=", &store]).stdout(Stdio::null()),
             b"",
         )?;
         fs::create_dir_all(self.store.join("info"))?;
@@ -429,7 +442,7 @@ impl Undo {
     /// Git for the files below `folder`. Neither the person's settings nor those of a repository in there count: they
     /// could start programs, outside the sandbox.
     fn git(&self, folder: &Path, index: &Path) -> Command {
-        let mut git = Command::new(&self.git);
+        let mut git = programs::start(&self.git);
         for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(b"GIT_")) {
             git.env_remove(name);
         }
@@ -792,6 +805,26 @@ mod tests {
         assert_eq!(p.read("dir/file").as_deref(), Some("inside"));
         assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
         assert!(!p.cwd.join("dir").is_symlink());
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_working_directory_leads_nowhere_either() {
+        let mut p = Place::new("moved");
+        p.write("file", "before");
+        let turn = p.turn(&["echo after > file"]).unwrap();
+        let outside = p.cwd.with_file_name("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), "after\n").unwrap();
+        let moved = p.cwd.with_file_name("moved-away");
+        fs::rename(&p.cwd, &moved).unwrap();
+        symlink(&outside, &p.cwd).unwrap();
+        assert!(p.undo.restore(&turn, false).unwrap_err().to_string().contains("a link has taken the place of"));
+        assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "after\n");
+        assert!(p.turn(&["echo more > file"]).is_none(), "nor is what is there kept");
+        fs::remove_file(&p.cwd).unwrap();
+        fs::rename(&moved, &p.cwd).unwrap();
+        p.undo.restore(&turn, false).unwrap();
+        assert_eq!(p.read("file").as_deref(), Some("before"));
     }
 
     #[test]

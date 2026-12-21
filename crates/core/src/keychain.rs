@@ -7,6 +7,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::programs;
+
 /// By its full path: one found through PATH could be anything.
 const PROGRAM: &str = "/usr/bin/security";
 const SERVICE: &str = "emptiness";
@@ -56,7 +58,8 @@ impl Keychain {
         }
         // Its messages can quote the text, so they are not read.
         let (quiet, quieter) = (Stdio::null(), Stdio::null());
-        let mut child = Command::new(PROGRAM).arg("-i").stdin(Stdio::piped()).stdout(quiet).stderr(quieter).spawn()?;
+        let mut child =
+            programs::start(PROGRAM).arg("-i").stdin(Stdio::piped()).stdout(quiet).stderr(quieter).spawn()?;
         child.stdin.take().expect("it was piped").write_all(line.as_bytes())?;
         child.wait()?;
         match self.read()? {
@@ -74,7 +77,7 @@ impl Keychain {
     }
 
     fn command(&self, what: &str) -> Command {
-        let mut command = Command::new(PROGRAM);
+        let mut command = programs::start(PROGRAM);
         command.args([what, "-s", SERVICE, "-a", &self.account]);
         command
     }

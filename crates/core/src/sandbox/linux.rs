@@ -10,10 +10,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
-use std::process::{Command as Plain, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,6 +19,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::{Mode, Repository, Sandbox, projects};
+use crate::programs;
 
 /// By its full path: one found through PATH could be anything.
 const BUBBLEWRAP: [&str; 2] = ["/usr/bin/bwrap", "/bin/bwrap"];
@@ -34,7 +33,7 @@ pub(super) fn missing() -> Option<String> {
         let Some(bubblewrap) = bubblewrap() else {
             return Some("the sandbox on Linux is bubblewrap, which is not installed (bwrap)".into());
         };
-        match Plain::new(bubblewrap).args(["--ro-bind", "/", "/", "--", "true"]).output() {
+        match programs::start(bubblewrap).args(["--ro-bind", "/", "/", "--", "true"]).output() {
             Ok(out) if out.status.success() => shared().err().map(|e| format!("no processes of its own: {e}")),
             Ok(out) => Some(format!("bubblewrap does not work here: {}", String::from_utf8_lossy(&out.stderr).trim())),
             Err(e) => Some(format!("bubblewrap does not start: {e}")),
@@ -75,7 +74,7 @@ fn share() -> io::Result<Shared> {
     // Its processes are bubblewrap's first and the shell: the others are the commands'. It ends when this program has,
     // and none of theirs is left.
     let wait = "read -r _; while set -- /proc/[0-9]*; [ $# -gt 2 ]; do sleep 5; done";
-    let mut holder = Plain::new(bubblewrap)
+    let mut holder = programs::start(bubblewrap)
         .args(["--unshare-user", "--unshare-net", "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc"])
         .args(["--info-fd", "1", "--", "sh", "-c", wait])
         .stdin(Stdio::piped())
@@ -126,16 +125,14 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     let mut m = Mounts::default();
     m.ro(Path::new("/"));
     // Devices of its own: the person's terminals are out of reach.
-    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm"]);
+    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm", "--proc", "/proc"]);
     let (open, repositories) = sandbox.open();
     open.iter().for_each(|dir| m.rw(dir));
     // A sandbox that could change the place its own limits are read from would be none.
     m.ro(&sandbox.home);
     m.rw(session);
-    for dir in [".state", "outputs"].map(|name| session.join(name)) {
-        if dir.exists() {
-            m.ro(&dir);
-        }
+    if session.join("outputs").exists() {
+        m.ro(&session.join("outputs"));
     }
     if sandbox.mode == Mode::Workspace {
         m.rw(&sandbox.home.join("cache"));
@@ -150,18 +147,14 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     kept.sort_by_key(depth);
     kept.into_iter().for_each(|dir| m.rw(dir));
     closed.iter().for_each(|path| m.ro(path));
-    // Sign-ins are nothing a command needs.
-    let file = sandbox.home.join("auth.json");
-    if file.exists() {
-        let unreadable = sandbox.home.join(".unreadable");
-        if !unreadable.exists() {
-            fs::File::create(&unreadable)?.set_permissions(fs::Permissions::from_mode(0o000))?;
-        }
-        m.0.extend(["--ro-bind".into(), unreadable.into(), file.into()]);
+    // An empty folder covers each. One over a file alone would be gone when the file is replaced.
+    for dir in sandbox.hidden(session).into_iter().filter(|dir| dir.is_dir()) {
+        m.0.extend(["--tmpfs".into(), dir.clone().into(), "--remount-ro".into(), dir.into()]);
     }
-    let ant = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/anthropic/credentials");
-    if ant.is_dir() {
-        m.0.extend(["--tmpfs".into(), ant.into()]);
+    // With root's rights over its mounts a command could open them again. Nobody else has any here.
+    // SAFETY: it only asks who runs this.
+    if unsafe { libc::geteuid() } == 0 {
+        m.args(&["--cap-drop", "ALL"]);
     }
     let mut command = Command::new(bubblewrap().unwrap_or(BUBBLEWRAP[0]));
     command.args(m.0).args(["--", "bash"]);
@@ -207,7 +200,8 @@ mod kernel {
 
     use libc::sock_filter;
 
-    /// A filter that refuses Unix sockets, and every system call of another architecture, which could open one.
+    /// A filter that refuses Unix sockets, and what else could open one: io_uring, and every system call of another
+    /// architecture.
     pub fn no_unix_sockets() -> Vec<sock_filter> {
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xC000_003E;
@@ -222,9 +216,10 @@ mod kernel {
         let step = |code, jt, jf, k| sock_filter { code, jt, jf, k };
         vec![
             step(LOAD, 0, 0, 4), // the architecture
-            step(IS, 0, 5, ARCH),
+            step(IS, 0, 6, ARCH),
             step(LOAD, 0, 0, 0),               // the call
-            step(AT_LEAST, 3, 0, 0x4000_0000), // x32 on x86_64
+            step(AT_LEAST, 4, 0, 0x4000_0000), // x32 on x86_64
+            step(IS, 3, 0, libc::SYS_io_uring_setup as u32),
             step(IS, 0, 3, libc::SYS_socket as u32),
             step(LOAD, 0, 0, 16), // its first argument, the family
             step(IS, 0, 1, libc::AF_UNIX as u32),
@@ -275,16 +270,22 @@ fn protect(
     Ok(())
 }
 
+/// What is in a folder. Behind a link there is nothing: a command can make one that leads out of the workspace.
+fn inside(folder: &Path) -> Vec<PathBuf> {
+    let entries = if folder.is_symlink() { None } else { fs::read_dir(folder).ok() };
+    entries.into_iter().flatten().flatten().map(|e| e.path()).collect()
+}
+
 /// A repository, and those of its submodules in it.
 fn with_modules(dir: &Path) -> Vec<PathBuf> {
     let mut all = vec![dir.to_path_buf()];
     let mut next = vec![(dir.join("modules"), 0)];
     while let Some((folder, depth)) = next.pop() {
-        for sub in fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
+        for sub in inside(&folder).into_iter().filter(|sub| sub.is_dir() && !sub.is_symlink()) {
             if sub.join("HEAD").is_file() {
                 next.push((sub.join("modules"), 0));
                 all.push(sub);
-            } else if sub.is_dir() && depth < 4 {
+            } else if depth < 4 {
                 next.push((sub, depth + 1)); // a submodule whose name has a slash in it
             }
         }
@@ -369,8 +370,8 @@ impl Guard {
                 continue;
             }
             made.push(folder.clone());
-            for sub in fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
-                if sub.join("HEAD").is_file() {
+            for sub in inside(&folder) {
+                if !sub.is_symlink() && sub.join("HEAD").is_file() {
                     made.push(sub.clone());
                     next.push((sub.join("modules"), 0));
                 } else if depth < 4 {
@@ -379,5 +380,38 @@ impl Guard {
             }
         }
         made
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_link_among_the_submodules_leads_nowhere() {
+        let dir = std::env::temp_dir().join(format!("emptiness-modules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (git, outside) = (dir.join("work/.git"), dir.join("outside"));
+        for repository in [&git, &git.join("modules/one"), &git.join("modules/a/two"), &outside.join("theirs")] {
+            fs::create_dir_all(repository).unwrap();
+            fs::write(repository.join("HEAD"), "").unwrap();
+        }
+        symlink(&outside, git.join("modules/link")).unwrap();
+        symlink(outside.join("theirs"), git.join("modules/repository")).unwrap();
+        let mut found = with_modules(&git);
+        found.sort();
+        assert_eq!(found, [git.clone(), git.join("modules/a/two"), git.join("modules/one")]);
+
+        // What is behind a link is nothing that a command left behind. The link is, when it is new.
+        let guard = Guard { folders: vec![dir.join("work")], repositories: found, ..Guard::default() };
+        let there = guard.made().into_iter().filter(|made| !made.ends_with("repository")).collect();
+        fs::create_dir_all(outside.join("new")).unwrap();
+        fs::write(outside.join("new/HEAD"), "").unwrap();
+        let removed = Guard { there, ..guard }.undo();
+        assert_eq!(removed, [git.join("modules/repository")]);
+        assert!(outside.join("new/HEAD").exists() && outside.join("theirs/HEAD").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

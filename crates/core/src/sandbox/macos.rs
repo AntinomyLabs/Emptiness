@@ -56,7 +56,7 @@ fn rules(sandbox: &Sandbox, session: &Path, network: bool) -> Rules {
     // A sandbox that could change the place its own limits are read from would be none.
     r.add("deny file-write*", &[("subpath", &sandbox.home)]);
     r.add("allow file-write*", &[("subpath", session)]);
-    r.add("deny file-write*", &[("subpath", &session.join(".state")), ("subpath", &session.join("outputs"))]);
+    r.add("deny file-write*", &[("subpath", &session.join("outputs"))]);
     r.add("deny file-write-unlink", &[("literal", session)]);
     if sandbox.mode == Mode::Workspace {
         r.add("allow file-write*", &[("subpath", &sandbox.home.join("cache"))]);
@@ -67,10 +67,10 @@ fn rules(sandbox: &Sandbox, session: &Path, network: bool) -> Rules {
     repositories.iter().for_each(|g| protect(g, &mut r));
 
     // Sign-ins are nothing a command needs.
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let (ant, keychains) = (home.join(".config/anthropic/credentials"), home.join("Library/Keychains"));
-    let file = sandbox.home.join("auth.json");
-    r.add("deny file-read*", &[("literal", &file), ("subpath", &ant), ("subpath", &keychains)]);
+    let keychains = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Keychains");
+    for dir in sandbox.hidden(session).iter().chain([&keychains]) {
+        r.add("deny file-read* file-write*", &[("subpath", dir)]);
+    }
     for program in &sandbox.outside {
         let program = r.path(program);
         r.text += &format!("(allow process-exec* (literal {program}) (with no-sandbox))\n");

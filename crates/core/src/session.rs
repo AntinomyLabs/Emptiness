@@ -8,12 +8,12 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::Job;
+use crate::programs;
 use crate::provider::Usage;
 use crate::sandbox::Sandbox;
 
@@ -195,7 +195,7 @@ impl Session {
     /// read them is the model's decision like any other.
     pub fn environment(&self, sandbox: &Sandbox) -> String {
         let run = |program: &str, args: &[&str]| {
-            let out = Command::new(sandbox.program(program)).args(args).current_dir(&self.cwd).output().ok()?;
+            let out = programs::start(sandbox.program(program)).args(args).current_dir(&self.cwd).output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             (out.status.success() && !text.is_empty()).then_some(text)
         };

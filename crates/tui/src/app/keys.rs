@@ -141,7 +141,7 @@ impl<W: Write> App<W> {
                 let now = if commands { "Commands and changes are shown whole" } else { "Long ones are shortened" };
                 self.hint = Some(now.into());
             }
-            KeyCode::Char('v') if ctrl => self.add_picture(images::from_clipboard(&self.images)),
+            KeyCode::Char('v') if ctrl => self.add_picture(images::from_clipboard(&self.images, &self.path)),
             KeyCode::Char('s') if ctrl => {
                 if input.swap_aside() {
                     self.hint = Some("Put aside; it comes back when you have sent something, or with ctrl+s".into());
@@ -188,7 +188,7 @@ impl<W: Write> App<W> {
     /// make of a picture in the clipboard.
     fn paste(&mut self, text: &str) {
         if text.is_empty() {
-            self.add_picture(images::from_clipboard(&self.images));
+            self.add_picture(images::from_clipboard(&self.images, &self.path));
         } else if let Some(file) = images::dropped(text).filter(|_| !self.input.text().starts_with('!')) {
             let picture = images::from_file(&file, &self.images);
             if picture.is_err() {

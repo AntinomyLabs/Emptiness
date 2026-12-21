@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
-use std::process::Command;
+
+use crate::programs;
 
 /// The ports the system gives to servers that leave the choice to it, one after the other.
 const GIVEN_OUT: RangeInclusive<u16> = 49152..=65535;
@@ -53,7 +54,7 @@ fn listening(processes: &[i32]) -> Vec<u16> {
         return Vec::new();
     }
     let ids: Vec<String> = processes.iter().map(i32::to_string).collect();
-    let mut lsof = Command::new("/usr/sbin/lsof");
+    let mut lsof = programs::start("/usr/sbin/lsof");
     let out = lsof.args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &ids.join(",")]).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     text.lines().filter_map(|l| l.strip_prefix('n')?.rsplit(':').next()?.parse().ok()).collect()

@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 
+use crate::sandbox::real;
+
 /// How many unchanged lines stay around a change.
 const CONTEXT: usize = 2;
 const MAX_FILE: u64 = 512 * 1024;
@@ -56,7 +58,12 @@ enum File {
 }
 
 impl File {
-    fn read(path: &Path) -> Self {
+    /// What is in one of `hidden` is not read, whichever link leads there.
+    fn read(path: &Path, hidden: &[PathBuf]) -> Self {
+        let path = &real(path);
+        if hidden.iter().any(|dir| path.starts_with(dir)) {
+            return Self::Other;
+        }
         match fs::metadata(path) {
             Ok(m) if m.is_file() && m.len() <= MAX_FILE => match fs::read(path).map(String::from_utf8) {
                 Ok(Ok(text)) if !text.contains('\0') => Self::Text(text),
@@ -70,18 +77,21 @@ impl File {
 }
 
 /// The files a command names, as they are before it runs.
-pub struct Snapshot(Vec<(PathBuf, Option<String>)>);
+pub struct Snapshot {
+    files: Vec<(PathBuf, Option<String>)>,
+    hidden: Vec<PathBuf>,
+}
 
 impl Snapshot {
-    /// What is below one of `except` is left out.
-    pub fn take(command: &str, cwd: &Path, except: &[PathBuf]) -> Self {
+    /// What is below one of `except` is left out, and what no command may read is in `hidden`.
+    pub fn take(command: &str, cwd: &Path, except: &[PathBuf], hidden: Vec<PathBuf>) -> Self {
         let mut total = 0;
         let mut files = Vec::new();
         for path in paths(command, cwd) {
             if total > MAX_TOTAL || except.iter().any(|dir| path.starts_with(dir)) {
                 continue;
             }
-            match File::read(&path) {
+            match File::read(&path, &hidden) {
                 File::Text(text) => {
                     total += text.len();
                     files.push((path, Some(text)));
@@ -90,14 +100,14 @@ impl Snapshot {
                 File::Other => {}
             }
         }
-        Self(files)
+        Self { files, hidden }
     }
 
     pub fn changes(&self) -> Vec<Change> {
         let mut seen = HashSet::new();
         let mut changes: Vec<(&PathBuf, &Option<String>, Option<String>)> = Vec::new();
-        for (path, before) in &self.0 {
-            let after = match File::read(path) {
+        for (path, before) in &self.files {
+            let after = match File::read(path, &self.hidden) {
                 File::Text(text) => Some(text),
                 File::Missing => None,
                 File::Other => continue,
@@ -109,7 +119,7 @@ impl Snapshot {
         }
         // Moving or copying a file changes nothing in it.
         let moved = |before: &Option<String>, after: &Option<String>| match (before, after) {
-            (None, after) => self.0.iter().any(|(_, text)| text == after),
+            (None, after) => self.files.iter().any(|(_, text)| text == after),
             (before, None) => changes.iter().any(|(_, _, other)| other == before),
             _ => false,
         };
@@ -165,7 +175,7 @@ mod tests {
         fs::create_dir_all(dir.join("src/state")).unwrap();
         fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.join("my notes.md"), "one\n").unwrap();
-        let before = Snapshot::take(command, &dir, &[dir.join("src/state")]);
+        let before = Snapshot::take(command, &dir, &[dir.join("src/state")], Vec::new());
         assert!(std::process::Command::new("bash").args(["-c", command]).current_dir(&dir).status().unwrap().success());
         let name = |c: &Change| c.path.file_name().unwrap().to_str().unwrap().to_string();
         before.changes().into_iter().map(|c| (name(&c), c.kind, c.patch)).collect()

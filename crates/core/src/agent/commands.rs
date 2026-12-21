@@ -21,6 +21,8 @@ const INTERRUPTED: &str = "[not run: interrupted by the person]";
 const NOT_YET: &str = "[not run: what the call before it waited for goes on]";
 const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
                              command needs to leave it too, send the same command again, and the person is asked]";
+const BY_PATH: &str = "\n[outside the sandbox no program is found by its name in a folder that commands can write in, \
+                       such as a virtual environment of the project: name it by its path]";
 
 /// How much the person sees of the output of their own command.
 const PERSONS_ROWS: usize = 30;
@@ -108,11 +110,14 @@ impl Agent {
                     out.text = format!("[{}]\n{}", stopped.join("; "), out.text);
                 }
                 out.text.insert_str(0, &waited);
-                let sandboxed = self.sandbox.lacks(Access::Full) && access != Some(Access::Full);
+                let outside = access == Some(Access::Full) && self.sandbox.lacks(Access::Full);
+                let sandboxed = self.sandbox.lacks(Access::Full) && !outside;
                 if input.access == Some(Access::Full) && access.is_none() && out.failed() {
                     out.text += ONLY_PROGRAMS;
                 } else if sandboxed && out.failed() {
                     out.text += &self.why_blocked(&input.command, &out.text);
+                } else if outside && out.text.contains("command not found") {
+                    out.text += BY_PATH;
                 }
                 let left = self.remember_job(&input.command, out.session).await;
                 match out.rest {
@@ -164,18 +169,23 @@ impl Agent {
             description: input.description.clone(),
             output: path.to_path_buf(),
         });
-        let before = Snapshot::take(&input.command, &self.session.cwd, &self.unseen());
+        let before =
+            Snapshot::take(&input.command, &self.session.cwd, &self.unseen(), self.sandbox.hidden(&self.session.dir));
         let images = self.session.dir.join(picture::FOLDER);
         let had = picture::in_folder(&images);
         let started = Instant::now();
         // A command can have moved the folder away, and without one nothing would run any more.
         let _ = fs::create_dir_all(&self.session.cwd);
-        let found_in = std::env::var("PATH").unwrap_or_default();
-        let line = with_programs(self.session.home(), &found_in, &input.command);
+        // The person has their own programs, wherever they are.
+        let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
+        let line = with_programs(self.session.home(), &found_in.to_string_lossy(), &input.command);
         let guard = self.sandbox.guard(access);
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
-                command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
+                command
+                    .current_dir(&self.session.cwd)
+                    .env("EMPTINESS_SESSION", &self.session.dir)
+                    .env("PATH", found_in);
                 let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
                 let enough = async {
                     if by_person {

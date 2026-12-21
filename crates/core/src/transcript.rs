@@ -111,7 +111,10 @@ impl Transcript {
             t.items = match parse(&raw) {
                 Ok(items) => {
                     // Not the accepted context: an edit that was still waiting for its first request.
-                    t.pending = fs::read(&t.good).is_ok_and(|good| good != raw);
+                    let good = fs::read(&t.good).ok().and_then(|good| parse(&good).ok());
+                    let equal =
+                        |good: Vec<Raw>| good.len() == items.len() && good.iter().zip(&items).all(|(a, b)| same(a, b));
+                    t.pending = good.is_some_and(|good| !equal(good));
                     items
                 }
                 Err(_) => parse(&fs::read(&t.good)?).map_err(io::Error::other)?,
@@ -228,18 +231,7 @@ impl Transcript {
 
     /// Writes the file, one message per line, through a temporary file so that a crash leaves a whole one.
     pub fn save(&mut self) -> io::Result<()> {
-        // Beside the file a command could have left a link of that name, leading out of the sandbox.
-        let tmp = self.good.with_file_name("transcript.json.tmp");
-        let mut out = Hashing { file: BufWriter::new(File::create(&tmp)?), sha: Sha256::new() };
-        out.write_all(b"{\"messages\": [")?;
-        for (i, item) in self.items.iter().enumerate() {
-            out.write_all(if i == 0 { b"\n" } else { b",\n" })?;
-            out.write_all(item.get().as_bytes())?;
-        }
-        out.write_all(b"\n]}\n")?;
-        out.flush()?;
-        self.saved_sha = out.sha.finalize().into();
-        fs::rename(&tmp, &self.path)?;
+        self.saved_sha = self.write(&self.items, &self.path)?;
         let _ = fs::remove_file(&self.round);
         self.saved_len = self.items.len();
         if !self.pending {
@@ -256,10 +248,27 @@ impl Transcript {
         Ok(())
     }
 
+    /// Not a copy of the file: a command could have put a link in its place meanwhile, to what it cannot read itself.
     fn mark_good(&mut self) -> io::Result<()> {
-        fs::copy(&self.path, &self.good)?;
+        self.write(&self.items[..self.saved_len], &self.good)?;
         self.since_good.clear();
         Ok(())
+    }
+
+    /// Writes a file of messages, and returns its hash.
+    fn write(&self, items: &[Raw], to: &Path) -> io::Result<[u8; 32]> {
+        // Beside the file a command could have left a link of that name, leading out of the sandbox.
+        let tmp = self.good.with_file_name("transcript.json.tmp");
+        let mut out = Hashing { file: BufWriter::new(File::create(&tmp)?), sha: Sha256::new() };
+        out.write_all(b"{\"messages\": [")?;
+        for (i, item) in items.iter().enumerate() {
+            out.write_all(if i == 0 { b"\n" } else { b",\n" })?;
+            out.write_all(item.get().as_bytes())?;
+        }
+        out.write_all(b"\n]}\n")?;
+        out.flush()?;
+        fs::rename(&tmp, to)?;
+        Ok(out.sha.finalize().into())
     }
 
     /// Goes on with other messages. `pending` when the API has not accepted them yet: should it refuse them, the ones
@@ -396,16 +405,7 @@ impl Transcript {
         }
         let items = self.later_items();
         let _ = fs::remove_file(&self.later);
-        Some(items.and_then(|items| {
-            let mut text = b"{\"messages\": [".to_vec();
-            for (i, item) in items.iter().enumerate() {
-                text.extend_from_slice(if i == 0 { b"\n" } else { b",\n" });
-                text.extend_from_slice(item.get().as_bytes());
-            }
-            text.extend_from_slice(b"\n]}\n");
-            let tmp = self.good.with_file_name("transcript.json.tmp");
-            fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &self.path)).map_err(|e| e.to_string())
-        }))
+        Some(items.and_then(|items| self.write(&items, &self.path).map(drop).map_err(|e| e.to_string())))
     }
 
     /// Takes the thinking blocks out of every message from `first` on.

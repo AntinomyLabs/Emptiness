@@ -103,10 +103,10 @@ async fn a_sign_in_is_stored_renewed_once_and_forgotten() {
     assert!(accounts.auth(&provider).await.unwrap_err().text.starts_with("not signed in to Other. Type /login"));
     assert_eq!(sign_in(&accounts, &provider, None).await, None);
     assert_eq!(sign_in(&accounts, &provider, Some("no")).await, Some(Err("wrong code".into())));
-    assert!(!home.join("auth.json").exists());
+    assert!(!home.join("sign-ins/auth.json").exists());
 
     assert!(sign_in(&accounts, &provider, Some("open")).await.unwrap().is_ok());
-    let file = home.join("auth.json");
+    let file = home.join("sign-ins/auth.json");
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // The token has a minute left. Two requests at a time need one that lasts, and only one of them gets it.
@@ -131,7 +131,9 @@ async fn a_stored_sign_in_comes_before_the_environment() {
     std::fs::write(home.join("auth.json"), r#"{"other": {"type": "api_key", "key": "k"}, "x": {"new": 1}}"#).unwrap();
     assert_eq!(accounts.auth(&provider).await.unwrap().key, Key::Api(Secret::new("k")));
     assert!(accounts.sign_out(&provider).await.unwrap().contains("Still signed in through OTHER_API_KEY"));
-    assert!(std::fs::read_to_string(home.join("auth.json")).unwrap().contains("\"new\""), "others are left alone");
+    // The file was where earlier versions had it. It has moved.
+    let kept = std::fs::read_to_string(home.join("sign-ins/auth.json")).unwrap();
+    assert!(kept.contains("\"new\"") && !home.join("auth.json").exists(), "others are left alone");
 
     // A file that cannot be read is neither ignored nor overwritten, and not quoted.
     std::fs::write(home.join("auth.json"), r#"{"other": {"type": "api_key", "kee": "s3cret"}}"#).unwrap();

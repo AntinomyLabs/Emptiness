@@ -8,10 +8,12 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use image::{DynamicImage, ImageFormat};
 use serde_json::{Value, json};
+
+use crate::programs;
 
 const BEGIN: &str = "[image ";
 /// Where a session keeps them.
@@ -123,7 +125,7 @@ pub fn add(file: &Path, folder: &Path) -> Result<Added, String> {
     let mut bytes = read(file).map_err(failed)?;
     let known = |bytes: &[u8]| image::guess_format(bytes).ok().filter(|f| SENT.contains(f));
     if known(&bytes).is_none() {
-        bytes = converted(file).ok_or("This is no PNG, JPEG, GIF or WebP image")?;
+        bytes = converted(file, folder).ok_or("This is no PNG, JPEG, GIF or WebP image")?;
     }
     let mut format = known(&bytes).unwrap_or(ImageFormat::Png);
     let picture = decode(&bytes).ok_or("This image cannot be read")?;
@@ -162,14 +164,18 @@ fn encode(picture: &DynamicImage, format: ImageFormat) -> Option<(Vec<u8>, Image
 }
 
 /// A kind of picture that only the system knows, such as the HEIC of a phone.
-fn converted(file: &Path) -> Option<Vec<u8>> {
+fn converted(file: &Path, folder: &Path) -> Option<Vec<u8>> {
     if cfg!(not(target_os = "macos")) {
         return None;
     }
     // As a PNG a photo would be many times as large.
     let is_photo = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic"));
-    let target = std::env::temp_dir().join(format!("emptiness-image-{}", std::process::id()));
-    let mut sips = Command::new("/usr/bin/sips");
+    // Where a command can write it could have left a link of that name, to be written through outside the sandbox. A
+    // command that converts one itself can write nowhere else.
+    let name = format!("emptiness-image-{}", std::process::id());
+    let closed = folder.with_file_name(".state").join(&name);
+    let target = if fs::write(&closed, []).is_ok() { closed } else { std::env::temp_dir().join(name) };
+    let mut sips = programs::start("/usr/bin/sips");
     sips.args(["-s", "format", if is_photo { "jpeg" } else { "png" }]).arg(file).arg("--out").arg(&target);
     let done = sips.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let bytes = fs::read(&target).ok().filter(|_| done.is_ok_and(|status| status.success()));

@@ -4,12 +4,15 @@
 //! The latter are only what the person is offered to let out. The system makes sure that nothing else gets out with
 //! them, so a wrong guess opens nothing.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::sandbox::real;
+use crate::variables;
 
 /// Programs that start whatever they are told to. To let one out would be to let everything out.
 const RUNNERS: [&str; 24] = [
@@ -40,6 +43,16 @@ const RUNNERS: [&str; 24] = [
 ];
 /// What came with the system works in the sandbox, or is a tool for every purpose.
 const SYSTEM: [&str; 4] = ["/bin", "/sbin", "/usr/bin", "/usr/sbin"];
+
+/// A program that this one starts for itself. It gets no sign-ins: a command can ask the system for the variables that
+/// any other program was started with.
+pub fn start(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    for (name, _) in variables::sign_ins() {
+        command.env_remove(name);
+    }
+    command
+}
 
 /// A program of that name, but none from a folder below one of `writable`: a command could have put it there, to be
 /// started outside the sandbox. Such a folder is at the front of `PATH` when a project's virtual environment is active.

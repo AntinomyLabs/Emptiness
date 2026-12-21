@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
+
+use emptiness_core::programs;
 
 use crate::menu::Item;
 
@@ -55,9 +57,11 @@ impl Files {
 }
 
 /// What git knows or would add. Its settings may come from a repository nobody has checked, so nothing in them that
-/// starts a program is used.
+/// starts a program is used, and nothing that is missing is fetched, which starts what the repository names for it.
 fn tracked(git: &Path, folder: &Path) -> Option<Vec<String>> {
-    let out = Command::new(git)
+    let out = programs::start(git)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .current_dir(folder)
@@ -144,7 +148,32 @@ pub fn folders(typed: &str, cwd: &Path) -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
+
+    /// A repository that a command made, in which something is missing and git is told how to get it.
+    #[test]
+    fn a_repository_starts_nothing_when_its_files_are_listed() {
+        let dir = std::env::temp_dir().join(format!("emptiness-planted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plant = r#"
+            git init -q . && mkdir a b && echo 1 > a/f && echo 2 > b/f && git add -A
+            git -c user.name=t -c user.email=t@example.com commit -qm one
+            git sparse-checkout init --cone --sparse-index && git sparse-checkout set a
+            tree=$(git rev-parse HEAD:b) && rm -f .git/objects/${tree:0:2}/${tree:2}
+            git config core.repositoryformatversion 1 && git config extensions.partialClone origin
+            git config remote.origin.url "$PWD/.git" && git config remote.origin.promisor true
+            git config remote.origin.uploadpack "touch $PWD/ran; false" && git config protocol.file.allow always"#;
+        assert!(Command::new("bash").args(["-c", plant]).current_dir(&dir).status().unwrap().success());
+        tracked(Path::new("git"), &dir);
+        assert!(!dir.join("ran").exists(), "it was started");
+        // Without the care it is, or this would show nothing.
+        let _ = Command::new("git").args(["ls-files"]).current_dir(&dir).output().unwrap();
+        assert!(dir.join("ran").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn files_and_folders_are_found_with_and_without_git() {
