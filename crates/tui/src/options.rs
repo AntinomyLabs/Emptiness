@@ -156,10 +156,10 @@ fn keep_cache(value: Option<&str>) -> Result<Option<Duration>, String> {
 pub fn pick_mode(name: Option<&str>) -> Result<Mode, String> {
     let mode =
         name.map_or(Some(Mode::Workspace), Mode::find).ok_or("the sandbox is one of: read-only, workspace, yolo")?;
-    if mode != Mode::Yolo && !Sandbox::supported() {
-        return Err("there is no sandbox for this system yet. Commands would have all your rights: if that is fine, \
-                    start with --yolo"
-            .into());
+    if mode != Mode::Yolo
+        && let Some(why) = Sandbox::missing()
+    {
+        return Err(format!("{why}. Commands would have all your rights: if that is fine, start with --yolo"));
     }
     Ok(mode)
 }

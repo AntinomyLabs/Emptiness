@@ -958,7 +958,9 @@ async fn a_job_can_be_ended_by_a_later_call() {
                     "{port}; python3 -c \"import urllib.request as u; print('got', u.urlopen('http://localhost:$port').status)\""
                 ),
             ),
-            2 => bash("t2", "", "kill $(cat pid)"),
+            // On macOS each command has a sandbox of its own; on Linux they share processes, numbered apart.
+            2 if cfg!(target_os = "macos") => bash("t2", "", "kill $(cat pid)"),
+            2 => bash("t2", "", &format!("kill {}", job())),
             4 => {
                 kill["input"]["stop"] = vec![job()].into();
                 kill
@@ -970,7 +972,7 @@ async fn a_job_can_be_ended_by_a_later_call() {
     r.agent.turn("one").await.unwrap();
     assert!(r.sent(2)["messages"].to_string().contains("got 200"), "{}", r.sent(2)["messages"]);
     if Sandbox::supported() {
-        assert!(r.sent(3)["messages"].to_string().contains("only `stop` ends what an earlier command left running"));
+        assert!(r.sent(3)["messages"].to_string().contains("`stop` ends what an earlier command left running"));
         assert!(r.seen().iter().any(|e| matches!(e, Event::Jobs(jobs) if jobs.len() == 1)));
         let mut r = r.restarted("opus", "high");
         assert_eq!(r.agent.jobs().len(), 1, "it outlives the program, which still knows it");

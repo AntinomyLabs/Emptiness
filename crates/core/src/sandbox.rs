@@ -5,9 +5,12 @@
 //! can be reached on this computer. Writing elsewhere and the network are closed until the person allows them for a
 //! command or for the session.
 //!
-//! The limits are enforced by the system (Seatbelt on macOS) for a command and everything it starts, not by looking at
-//! the command. What the program itself relies on stays closed inside the workspace too: a git hook or setting written
-//! there would run outside the sandbox the next time the person uses git.
+//! The limits are enforced by the system for a command and everything it starts, not by looking at the command:
+//! Seatbelt on macOS, bubblewrap on Linux. What the program itself relies on stays closed inside the workspace too: a
+//! git hook or setting written there would run outside the sandbox the next time the person uses git.
+
+mod linux;
+mod macos;
 
 use std::ffi::OsString;
 use std::fs;
@@ -17,23 +20,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+pub use self::linux::Guard;
 use crate::{programs, variables};
-
-const POLICY: &str = include_str!("sandbox.sbpl");
-
-/// Connections, looking up names, and the system's check of certificates, which Go, Python and Swift rely on. No other
-/// Unix socket: Docker's or tmux's would lead out of the sandbox.
-const NETWORK: &str = r#"
-(allow network* (local ip) (remote ip))
-(allow network-outbound (literal "/private/var/run/mDNSResponder"))
-(allow mach-lookup (global-name "com.apple.trustd.agent"))
-"#;
-
-/// Servers on this computer. They can listen on every address, as many do unasked.
-const LOCALHOST: &str = r#"
-(allow network-bind (local tcp "*:*"))
-(allow network-inbound (local tcp "localhost:*"))
-"#;
 
 /// Caches that tools keep in the home directory. Inside the sandbox they get one of their own, which no command outside
 /// it ever reads.
@@ -107,7 +95,16 @@ impl Sandbox {
 
     /// Whether this system has a sandbox to offer.
     pub fn supported() -> bool {
-        cfg!(target_os = "macos")
+        Self::missing().is_none()
+    }
+
+    /// Why this system has no sandbox to offer, where it has none.
+    pub fn missing() -> Option<String> {
+        match std::env::consts::OS {
+            "macos" => None,
+            "linux" => linux::missing(),
+            _ => Some("there is no sandbox for this system yet".into()),
+        }
     }
 
     /// The folders commands may write in, the project first.
@@ -142,9 +139,9 @@ impl Sandbox {
         self.mode != Mode::Yolo && !(access == Access::Network && self.network)
     }
 
-    /// The programs in a command that the person could let out, or has let out.
+    /// The programs in a command that the person could let out, or has let out. Only Seatbelt can let one out.
     pub fn programs(&self, command: &str) -> Vec<PathBuf> {
-        programs::named(command, &self.writable())
+        if cfg!(target_os = "macos") { programs::named(command, &self.writable()) } else { Vec::new() }
     }
 
     /// A program to be started outside the sandbox without asking.
@@ -159,8 +156,24 @@ impl Sandbox {
 
     /// Where commands can write, in the project or beside it.
     fn writable(&self) -> Vec<PathBuf> {
-        let temporary = [PathBuf::from("/private/tmp"), real(&std::env::temp_dir())];
-        self.workspace().into_iter().map(Path::to_path_buf).chain(temporary).collect()
+        self.workspace().into_iter().map(Path::to_path_buf).chain(temporary()).collect()
+    }
+
+    /// Where commands can write, and the repositories in and around it, whose settings stay closed.
+    fn open(&self) -> (Vec<PathBuf>, Vec<Repository>) {
+        let (mut open, mut repositories) = (Vec::new(), Vec::new());
+        if self.mode == Mode::Workspace {
+            open.extend(self.workspace().iter().map(|d| d.to_path_buf()));
+            let writable = self.writable();
+            repositories = open.iter().map(|d| Repository::at(d, &writable)).collect();
+            open.extend(repositories.iter().filter(|g| g.belongs).filter_map(|g| g.common.clone()));
+            // A folder full of projects: theirs are protected too, but a `.git` in there opens nothing.
+            let full: Vec<&PathBuf> = open.iter().filter(|d| !d.join(".git").exists()).collect();
+            repositories.extend(full.into_iter().flat_map(|d| projects(d)).map(|d| Repository::at(&d, &writable)));
+            open.extend(temporary());
+            open.retain(|d| !too_wide(d));
+        }
+        (open, repositories)
     }
 
     /// The limits, as the model is told about them.
@@ -176,8 +189,16 @@ impl Sandbox {
     fn limits(&self) -> String {
         let network = if self.network {
             "The network is open."
+        } else if cfg!(target_os = "linux") {
+            "No network: commands share a localhost of their own, so they reach the servers that commands start, and none \
+             of this computer's."
         } else {
             "No network, except that commands reach the servers they start, on localhost."
+        };
+        let network = if cfg!(target_os = "linux") {
+            format!("{network} Commands share processes of their own, numbered apart from this computer's others.")
+        } else {
+            network.into()
         };
         let list = |dirs: &[&Path]| dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
         match self.mode {
@@ -212,107 +233,32 @@ impl Sandbox {
 
     /// Bash inside the sandbox.
     fn held(&self, access: Option<Access>, session: &Path) -> io::Result<Command> {
-        if !Self::supported() {
-            return Err(io::Error::other("there is no sandbox for this system"));
+        if let Some(why) = Self::missing() {
+            return Err(io::Error::other(why));
         }
         let session = real(session);
-        let rules = self.rules(&session, self.network || access == Some(Access::Network));
-        // By its full path: one found through PATH could be anything.
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", &rules.text]);
-        for (i, path) in rules.paths.iter().enumerate() {
-            let mut define = OsString::from(format!("-DP{i}="));
-            define.push(path);
-            command.arg(define);
-        }
-        command.args(["--", "bash"]);
+        let mut variables = Vec::new();
         if self.mode == Mode::ReadOnly {
-            let tmp = session.join("tmp");
-            fs::create_dir_all(&tmp)?;
-            command.env("TMPDIR", tmp);
+            variables.push(("TMPDIR", session.join("tmp")));
         } else {
-            for (variable, name) in CACHES {
-                let dir = self.home.join("cache").join(name);
-                fs::create_dir_all(&dir)?;
-                command.env(variable, dir);
-            }
+            variables.extend(CACHES.map(|(variable, name)| (variable, self.home.join("cache").join(name))));
         }
+        for (_, dir) in &variables {
+            fs::create_dir_all(dir)?;
+        }
+        let network = self.network || access == Some(Access::Network);
+        let mut command = match std::env::consts::OS {
+            "linux" => linux::command(self, &session, network)?,
+            _ => macos::command(self, &session, network),
+        };
+        command.envs(variables);
         Ok(command)
     }
 
-    /// The rest of the policy. The last rule that matches decides, so the exceptions come last.
-    fn rules(&self, session: &Path, network: bool) -> Rules {
-        let mut r = Rules { text: POLICY.to_string(), paths: Vec::new() };
-        if network {
-            r.text += NETWORK;
-        } else if !self.ports.is_empty() {
-            let each = |port: &u16| format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
-            r.text += LOCALHOST;
-            r.text.extend(self.ports.iter().map(each));
-        }
-        let mut open: Vec<PathBuf> = Vec::new();
-        let mut repositories = Vec::new();
-        if self.mode == Mode::Workspace {
-            open.extend(self.workspace().iter().map(|d| d.to_path_buf()));
-            let writable = self.writable();
-            repositories = open.iter().map(|d| Repository::at(d, &writable)).collect();
-            open.extend(repositories.iter().filter(|g| g.belongs).filter_map(|g| g.common.clone()));
-            // A folder full of projects: theirs are protected too, but a `.git` in there opens nothing.
-            let full: Vec<&PathBuf> = open.iter().filter(|d| !d.join(".git").exists()).collect();
-            repositories.extend(full.into_iter().flat_map(|d| projects(d)).map(|d| Repository::at(&d, &writable)));
-            open.extend([PathBuf::from("/private/tmp"), real(&std::env::temp_dir())]);
-            open.retain(|d| !too_wide(d));
-        }
-        for dir in &open {
-            r.add("allow file-write*", &[("subpath", dir)]);
-        }
-
-        // A sandbox that could change the place its own limits are read from would be none.
-        r.add("deny file-write*", &[("subpath", &self.home)]);
-        r.add("allow file-write*", &[("subpath", session)]);
-        r.add("deny file-write*", &[("subpath", &session.join(".state")), ("subpath", &session.join("outputs"))]);
-        r.add("deny file-write-unlink", &[("literal", session)]);
-        if self.mode == Mode::Workspace {
-            r.add("allow file-write*", &[("subpath", &self.home.join("cache"))]);
-        }
-        for dir in &open {
-            r.add("deny file-write-unlink", &[("literal", dir)]);
-        }
-        repositories.iter().for_each(|g| g.protect(&mut r));
-
-        // Sign-ins are nothing a command needs.
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let (ant, keychains) = (home.join(".config/anthropic/credentials"), home.join("Library/Keychains"));
-        let file = self.home.join("auth.json");
-        r.add("deny file-read*", &[("literal", &file), ("subpath", &ant), ("subpath", &keychains)]);
-        for program in &self.outside {
-            let program = r.path(program);
-            r.text += &format!("(allow process-exec* (literal {program}) (with no-sandbox))\n");
-        }
-        r
-    }
-}
-
-struct Rules {
-    text: String,
-    /// Named in the text as P0, P1 and so on, which spares them any quoting.
-    paths: Vec<PathBuf>,
-}
-
-impl Rules {
-    fn path(&mut self, path: &Path) -> String {
-        let at = self.paths.iter().position(|p| p == path).unwrap_or_else(|| {
-            self.paths.push(path.to_path_buf());
-            self.paths.len() - 1
-        });
-        format!("(param \"P{at}\")")
-    }
-
-    fn add(&mut self, rule: &str, paths: &[(&str, &Path)]) {
-        for (kind, path) in paths {
-            let path = self.path(path);
-            self.text += &format!("({rule} ({kind} {path}))\n");
-        }
+    /// What has to be looked at after a command, where the system cannot keep it from leaving something behind.
+    pub fn guard(&self, access: Option<Access>) -> Guard {
+        let held = self.mode != Mode::Yolo && access != Some(Access::Full);
+        if held && cfg!(target_os = "linux") { Guard::before(self) } else { Guard::default() }
     }
 }
 
@@ -357,46 +303,19 @@ impl Repository {
         });
         Self { others: others.collect(), entry, dirs, common, belongs }
     }
-
-    /// Leaves everything open that commits and branches need, and closes what git runs or takes settings from. The
-    /// system compares names as the file system does: another spelling of the same name is closed too.
-    fn protect(&self, r: &mut Rules) {
-        if !self.entry.exists() {
-            r.add("deny file-write*", &[("subpath", &self.entry)]);
-            return;
-        }
-        if !self.entry.is_dir() || self.entry.is_symlink() {
-            r.add("deny file-write*", &[("literal", &self.entry)]);
-        }
-        r.add("deny file-write-unlink", &[("literal", &self.entry)]);
-        let own = self.dirs.iter().map(|dir| (dir, ""));
-        // `gitdir` says where a worktree is, which decides whether it is among these.
-        for (dir, more) in own.chain(self.others.iter().map(|dir| (dir, "|gitdir"))) {
-            let (path, base) = (r.path(dir), dir.file_name().unwrap_or_default().to_string_lossy());
-            let pattern = |c: char| match c {
-                _ if c.is_ascii_alphanumeric() => c.to_string(),
-                _ if c.is_ascii() => ".".into(),
-                _ => "[^/]+".into(),
-            };
-            let base: String = base.chars().map(pattern).collect();
-            r.text += &format!(
-                "(deny file-write* (require-all (subpath {path}) \
-                 (regex #\"/{base}/(modules/(.*/)?)?(config|config[.]worktree|commondir|hooks{more})(/|$)\")))\n"
-            );
-            // Moving a folder above them would move them out of reach of these rules.
-            for above in dir.ancestors().take_while(|a| Some(*a) != self.entry.parent()) {
-                if self.common.as_ref().is_some_and(|c| above.starts_with(c)) || above == dir {
-                    r.add("deny file-write-unlink", &[("literal", above)]);
-                }
-            }
-        }
-    }
 }
 
 /// The repositories directly in a folder.
 pub fn projects(folder: &Path) -> Vec<PathBuf> {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
     entries.map(|e| e.path()).filter(|d| !d.is_symlink() && d.join(".git").exists()).collect()
+}
+
+/// Where temporary files go.
+fn temporary() -> Vec<PathBuf> {
+    let mut dirs = vec![real(Path::new("/tmp")), real(&std::env::temp_dir())];
+    dirs.dedup();
+    dirs
 }
 
 /// The home directory, or something around it: with that as a workspace there would be no limit worth the name.

@@ -9,7 +9,7 @@ The model gets one tool, `bash`, and a context it can edit itself. Commands run 
 Written in Rust. Works with Claude and DeepSeek models.
 
 > [!NOTE]
-> Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS. On Linux there is none yet, so use Emptiness there in a container or a virtual machine.
+> Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS, and on Linux with bubblewrap.
 
 ## Quickstart
 
@@ -26,7 +26,7 @@ cd /path/to/project
 emptiness
 ```
 
-On Linux, add `--yolo`: without a sandbox, commands have all of your permissions.
+On Linux the sandbox is bubblewrap: install the package `bubblewrap` first. Without it, Emptiness starts only with `--yolo`, and then commands have all of your permissions.
 
 Run `/login` and choose a provider:
 
@@ -141,7 +141,7 @@ In `yolo` mode there is no sandbox and nothing is asked. Use it only where nothi
 
 The status line always shows how far commands reach: grey for `read-only` and `workspace`, yellow for an open network or a program that was let out, red for `yolo`. Commands that were allowed more are marked in yellow.
 
-Limits are enforced by macOS (Seatbelt) for the command and everything it starts. On other systems, Emptiness only starts with `--yolo`, which gives commands all of your permissions.
+Limits are enforced by the system for the command and everything it starts: Seatbelt on macOS, bubblewrap on Linux. On other systems, Emptiness only starts with `--yolo`, which gives commands all of your permissions.
 
 Good to know:
 
@@ -153,6 +153,7 @@ Good to know:
 - On this computer, commands reach the servers that commands started, on the ports usual for development, on ports named in the command, and on those the system picks. Ports that other programs use when a command begins, such as a proxy or a database, are closed to it.
 - A server that listens on every address can also be reached by others in your local network, as when you start it yourself.
 - Docker does not work inside the sandbox.
+- On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. What bubblewrap cannot keep a command from making, a new repository or submodule in the workspace or a `commondir` that points git elsewhere, is removed after the command, and the agent is told.
 
 ## Editing files
 
@@ -224,7 +225,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
-| [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do |
+| [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do, with [Seatbelt](crates/core/src/sandbox/macos.rs) or [bubblewrap](crates/core/src/sandbox/linux.rs) |
 | [`jobs.rs`](crates/core/src/jobs.rs) | What commands leave running, and how it ends |
 | [`ports.rs`](crates/core/src/ports.rs) | Which ports belong to other programs |
 | [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |

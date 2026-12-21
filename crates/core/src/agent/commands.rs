@@ -169,6 +169,7 @@ impl Agent {
         let had = picture::in_folder(&images);
         let started = Instant::now();
         let line = with_programs(self.session.home(), &input.command);
+        let guard = self.sandbox.guard(access);
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
                 command.current_dir(&self.session.cwd).env("EMPTINESS_SESSION", &self.session.dir);
@@ -183,6 +184,14 @@ impl Agent {
             }
             Err(e) => Err(e),
         };
+        let removed: Vec<String> = guard.undo().iter().map(|path| path.display().to_string()).collect();
+        if !removed.is_empty() {
+            self.note(&format!(
+                "removed what commands may not leave behind, as git would take settings or programs from it outside \
+                 the sandbox: {}",
+                removed.join(", ")
+            ));
+        }
         let (result, ok, took) = match &outcome {
             Ok(Some(out)) => (out.result(), !out.failed(), out.took),
             Ok(None) => ("stopped".into(), false, started.elapsed()),
@@ -221,14 +230,28 @@ impl Agent {
     /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.
     fn why_blocked(&mut self, command: &str, output: &str) -> String {
         let blocked = looks_blocked(output);
-        if blocked && command.contains("kill") {
+        // On Linux commands number their processes apart from the computer's, whose numbers the model is told.
+        let unknown = cfg!(target_os = "linux") && output.contains("No such process");
+        if (blocked || unknown) && command.contains("kill") {
             let running = self.running();
-            if !running.is_empty() {
+            if !running.is_empty() && blocked {
                 return format!("\n[only `stop` ends what an earlier command left running: {running}]");
+            }
+            if !running.is_empty() {
+                return format!(
+                    "\n[commands number their processes apart from this computer, whose numbers these are: `stop` ends \
+                     what an earlier command left running: {running}]"
+                );
             }
         }
         let sandbox = &self.sandbox;
         let closed = |port: &u16| *port >= 1024 && !sandbox.network && !sandbox.ports.contains(port);
+        let refused = output.contains("onnect") && ports::numbers(&format!("{command} {output}")).any(|p| closed(&p));
+        if refused && cfg!(target_os = "linux") {
+            return "\n[commands share a localhost of their own: they reach the servers that commands started, and none of \
+                    this computer's. If the command needs one of those, ask with access network]"
+                .into();
+        }
         if output.contains("onnect")
             && let Some(port) = ports::numbers(&format!("{command} {output}")).find(closed)
         {
@@ -319,8 +342,16 @@ fn with_programs(home: &Path, command: &str) -> String {
 
 /// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
 fn looks_blocked(output: &str) -> bool {
-    let signs =
-        ["peration not permitted", "EPERM", "ould not resolve host", "nodename nor servname", "PermissionError"];
+    let signs = [
+        "peration not permitted",
+        "EPERM",
+        "ould not resolve host",
+        "nodename nor servname",
+        "PermissionError",
+        "ead-only file system",
+        "etwork is unreachable",
+        "emporary failure in name resolution",
+    ];
     signs.iter().any(|s| output.contains(s))
 }
 
