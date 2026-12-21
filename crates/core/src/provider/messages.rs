@@ -261,9 +261,12 @@ async fn read(mut events: ServerSentEvents, thinking: Thinking, on: &mut dyn FnM
 struct Assembly {
     thinking: Thinking,
     blocks: Vec<Value>,
-    /// The input of the tool call being written, as JSON text.
-    input: String,
-    calls: Vec<Call>,
+    /// What the stream says of each block besides the block itself.
+    parts: Vec<Part>,
+    /// The block whose input was shown last.
+    shown: Option<usize>,
+    /// The calls finished so far, with the place of their block.
+    calls: Vec<(usize, Call)>,
     usage: Usage,
     model: String,
     served_by: String,
@@ -278,7 +281,8 @@ impl Assembly {
         Self {
             thinking,
             blocks: Vec::new(),
-            input: String::new(),
+            parts: Vec::new(),
+            shown: None,
             calls: Vec::new(),
             usage: Usage::default(),
             model: String::new(),
@@ -303,13 +307,15 @@ impl Assembly {
                     fields.retain(|_, v| !v.is_null());
                 }
                 if block["type"] == "tool_use" {
-                    self.input.clear();
+                    self.shown = Some(self.blocks.len());
                     on(Delta::Command(String::new()));
                 }
                 self.blocks.push(block);
+                self.parts.push(Part { index: v["index"].as_u64(), input: String::new() });
             }
             "content_block_delta" => {
-                let (delta, Some(block)) = (&v["delta"], self.blocks.last_mut()) else { return };
+                let Some(at) = self.place(v) else { return };
+                let (delta, block) = (&v["delta"], &mut self.blocks[at]);
                 let mut append = |key: &str| {
                     let piece = delta[key].as_str().unwrap_or_default();
                     match &mut block[key] {
@@ -332,15 +338,25 @@ impl Assembly {
                     "signature_delta" => drop(append("signature")),
                     "input_json_delta" => {
                         let piece = delta["partial_json"].as_str().unwrap_or_default();
-                        self.input.push_str(piece);
-                        if !piece.is_empty() {
+                        let input = &mut self.parts[at].input;
+                        input.push_str(piece);
+                        if self.shown != Some(at) && !piece.is_empty() {
+                            // Another call goes on: it is shown again from its beginning.
+                            self.shown = Some(at);
+                            on(Delta::Command(String::new()));
+                            on(Delta::Command(input.clone()));
+                        } else if !piece.is_empty() {
                             on(Delta::Command(piece.into()));
                         }
                     }
                     _ => {}
                 }
             }
-            "content_block_stop" => self.close_call(),
+            "content_block_stop" => {
+                if let Some(at) = self.place(v) {
+                    self.close_call(at);
+                }
+            }
             "message_delta" => {
                 count(&mut self.usage, &v["usage"]);
                 self.stop = v["delta"]["stop_reason"].as_str().unwrap_or_default().to_string();
@@ -353,14 +369,26 @@ impl Assembly {
         }
     }
 
-    fn close_call(&mut self) {
-        let Some(block) = self.blocks.last_mut().filter(|b| b["type"] == "tool_use") else { return };
-        let json = if self.input.is_empty() { "{}" } else { &self.input };
+    /// The block an event is about: the one with its index, as several tool calls can be written at once, or else the
+    /// last one.
+    fn place(&self, v: &Value) -> Option<usize> {
+        let index = v["index"].as_u64();
+        index.and_then(|i| self.parts.iter().rposition(|p| p.index == Some(i))).or(self.blocks.len().checked_sub(1))
+    }
+
+    fn close_call(&mut self, at: usize) {
+        let block = &mut self.blocks[at];
+        if block["type"] != "tool_use" || self.calls.iter().any(|(done, _)| *done == at) {
+            return;
+        }
+        let json = match self.parts[at].input.as_str() {
+            "" => "{}",
+            json => json,
+        };
         let name = block["name"].as_str().unwrap_or_default();
         let input = if name == "bash" { bash::Input::parse(json) } else { Err(format!("there is no tool {name}")) };
         block["input"] = serde_json::from_str(json).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
-        self.calls.push(Call { id: block["id"].as_str().unwrap_or_default().to_string(), input });
-        self.input.clear();
+        self.calls.push((at, Call { id: block["id"].as_str().unwrap_or_default().to_string(), input }));
     }
 
     fn finish(mut self) -> Reply {
@@ -371,10 +399,13 @@ impl Assembly {
             _ => Stop::Done,
         };
         if stop != Stop::Done {
-            for call in &mut self.calls {
+            for (_, call) in &mut self.calls {
                 call.input = Err("not run: the reply ended in the middle of this call".into());
             }
         }
+        // In the order the model wrote them, which need not be the order in which they ended.
+        self.calls.sort_by_key(|(at, _)| *at);
+        let calls = self.calls.into_iter().map(|(_, call)| call).collect();
         // An empty text block is refused, and so is a signed thinking block that was cut off before its signature.
         self.blocks.retain(|b| match b["type"].as_str() {
             Some("text") => b["text"] != "",
@@ -391,7 +422,7 @@ impl Assembly {
         let message = (!self.blocks.is_empty()).then(|| message("assistant", Value::Array(self.blocks)));
         Reply {
             message,
-            calls: self.calls,
+            calls,
             text,
             stop,
             usage: self.usage,
@@ -400,6 +431,14 @@ impl Assembly {
             id: self.id,
         }
     }
+}
+
+/// What the stream says of a block besides the block itself.
+struct Part {
+    /// The number the stream gives the block, which its later events name.
+    index: Option<u64>,
+    /// The input of a tool call so far, as JSON text.
+    input: String,
 }
 
 #[cfg(test)]
@@ -470,6 +509,40 @@ mod tests {
         let m = reply.message.unwrap();
         assert!(m.get().contains(r#""caller":{"type":"direct"}"#) && m.get().contains(r#""signature":"sig""#));
         assert!(!m.get().contains("\"x\""));
+    }
+
+    #[test]
+    fn calls_written_at_once_are_told_apart_by_their_index() {
+        let at = |i: u64, mut event: Value| {
+            event["index"] = i.into();
+            event
+        };
+        let call = |i, id: &str| at(i, start(json!({"type": "tool_use", "id": id, "name": "bash", "input": {}})));
+        let piece = |i, json: &str| at(i, delta(json!({"type": "input_json_delta", "partial_json": json})));
+        let stop = |i| at(i, json!({"type": "content_block_stop"}));
+        let (reply, seen) = assemble(
+            Thinking::Signed,
+            &[
+                at(0, start(json!({"type": "text", "text": ""}))),
+                at(0, delta(json!({"type": "text_delta", "text": "Two."}))),
+                call(1, "a"),
+                piece(1, "{\"command\": \"mkdir x\""),
+                call(2, "b"),
+                piece(2, "{\"command\": \"ls\", \"description\": \"list\"}"),
+                piece(1, ", \"description\": \"make\"}"),
+                stop(2),
+                stop(0),
+                stop(1),
+                stop(1),
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}}),
+            ],
+        );
+        let calls: Vec<_> = reply.calls.iter().map(|c| (&*c.id, c.input.as_ref().unwrap().command.as_str())).collect();
+        assert_eq!(calls, [("a", "mkdir x"), ("b", "ls")]);
+        let m: Value = serde_json::from_str(reply.message.unwrap().get()).unwrap();
+        assert_eq!([1, 2].map(|n| &m["content"][n]["input"]["description"]), ["make", "list"]);
+        let first = "{\"command\": \"mkdir x\", \"description\": \"make\"}";
+        assert_eq!(seen[seen.len() - 2..], [Delta::Command(String::new()), Delta::Command(first.into())]);
     }
 
     #[test]
