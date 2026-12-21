@@ -3,9 +3,13 @@
 //! A script that replaces text it does not find changes nothing and says nothing, and the mistake shows much later.
 //! Here the old lines have to be in the file exactly once. If they are not, the file stays as it is, and the answer
 //! says what is there instead.
+//!
+//! The new text goes to a file beside it, which then takes its place: whoever reads the file meanwhile finds it as it
+//! was or as it is now, never half written. If someone else changed the file in the meantime, nothing is written.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
+use std::path::Path;
 
 const USAGE: &str = "\
 usage: edit FILE <<'EOF'
@@ -31,10 +35,37 @@ pub fn run(args: &[String]) -> Result<String, String> {
     io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
     let text = fs::read_to_string(file).map_err(|e| format!("edit: {file}: {e}"))?;
     let failed = |why: String| format!("edit: {file}: {why}\nNothing was changed.");
-    let (text, places) = parse(&input).and_then(|blocks| apply(text, &blocks)).map_err(failed)?;
-    fs::write(file, text).map_err(|e| format!("edit: {file}: {e}"))?;
+    let (new, places) = parse(&input).and_then(|blocks| apply(text.clone(), &blocks)).map_err(failed)?;
+    write(Path::new(file), &text, &new).map_err(|e| format!("edit: {file}: {e}"))?;
     let places: Vec<String> = places.iter().map(usize::to_string).collect();
     Ok(format!("{file}: changed at line {}", places.join(", ")))
+}
+
+/// Puts `new` in place of `old`, the text that was read, unless the file has changed since.
+fn write(file: &Path, old: &str, new: &str) -> io::Result<()> {
+    let changed = || io::Error::other("it was changed by something else meanwhile. Nothing was changed.");
+    // A link stays a link: what changes is the file it leads to.
+    let file = fs::canonicalize(file)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let beside = file.with_file_name(format!(".{name}.edit-{}", std::process::id()));
+    let written =
+        fs::write(&beside, new).and_then(|()| fs::set_permissions(&beside, fs::metadata(&file)?.permissions()));
+    if fs::read(&file)? != old.as_bytes() {
+        let _ = fs::remove_file(&beside);
+        return Err(changed());
+    }
+    match written.and_then(|()| fs::rename(&beside, &file)) {
+        Ok(()) => Ok(()),
+        // A folder that only the file in it may be written in.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let _ = fs::remove_file(&beside);
+            fs::write(&file, new)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&beside);
+            Err(e)
+        }
+    }
 }
 
 fn parse(input: &str) -> Result<Vec<Block<'_>>, String> {
@@ -176,5 +207,26 @@ mod tests {
         for input in ["", "text", "<<<<<<<\na\n", "<<<<<<<\na\n=======\nb\n", "<<<<<<<\n=======\nb\n>>>>>>>\n"] {
             assert!(edit("a\n", input).is_err(), "{input:?}");
         }
+    }
+
+    #[test]
+    fn the_file_takes_the_new_text_whole_unless_it_changed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("emptiness-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("run.sh"), dir.join("link"));
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&file, &link).unwrap();
+        write(&link, "old\n", "new\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o750);
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink(), "a link stays a link");
+        let error = write(&file, "old\n", "newer\n").unwrap_err();
+        assert!(error.to_string().contains("changed by something else"), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left beside it");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
