@@ -24,6 +24,9 @@ const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside 
 const BY_PATH: &str = "\n[outside the sandbox no program is found by its name in a folder that commands can write in, \
                        such as a virtual environment of the project: name it by its path]";
 
+const BY_PATTERN: &str = "\n[pkill -f and pgrep -f look at whole command lines: a pattern that is written in this command \
+                          also matches the shell that runs it]";
+
 /// How much the person sees of the output of their own command.
 const PERSONS_ROWS: usize = 30;
 
@@ -118,6 +121,10 @@ impl Agent {
                     out.text += &self.why_blocked(&input.command, &out.text);
                 } else if outside && out.text.contains("command not found") {
                     out.text += BY_PATH;
+                }
+                // Elsewhere they leave out the programs that they were started by.
+                if cfg!(target_os = "linux") && out.by_signal() && matches_command_lines(&input.command) {
+                    out.text += BY_PATTERN;
                 }
                 let left = self.remember_job(&input.command, out.session).await;
                 match out.rest {
@@ -355,6 +362,16 @@ fn with_programs(home: &Path, path: &str, command: &str) -> String {
     format!("PATH='{own}':{path}$PATH; {command}")
 }
 
+/// Whether it has a pkill or pgrep that compares whole command lines.
+fn matches_command_lines(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let whole = |option: &&str| *option == "--full" || !option.starts_with("--") && option.contains('f');
+    words.iter().enumerate().any(|(i, word)| {
+        (word.ends_with("pkill") || word.ends_with("pgrep"))
+            && words[i + 1..].iter().take_while(|word| word.starts_with('-')).any(whole)
+    })
+}
+
 /// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
 fn looks_blocked(output: &str) -> bool {
     let signs = [
@@ -373,6 +390,16 @@ fn looks_blocked(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_through_whole_command_lines_is_recognized() {
+        for yes in ["pkill -f a.py; b", "x && pkill -9 -f 'a b'", "kill $(pgrep -f a.py)", "/usr/bin/pkill --full a"] {
+            assert!(matches_command_lines(yes), "{yes}");
+        }
+        for no in ["pkill node", "pkill -TERM node; rm -f log", "grep -f patterns file", "echo pkill"] {
+            assert!(!matches_command_lines(no), "{no}");
+        }
+    }
 
     #[test]
     fn programs_are_found_whatever_the_login_shell_does() {

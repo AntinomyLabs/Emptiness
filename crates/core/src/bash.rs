@@ -92,11 +92,11 @@ pub fn spec() -> Value {
         "name": "bash",
         "description": format!(
             "Run a command with bash -lc in the working directory. Returns stdout and stderr together, and the exit \
-             code. A call returns after {patience} seconds at the latest: a command that takes longer goes on, and you \
-             get what it printed so far and its number. So let a long one print how far it is. Start a server, and \
-             whatever has to go on when you are done, detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left \
-             running is reported with its number. Of an output over {shown} characters the middle is left out, and you \
-             are told where all of it is."
+             code. A call returns after {patience} seconds at the latest: a command that takes longer goes on, and \
+             you get what it printed so far and its number. So run a long one as it is, without a timeout to make it \
+             fit, and let it print how far it is. Start a server, and whatever has to go on when you are done, \
+             detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left running is reported with its number. \
+             Of an output over {shown} characters the middle is left out, and you are told where all of it is."
         ),
         "input_schema": {
             "type": "object",
@@ -165,6 +165,11 @@ impl Output {
 
     pub fn failed(&self) -> bool {
         self.rest.is_none() && (self.timed_out || self.code != Some(0))
+    }
+
+    /// A signal ended it. Where something else had started the shell, such as a sandbox, only the exit code says so.
+    pub fn by_signal(&self) -> bool {
+        self.rest.is_none() && !self.timed_out && self.code.is_none_or(|code| code > 128)
     }
 }
 

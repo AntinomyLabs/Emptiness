@@ -1101,6 +1101,18 @@ async fn deepseek_gets_a_request_of_its_own_and_its_thoughts_back() {
 }
 
 #[tokio::test]
+async fn a_command_that_ended_itself_by_its_own_pattern_hears_why() {
+    let command = "pkill -f no_program_but_this_command; echo went on";
+    let script = move |n, _: &Value| now(vec![if n == 0 { bash("t1", "", command) } else { say("Done.") }]);
+    let mut r = rig("pattern", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let result = &results(&r.sent(1))[0];
+    // Only there does pkill also find the shell that started it.
+    let itself = cfg!(target_os = "linux");
+    assert_eq!((result.contains("the shell that runs it"), result.contains("went on")), (itself, !itself), "{result}");
+}
+
+#[tokio::test]
 async fn the_gateway_gets_the_same_conversation_with_its_own_key() {
     let script =
         |n, _: &Value| now(vec![thought("Hm."), if n == 0 { bash("t1", "", "echo hi") } else { say("Done.") }]);
