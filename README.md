@@ -4,9 +4,13 @@
   <img src=".github/screenshot.svg" alt="Emptiness in a terminal" width="80%" />
 </p>
 
+<p align="center"><a href="https://antinomylabs.com/emptiness">antinomylabs.com/emptiness</a></p>
+
 The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
 
 Written in Rust. Works with Claude and DeepSeek models.
+
+The idea comes from [FreeHand](https://github.com/microsoft/FreeHand) by Microsoft and its [paper](https://arxiv.org/abs/2612.02442): one tool, a short prompt, and a model that looks after its own context. Emptiness implements it anew in Rust. Beyond that, we are working on the engineering around it, such as sandboxing, cost and reliability, and use further research to make the whole system more efficient and to find out what else this approach can do. The project is under active development.
 
 > [!NOTE]
 > Emptiness is experimental. Giving the model nothing but `bash` can save a lot of tokens, but that depends on how capable the model is: a weaker one may need more attempts and end up using more. The sandbox works on macOS, and on Linux with bubblewrap.
@@ -40,6 +44,20 @@ API keys are kept in the macOS Keychain; on other systems, in a file only you ca
 
 The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead. `/model` lists the other models your key can use, except for Claude, which needs a sign-in of its own.
 
+Any other server that speaks the Claude Messages format works too, such as a gateway or one that runs an open model. Name it in the environment:
+
+```shell
+export EMPTINESS_SERVER_URL=http://localhost:8000
+export EMPTINESS_SERVER_MODEL=zai-org/GLM-5.3-Flash
+export EMPTINESS_SERVER_API_KEY=...            # any word, if the server wants none
+export EMPTINESS_SERVER_WINDOW=200000          # the size of its context, in tokens
+export EMPTINESS_SERVER_MAX_TOKENS=32000       # its longest reply, thoughts included
+```
+
+It is then the model Emptiness starts with. The last two may be left out if these numbers fit. Prices are not known there, so the cost stays at $0.00, and images are not sent.
+
+When a safety classifier of Claude declines a request, an older Claude model answers for the rest of the turn, and a line says which one. Some refusals are meant to stand, and end the turn.
+
 ## Usage
 
 ```shell
@@ -58,6 +76,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 | `--network` | Let sandboxed commands use the network |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
 | `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left |
+| `--budget DOLLARS` | With `--print`: end the work when it has cost that much |
 
 Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort`, `/sandbox`, `/workspace` and `/resume` open a list.
 
@@ -114,6 +133,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
+| `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
 | `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of DeepSeek's or the gateway; it has to speak the Claude Messages format |
 
 </details>
@@ -124,7 +144,7 @@ The workspace is the git repository you start in, or the current directory if th
 
 | In `workspace` mode | |
 |---|---|
-| Read files | Allowed, except stored sign-ins |
+| Read files | Allowed, except stored sign-ins and Emptiness's own records |
 | Write in the workspace and temporary folders | Allowed |
 | Write anywhere else | Asks first |
 | Start servers and connect to them on this computer | Allowed |
@@ -146,14 +166,15 @@ Limits are enforced by the system for the command and everything it starts: Seat
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_` or `AI_GATEWAY_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, or the variables a container was started with. `/login` is the safer way.
+- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `AI_GATEWAY_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
-- Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered.
+- A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.
+- Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered, and neither are hooks that `core.hooksPath` keeps among the files of the project, as Husky does.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
 - On this computer, commands reach the servers that commands started, on the ports usual for development, on ports named in the command, and on those the system picks. Ports that other programs use when a command begins, such as a proxy or a database, are closed to it.
 - A server that listens on every address can also be reached by others in your local network, as when you start it yourself.
 - Docker does not work inside the sandbox.
-- On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. What bubblewrap cannot keep a command from making, a new repository or submodule in the workspace or a `commondir` that points git elsewhere, is removed after the command, and the agent is told.
+- On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. What bubblewrap cannot keep a command from making, a new repository or submodule in the workspace or a `commondir` that points git elsewhere, is removed after the command, and the agent is told. A job that is still running could make one later, which stays until the next command.
 
 ## Editing files
 
@@ -169,14 +190,14 @@ Large images are made smaller, to 2000 pixels at most. When there are too many f
 
 ## Context
 
-The conversation is stored in a JSON file that the model can read and edit with `bash`. It decides what to drop, shorten or rewrite; there is no automatic compaction. After every round it is told the context size, the cost and the time.
+The conversation is stored in a JSON file that the model can read and edit with `bash`. It decides what to drop, shorten or rewrite; there is no automatic compaction. After every round it is told the context size and the time, and it is warned when only a fifth of the context is left. What the work costs is shown to you, not to the model.
 
 - An edit makes everything after its first change uncached once. One that can wait goes to `later.json` beside the context, and is used when the cache is gone anyway: after it expired, or with another model.
 - If an edit leaves the file unusable, the previous version is kept and the model is told why.
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`. When the model removes something you said, the interface names it.
 
-Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, note from the harness and request that had to be sent again, and for every round the tokens, the cost and who answered. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox cannot write to it.
+Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, note from the harness and request that had to be sent again, and for every round the tokens, the cost and who answered. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox can neither read nor change it.
 
 What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; the model is told how many rounds it takes until that pays off. Messages that are only added, such as an image, leave the cache as it is, and so does updating Emptiness in the middle of a session.
 
