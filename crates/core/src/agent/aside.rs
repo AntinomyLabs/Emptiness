@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::{Agent, PROMPT};
 use crate::auth::Accounts;
 use crate::provider::{Failure, Model, Request};
+use crate::session::name_of;
 use crate::transcript::{from_person, handed_over, read};
 
 const ASIDE: &str = "[harness] a question on the side. Answer it from what you know, briefly, and run no command: none \
@@ -72,8 +73,9 @@ impl Aside {
         items = handed_over(items);
         items.extend(own);
         items.push(from_person(&format!("{ASIDE}\n\n{question}"), &self.transcript));
-        let request =
-            Request { model: self.model, effort: &self.effort, prompt: &self.prompt, items: &items, ends: &self.ends };
+        let session = self.transcript.parent().map(name_of).unwrap_or_default();
+        let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
+        let request = Request { model, effort, prompt, items: &items, ends, session };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
         let reply = provider.send(&auth, request, &mut |_| {}).await?;

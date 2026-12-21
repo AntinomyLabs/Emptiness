@@ -107,7 +107,11 @@ impl Provider for Vercel {
         Box::pin(async move {
             let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
             let body = deepseek::body(&request, json!({"type": "adaptive"}));
-            let call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
+            let mut call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
+            // Without it, requests of one conversation may go where its cache is not.
+            if !request.session.is_empty() {
+                call = call.header("x-session-affinity", request.session);
+            }
             self.connection.send(call, request.model.thinking, on).await
         })
     }

@@ -320,6 +320,8 @@ pub struct Request<'a> {
     pub items: &'a [Raw],
     /// How many messages each of the last requests had.
     pub ends: &'a [usize],
+    /// The name of the conversation, for a service that keeps its cache where the last request went.
+    pub session: &'a str,
 }
 
 #[cfg(test)]

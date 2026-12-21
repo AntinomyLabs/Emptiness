@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 
 use emptiness_core::transcript::{role, text_of};
-use emptiness_core::{End, bash};
+use emptiness_core::{End, agent, bash};
 
 use crate::ended;
 use crate::format::{dollars, short};
@@ -16,10 +16,14 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     if message.trim().is_empty() {
         return Err("there is no message".into());
     }
-    host.agent.note(
-        "nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work. A command \
-               that is still running when you are done ends with it, unless you started it detached.",
-    );
+    let mut note = "nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work. \
+                    A command that is still running when you are done ends with it, unless you started it detached."
+        .to_string();
+    if let Some(limit) = host.agent.time_limit() {
+        let minutes = agent::minutes(limit);
+        note += &format!(" The run may take {minutes} minutes in all. Then it is ended, as the work stands.");
+    }
+    host.agent.note(&note);
     let end = {
         let turn = std::pin::pin!(host.agent.turn(&message));
         tokio::select! {

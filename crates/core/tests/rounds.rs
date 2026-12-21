@@ -209,6 +209,19 @@ async fn a_lost_connection_and_an_overload_are_retried() {
 }
 
 #[tokio::test]
+async fn the_model_knows_how_long_the_work_may_take() {
+    let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "sleep 1.7") } else { say("Done.") }]);
+    let mut r = rig("limit", Box::new(script));
+    r.agent.limit_time(Duration::from_secs(2));
+    r.agent.turn("go").await.unwrap();
+    let told = r.sent(1)["messages"].to_string();
+    assert!(told.contains(" of 0 min"), "{told}");
+    assert!(told.contains("0 of 0 minutes are left"), "a fifth of the time is left: {told}");
+    let shown = [900, 100, 2].map(|s| emptiness_core::agent::minutes(Duration::from_secs(s)));
+    assert_eq!(shown, ["15", "1.7", "0"]);
+}
+
+#[tokio::test]
 async fn the_journal_has_everything_the_model_was_told() {
     let script = |n, _: &Value| now(vec![if n == 0 { bash("t1", "", "echo hi") } else { say("Done.") }]);
     let mut r = rig("told", Box::new(script));
@@ -742,6 +755,8 @@ async fn the_gateway_gets_the_same_conversation_with_its_own_key() {
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
     assert!(head.starts_with("post /v1/messages ") && head.contains("v-key") && !head.contains("d-key"), "{head}");
+    let session = format!("x-session-affinity: {}", r.agent.session.name());
+    assert!(head.contains(&session), "it keeps the conversation where its cache is: {head}");
     let last = r.sent(1);
     assert_eq!(
         (&last["model"], &last["thinking"]["type"]),

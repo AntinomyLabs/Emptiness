@@ -57,6 +57,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
 | `--network` | Let sandboxed commands use the network |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
+| `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left |
 
 Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort`, `/sandbox`, `/workspace` and `/resume` open a list.
 

@@ -26,6 +26,8 @@ usage: emptiness [options] [message]
                         can, and nothing is asked
       --network         open the network to sandboxed commands
       --add-dir DIR     another folder that commands may write in; can be repeated
+      --time-limit TIME how long the work may take, such as 15m or 900s: the
+                        model is told, and hears it when little is left
   -h, --help
   -V, --version
 
@@ -48,6 +50,7 @@ pub struct Options {
     pub sandbox: Mode,
     pub network: bool,
     pub folders: Vec<PathBuf>,
+    pub time_limit: Option<Duration>,
 }
 
 /// Reads the command line. `None` when it only asked for a text that is printed already.
@@ -56,6 +59,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
     let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
     let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
+    let mut time_limit = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -79,6 +83,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
             "--yolo" => sandbox = Some("yolo".into()),
             "--network" => network = true,
             "--add-dir" => folders.push(value("--add-dir")?.into()),
+            "--time-limit" => time_limit = Some(duration(&value("--time-limit")?)?),
             "--" => message.extend(args.by_ref()),
             a if a.starts_with('-') && a.len() > 1 => return Err(format!("unknown option {a}; see emptiness --help")),
             _ => message.push(arg),
@@ -113,7 +118,26 @@ pub async fn parse() -> Result<Option<Options>, String> {
         sandbox: pick_mode(sandbox.as_deref())?,
         network,
         folders,
+        time_limit,
     }))
+}
+
+/// Such as 90s, 15m or 2h. A number alone is seconds.
+fn duration(text: &str) -> Result<Duration, String> {
+    let (number, unit) = text.split_at(text.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(text.len()));
+    let seconds = match unit {
+        "" | "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        _ => f64::NAN,
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .map(|n| n * seconds)
+        .filter(|s| s.is_finite() && *s >= 1.0)
+        .map(Duration::from_secs_f64)
+        .ok_or(format!("--time-limit takes a time such as 15m or 900s, not {text}"))
 }
 
 /// When the prompt cache is refreshed during a long command. It lives for five minutes.
@@ -165,4 +189,16 @@ pub async fn pick_model(name: &str, accounts: &Accounts) -> Result<Model, String
 pub fn pick_effort(level: &str, known: &[&str]) -> Result<String, String> {
     let level = level.trim().to_lowercase();
     if known.contains(&level.as_str()) { Ok(level) } else { Err(format!("effort is one of: {}", known.join(", "))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_limit_is_read_in_several_units() {
+        let read = |text| duration(text).map(|d| d.as_secs());
+        assert_eq!((read("900"), read("90s"), read("15m"), read("2h")), (Ok(900), Ok(90), Ok(900), Ok(7200)));
+        assert!(read("15 minutes").is_err() && read("0s").is_err() && read("m").is_err());
+    }
 }

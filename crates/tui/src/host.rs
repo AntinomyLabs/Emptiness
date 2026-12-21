@@ -51,6 +51,9 @@ impl Host {
         let agent = Agent::new(accounts.clone(), session, options.model, &options.effort, sandbox, sender.clone());
         let mut agent = agent.map_err(|e| e.to_string())?;
         agent.refresh_after = options.keep_cache;
+        if let Some(limit) = options.time_limit {
+            agent.limit_time(limit);
+        }
         let person = Person::at(asks);
         if !options.print {
             agent.person = person.clone();

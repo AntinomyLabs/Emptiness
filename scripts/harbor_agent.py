@@ -21,10 +21,14 @@ from pathlib import Path
 
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent, CliFlag, with_prompt_template
+from harbor.models.task.task import Task
+from harbor.models.trial.config import TrialConfig
 from harbor.models.trajectories import Trajectory
 
 PROGRAMS = Path(__file__).resolve().parent.parent / "target" / "linux"
 LONGEST_TEXT = 20_000
+# What the start of the program takes of the agent's time.
+START = 10
 SERVERS = {"AI_GATEWAY": "Vercel AI Gateway", "DEEPSEEK": "DeepSeek", "ANTHROPIC": "Anthropic"}
 
 
@@ -61,7 +65,24 @@ class Emptiness(BaseInstalledAgent):
 
     def arguments(self):
         # The container is the sandbox.
-        return f"-p --yolo --model {shlex.quote(self.model_name)} {self.build_cli_flags()}"
+        arguments = f"-p --yolo --model {shlex.quote(self.model_name)} {self.build_cli_flags()}"
+        if limit := self.time_limit():
+            arguments += f" --time-limit {int(limit) - START}s"
+        return arguments
+
+    def time_limit(self):
+        """The seconds that Harbor gives the agent for this task, worked out as Harbor does it, if they can be known."""
+        try:
+            trial = TrialConfig.model_validate_json((self.logs_dir.parent / "config.json").read_text())
+            task = Task(trial.task.get_local_path())
+        except (OSError, ValueError):
+            return None
+        seconds = trial.agent.override_timeout_sec or task.config.agent.timeout_sec
+        multiplier = trial.agent_timeout_multiplier
+        if seconds is None:
+            return None
+        multiplier = trial.timeout_multiplier if multiplier is None else multiplier
+        return min(seconds, trial.agent.max_timeout_sec or seconds) * multiplier
 
     def sign_in(self):
         """The key and the server of the model's provider, and of no other."""

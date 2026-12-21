@@ -69,6 +69,7 @@ impl Agent {
             prompt: &self.meta.told.prompt,
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
+            session: self.session.name(),
         };
         let provider = self.accounts.provider(&self.model);
         let outcome = match self.accounts.auth(&*provider).await {

@@ -24,6 +24,10 @@ pub struct Session {
     pub cwd: PathBuf,
 }
 
+pub fn name_of(dir: &Path) -> &str {
+    dir.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+}
+
 /// The counters that outlive the process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,6 +96,11 @@ pub fn home() -> PathBuf {
 }
 
 impl Session {
+    /// The name of its folder, which no other session has.
+    pub fn name(&self) -> &str {
+        name_of(&self.dir)
+    }
+
     pub fn create(home: &Path, cwd: &Path) -> io::Result<Self> {
         // What commands print ends up here, secrets included.
         fs::DirBuilder::new().recursive(true).mode(0o700).create(home)?;

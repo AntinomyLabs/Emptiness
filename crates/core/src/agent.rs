@@ -120,6 +120,10 @@ pub struct Agent {
     pub retry_after: Duration,
     /// How long a call waits for a command before it returns, and the command goes on.
     pub patience: Duration,
+    /// When the time began that the work may take, and how long that is.
+    time: Option<(Instant, Duration)>,
+    /// The model was told that little of it is left.
+    warned: bool,
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
@@ -145,6 +149,12 @@ pub struct Agent {
     events: UnboundedSender<Event>,
     /// Two programs with the same context would take each other's messages for edits.
     _lock: File,
+}
+
+/// Such as 15, or 1.7 where that is nearer.
+pub fn minutes(time: Duration) -> String {
+    let minutes = time.as_secs_f64() / 60.0;
+    if (minutes - minutes.round()).abs() < 0.05 { format!("{minutes:.0}") } else { format!("{minutes:.1}") }
 }
 
 impl Agent {
@@ -175,6 +185,8 @@ impl Agent {
             refresh_after: Some(REFRESH_AFTER),
             retry_after: Duration::from_secs(1),
             patience: bash::PATIENCE,
+            time: None,
+            warned: false,
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
@@ -336,6 +348,7 @@ impl Agent {
             }
             let seconds = before + started.elapsed().as_secs_f64();
             self.meta.told.notes.push(self.status(seconds));
+            self.note_time();
             self.flush_notes();
             self.transcript.save()?;
             self.session.save(&self.meta)?;
@@ -393,11 +406,38 @@ impl Agent {
         }
     }
 
+    /// From now on the work may take this long, as when something else ends it then.
+    pub fn limit_time(&mut self, limit: Duration) {
+        (self.time, self.warned) = (Some((Instant::now(), limit)), false);
+    }
+
+    pub fn time_limit(&self) -> Option<Duration> {
+        self.time.map(|(_, limit)| limit)
+    }
+
+    /// Once a fifth of the time is left, the model hears it, so that the work is not cut off half done.
+    fn note_time(&mut self) {
+        let Some((begun, limit)) = self.time else { return };
+        let left = limit.saturating_sub(begun.elapsed());
+        if !self.warned && left <= limit / 5 {
+            self.warned = true;
+            let (left, all) = (minutes(left), minutes(limit));
+            self.note(&format!(
+                "{left} of {all} minutes are left: make sure that what you have works and is where it belongs, then \
+                 reply."
+            ));
+        }
+    }
+
     /// What the model is told about its own use of context, money and time.
     fn status(&self, seconds: f64) -> String {
         let m = &self.meta;
+        let time = match self.time {
+            Some((begun, limit)) => format!("{:.1} of {} min", begun.elapsed().as_secs_f64() / 60.0, minutes(limit)),
+            None => format!("{:.1} min", seconds / 60.0),
+        };
         format!(
-            "[harness] round {} | context {} / {} tokens | in {} (cached {}) out {} | ${:.2} | {:.1} min",
+            "[harness] round {} | context {} / {} tokens | in {} (cached {}) out {} | ${:.2} | {time}",
             m.round,
             grouped(m.told.context),
             grouped(self.model.window),
@@ -405,7 +445,6 @@ impl Agent {
             grouped(m.usage.cache_read),
             grouped(m.usage.output),
             m.cost,
-            seconds / 60.0
         )
     }
 
@@ -534,6 +573,7 @@ impl Agent {
             prompt: &self.meta.told.prompt,
             items: self.transcript.items(),
             ends: &self.ends,
+            session: self.session.name(),
         };
         let reply = async {
             let provider = self.accounts.provider(&self.model);
