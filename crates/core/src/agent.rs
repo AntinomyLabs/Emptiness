@@ -151,6 +151,19 @@ pub struct Agent {
     _lock: File,
 }
 
+/// What changed in the instructions, or all of them where that is shorter.
+fn newer_instructions(old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::from_lines(old, new).unified_diff().context_radius(0).to_string();
+    if diff.len() < new.len() {
+        format!(
+            "[harness] this program is newer now. Its instructions differ from those you had so far as this diff \
+             shows, with the line numbers of those:\n{diff}"
+        )
+    } else {
+        format!("[harness] this program is newer now. In place of what it said at the beginning:\n{new}")
+    }
+}
+
 /// Such as 15, or 1.7 where that is nearer.
 pub fn minutes(time: Duration) -> String {
     let minutes = time.as_secs_f64() / 60.0;
@@ -362,8 +375,7 @@ impl Agent {
     /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
     fn note_instructions(&mut self) {
         if self.meta.told.instructions != PROMPT {
-            let note =
-                format!("[harness] this program is newer now. In place of what it said at the beginning:\n{PROMPT}");
+            let note = newer_instructions(&self.meta.told.instructions, PROMPT);
             self.meta.told.notes.push(note);
             self.meta.told.instructions = PROMPT.into();
         }
@@ -656,4 +668,21 @@ pub fn grouped(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_program_says_only_what_changed_in_its_instructions() {
+        let old = PROMPT.replacen("Every round", "Each round", 1);
+        let note = newer_instructions(&old, PROMPT);
+        assert!(note.len() < PROMPT.len() / 2, "{note}");
+        assert!(note.contains("\n-Each round") && note.contains("\n+Every round"), "{note}");
+        assert!(
+            newer_instructions("Old words.", PROMPT).ends_with(PROMPT),
+            "a diff as long as all of it is not shorter"
+        );
+    }
 }
