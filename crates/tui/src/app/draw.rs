@@ -105,7 +105,7 @@ impl<W: Write> App<W> {
     fn top(&self, room: usize) -> Vec<Line> {
         let mut lines = match &self.opening {
             Some(opening) => self.opening_lines(opening),
-            None => self.activity(),
+            None => self.activity(room),
         };
         if let Some((stream, _)) = &self.stream {
             // The end of the text stays in sight.
@@ -234,9 +234,10 @@ impl<W: Write> App<W> {
     }
 
     /// The question, or the work under way and the messages that wait for it.
-    fn activity(&self) -> Vec<Line> {
+    fn activity(&self, room: usize) -> Vec<Line> {
         if let Some(asked) = &self.question {
-            return asked.lines(self.width, if self.work.is_some() { "esc stop" } else { "esc cancel" });
+            let esc = if self.work.is_some() { "esc stop" } else { "esc cancel" };
+            return asked.lines(self.width, room, esc);
         }
         let mut lines = Vec::new();
         let asked = self

@@ -474,6 +474,30 @@ fn question(command: Option<&str>, choices: &[(char, &str)]) -> (Question, tokio
     (Question { title, text, command: command.map(str::to_string), choices, answer }, answered)
 }
 
+/// Whoever answers sees what is asked and why, however long the command is and whatever else is on the screen.
+#[test]
+fn the_title_stands_beside_the_choices_when_the_command_fills_the_screen() {
+    for (rows, draft) in [(24, ""), (24, "a\nmessage\nof\nfour lines"), (12, "")] {
+        for lines in 1..40 {
+            let mut r = rig("ask-long", rows, 60);
+            r.app.begin_turn("go");
+            r.app.input.paste(draft);
+            let command = (1..=lines).map(|n| format!("echo {n}")).collect::<Vec<_>>().join("\n");
+            let (q, _answer) = question(Some(&command), &[('y', "allow once"), ('a', "always"), ('n', "no")]);
+            r.app.ask(q);
+            let shown = r.shown();
+            let all = format!("{rows} rows, {lines} lines:\n{}", shown.join("\n"));
+            let row = |part: &str| shown.iter().position(|l| l.contains(part));
+            let (title, why, choice) = (row("■ NEEDS THE NETWORK"), row("To fetch a package."), row("(Y) allow once"));
+            assert!(title.is_some() && title < why && why < choice && row("(N) no").is_some(), "{all}");
+            // Once is enough, as long as all of it is in sight. A low window has no room for the hint.
+            assert!(row("Scroll up").is_none() || row("$ echo 1").is_none(), "{all}");
+            assert!(row("Scroll up").is_some() || row("$ echo 1").is_some() || rows == 12, "{all}");
+            assert_eq!(shown.iter().filter(|l| l.contains("■ NEEDS")).count(), 1, "{all}");
+        }
+    }
+}
+
 #[test]
 fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     let mut r = rig("ask", 24, 40);

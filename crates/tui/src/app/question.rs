@@ -15,9 +15,13 @@ use crate::menu::{Item, Menu};
 /// How long the keys must have been quiet before one of them answers a question. Someone who is typing when the
 /// question comes up must not agree to it by accident.
 pub(super) const TYPING_GUARD: Duration = Duration::from_millis(600);
+/// How much of the title and the reason is shown again above the choices.
+const SHOWN_AGAIN: usize = 5;
 
 pub(super) struct OpenQuestion {
     question: Question,
+    /// How many rows it took to print it.
+    rows: usize,
     menu: Menu,
     pub(super) last_key: Instant,
     /// The arrow keys were used, so whoever presses enter next means it.
@@ -50,15 +54,24 @@ impl OpenQuestion {
         (line.cut(width), INDENT + typed)
     }
 
-    /// The choices and how to make one. `esc` says what that key does.
-    pub(super) fn lines(&self, width: usize, esc: &str) -> Vec<Line> {
+    /// The choices and how to make one, in `room` rows at most. `esc` says what that key does. After a command so long
+    /// that the title has left the screen, the title comes again: nobody should agree without seeing to what.
+    pub(super) fn lines(&self, width: usize, room: usize, esc: &str) -> Vec<Line> {
         let mut lines = vec![Line::new()];
         if self.is_secret() {
             lines.push(indent().with(esc, Ink::Dim));
-        } else {
-            lines.extend(self.menu.lines(width));
-            lines.push(help("enter choose", esc).cut(width));
+            return lines;
         }
+        let mut choices = self.menu.lines(width);
+        choices.push(help("enter choose", esc).cut(width));
+        if self.question.command.is_some() && self.rows + choices.len() > room {
+            let mut again = heading(&self.question, width);
+            again.truncate(SHOWN_AGAIN);
+            again.extend(indented("Scroll up to read the whole command.", Ink::Dim, width));
+            again.truncate(room.saturating_sub(choices.len() + 1));
+            lines.append(&mut again);
+        }
+        lines.append(&mut choices);
         lines
     }
 
@@ -71,25 +84,26 @@ impl OpenQuestion {
 impl<W: Write> App<W> {
     /// Puts a question. What it is about is printed whole, above the keys that answer it.
     pub fn ask(&mut self, question: Question) {
-        // A command is only asked about when it wants more than the sandbox gives.
-        let ink = if question.command.is_some() { Ink::Caution } else { Ink::Full };
-        let bold = Style { ink, bold: true, ..Style::default() };
-        let mut lines = vec![Line::of(format!("■ {}", question.title.to_uppercase()), bold)];
-        for line in visible(&question.text).lines() {
-            lines.extend(indented(line, Ink::Mute, self.width));
-        }
+        let mut lines = heading(&question, self.width);
         if let Some(command) = &question.command {
             let (first, rest) = (Line::of("  $ ", Ink::Dim), Line::of("    ", Ink::Dim));
             for (i, line) in visible(command).lines().enumerate() {
                 lines.extend(Line::of(line, Ink::Full).wrap(self.width, if i == 0 { &first } else { &rest }, &rest));
             }
         }
+        let rows = lines.len();
         self.print(lines);
         self.notify("Emptiness has a question");
         let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
         let menu = Menu::new(items.collect());
-        self.question =
-            Some(OpenQuestion { question, menu, last_key: Instant::now(), navigated: false, typed: String::new() });
+        self.question = Some(OpenQuestion {
+            question,
+            rows,
+            menu,
+            last_key: Instant::now(),
+            navigated: false,
+            typed: String::new(),
+        });
     }
 
     /// A key while a question is open.
@@ -131,6 +145,18 @@ impl<W: Write> App<W> {
         self.put([indent().with(choice(chosen), Ink::Mute).cut(self.width)]);
         let _ = asked.question.answer.send(chosen.0.to_string());
     }
+}
+
+/// What is asked, and why.
+fn heading(question: &Question, width: usize) -> Vec<Line> {
+    // A command is only asked about when it wants more than the sandbox gives.
+    let ink = if question.command.is_some() { Ink::Caution } else { Ink::Full };
+    let bold = Style { ink, bold: true, ..Style::default() };
+    let mut lines = vec![Line::of(format!("■ {}", question.title.to_uppercase()), bold)];
+    for line in visible(&question.text).lines() {
+        lines.extend(indented(line, Ink::Mute, width));
+    }
+    lines
 }
 
 fn choice((key, label): &(char, String)) -> String {
