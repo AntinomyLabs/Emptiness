@@ -4,7 +4,7 @@
   <img src=".github/screenshot.svg" alt="Emptiness in a terminal" width="80%" />
 </p>
 
-<p align="center"><a href="https://antinomylabs.com/emptiness">antinomylabs.com/emptiness</a> · <a href="https://antinomylabs.com/research/emptiness-technical-report">Read the report</a></p>
+<p align="center"><a href="https://antinomylabs.com/emptiness">antinomylabs.com/emptiness</a> · <a href="https://antinomylabs.com/research/emptiness-technical-report">Read the report</a> · <a href="https://github.com/AntinomyLabs/Emptiness-Benchmarks">Benchmark data</a></p>
 
 The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
 
