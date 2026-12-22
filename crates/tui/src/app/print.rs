@@ -156,6 +156,7 @@ impl<W: Write> App<W> {
         let (before, after) = (edit.tokens_before as f64, edit.tokens_after as f64);
         let verb = match (by_person, after <= before) {
             (true, _) => "EDITED BY YOU",
+            _ if edit.forced => "SHORTENED",
             (_, true) => "EMPTIED",
             _ => "REWRITTEN",
         };

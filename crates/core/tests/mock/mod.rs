@@ -16,6 +16,8 @@ pub enum Answer {
     Reply(Vec<Value>, Duration),
     /// Content blocks, and how the reply ends in the place of what they would mean.
     Ends(Vec<Value>, Value),
+    /// Content blocks, after a context of so many tokens.
+    Counted(Vec<Value>, u64),
     Error(u16, &'static str),
     /// Drops the connection without an answer.
     Away,
@@ -193,8 +195,11 @@ fn refreshed(mut s: TcpStream, mut usage: Value, answer: Option<(u16, u64)>) -> 
     write!(s, "{head}\r\nconnection: close\r\n\r\n{body}")
 }
 
-fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> {
-    let ended = |stop: &str| Some(json!({"stop_reason": stop}));
+fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<()> {
+    let whole = |blocks: &[Value]| {
+        let calls = blocks.iter().any(|b| b["type"] == "tool_use");
+        Some(json!({"stop_reason": if calls { "tool_use" } else { "end_turn" }}))
+    };
     let (blocks, pause, end) = match answer {
         Answer::Error(status, text) => {
             let kind = if status == 400 { "invalid_request_error" } else { "overloaded_error" };
@@ -206,8 +211,13 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
             );
         }
         Answer::Reply(blocks, pause) => {
-            let calls = blocks.iter().any(|b| b["type"] == "tool_use");
-            (blocks, pause, ended(if calls { "tool_use" } else { "end_turn" }))
+            let end = whole(&blocks);
+            (blocks, pause, end)
+        }
+        Answer::Counted(blocks, tokens) => {
+            usage = json!({"input_tokens": tokens});
+            let end = whole(&blocks);
+            (blocks, Duration::ZERO, end)
         }
         Answer::Ends(blocks, stop) => (blocks, Duration::ZERO, Some(stop)),
         Answer::Away => return Ok(()),
@@ -237,7 +247,7 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
 /// are fields of the response.
 fn respond(mut s: TcpStream, answer: Answer) -> std::io::Result<()> {
     let (blocks, end) = match answer {
-        Answer::Reply(blocks, _) => (blocks, json!({"status": "completed"})),
+        Answer::Reply(blocks, _) | Answer::Counted(blocks, _) => (blocks, json!({"status": "completed"})),
         Answer::Ends(blocks, end) => (blocks, end),
         Answer::Error(status, body) => {
             let head =

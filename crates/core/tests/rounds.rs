@@ -350,21 +350,105 @@ async fn replies_that_are_cut_off_come_to_an_end() {
 }
 
 #[tokio::test]
-async fn the_model_hears_that_its_context_is_nearly_full() {
+async fn a_context_that_grows_is_asked_about_and_then_shortened() {
     let script = |n: usize, _: &Value| match n {
-        0..=5 => now(vec![bash(&format!("t{n}"), "", "seq 1 500")]),
+        0..=19 => now(vec![think("Hm."), bash(&format!("t{n}"), "", &format!("echo round {n}; seq 1 500"))]),
         _ => now(vec![say("Done.")]),
     };
     let mut r = rig("room", Box::new(script));
     r.agent.turn("go").await.unwrap();
-    assert!(!r.sent(6)["messages"].to_string().contains("of your context are left"));
+    let told = r.sent(20)["messages"].to_string();
+    assert!(told.contains("[harness] context ") && !told.contains("still useful?") && !told.contains("1,000,000"));
+    assert!(!r.seen().iter().any(|e| matches!(e, Event::Edited { .. })));
 
     let mut r = rig("little-room", Box::new(script));
-    r.agent.model.window = 6000;
-    r.agent.turn("go").await.unwrap();
-    let told = r.sent(6)["messages"].to_string();
-    let times = told.matches("tokens of your context are left").count();
-    assert!((1..=3).contains(&times), "not after every round: {times}");
+    r.agent.context_limit = Some(12_000);
+    assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
+    let edits: Vec<_> = r
+        .seen()
+        .into_iter()
+        .filter_map(|e| if let Event::Edited { edit, .. } = e { Some(edit) } else { None })
+        .collect();
+    assert!((1..=2).contains(&edits.len()), "not after every round: {}", edits.len());
+    let first = &edits[0];
+    assert!(first.forced && first.tokens_before >= 12_000 && first.tokens_after <= 6_000, "{first:?}");
+    let requests: Vec<String> = (0..=20).map(|n| r.sent(n)["messages"].to_string()).collect();
+    let shortened = requests.iter().position(|r| r.contains("your context had grown too large")).unwrap();
+    assert_eq!(requests[shortened - 1].matches("still useful?").count(), 2, "at a half and at three quarters");
+
+    // What was said and done is there still, and the old outputs are where it says.
+    let sent = &requests[shortened];
+    assert!(sent.contains("a wish") && (0..shortened).all(|n| sent.contains(&format!("echo round {n}; seq 1 500"))));
+    assert!(sent.contains(&format!("round {}\\n1\\n2\\n", shortened - 1)) && !sent.contains("round 0\\n1\\n2\\n"));
+    let place = sent.split("the output was taken out, ").nth(1).unwrap().split(": ").nth(1).unwrap();
+    let (file, end) = place.split_once("\\n").unwrap();
+    assert!(std::fs::read_to_string(file).unwrap().starts_with("round 0\n1\n2\n") && end.starts_with("[exit 0, "));
+}
+
+/// Many small steps leave little that could be found again. Then old commands go, shortly before the window is full.
+#[tokio::test]
+async fn before_the_window_is_full_only_what_was_said_is_left_of_old_rounds() {
+    let script = |n: usize, _: &Value| {
+        let small = bash(&format!("t{n}"), "", &format!("echo small {n}; seq 1 110"));
+        match n {
+            59 => now(vec![say("Done.")]),
+            n if n % 10 == 0 => now(vec![say(&format!("Step {n}.")), small]),
+            _ => now(vec![small]),
+        }
+    };
+    let mut r = rig("last-room", Box::new(script));
+    r.agent.model.window = 10_000;
+    assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
+    let sizes: Vec<_> = r
+        .seen()
+        .into_iter()
+        .filter_map(|e| {
+            if let Event::Edited { edit, .. } = e { Some((edit.tokens_before, edit.tokens_after)) } else { None }
+        })
+        .collect();
+    assert!(sizes.iter().any(|(before, after)| *before >= 9_000 && *after <= 2_560), "{sizes:?}");
+    assert!(sizes.len() <= 4, "it is not shortened in every round: {sizes:?}");
+    let last = r.sent(59)["messages"].to_string();
+    assert!(last.contains("a wish") && last.contains("Step 0.") && last.contains("Step 50."), "{last}");
+    assert!(!last.contains("echo small 3;") && last.contains("echo small 58;"), "{last}");
+    assert!(
+        last.contains(
+            "so old commands and their outputs, which are still in $EMPTINESS_SESSION/outputs, were taken out"
+        ),
+        "{last}"
+    );
+}
+
+#[tokio::test]
+async fn the_limits_follow_the_window() {
+    for (window, asked) in [(1_000_000, 256_000), (1_050_000, 256_000), (200_000, 51_200)] {
+        for (context, expected) in [(asked - 1_000, 0), (asked, 1)] {
+            let script = move |n: usize, _: &Value| match n {
+                0 => Answer::Counted(vec![bash("t", "", "true")], context),
+                _ => now(vec![say("Done.")]),
+            };
+            let mut r = rig(&format!("limits-{window}-{context}"), Box::new(script));
+            r.agent.model.window = window;
+            r.agent.turn("go").await.unwrap();
+            let asked = r.sent(1)["messages"].to_string().matches("still useful?").count();
+            assert_eq!(asked, expected, "{context} of {window}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_context_that_the_service_finds_too_large_is_shortened() {
+    let script = |n: usize, _: &Value| match n {
+        0..=5 => now(vec![bash(&format!("t{n}"), "", "seq 1 500")]),
+        6 | 8 | 9 => Answer::Error(400, "prompt is too long: 1000001 tokens > 1000000 maximum"),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("too-large", Box::new(script));
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    assert!(r.sent(7)["messages"].to_string().len() < r.sent(6)["messages"].to_string().len() / 2);
+    // If that does not help, the person hears it.
+    let end = r.agent.turn("on").await.unwrap();
+    assert!(matches!(&end, End::Stopped(why) if why.contains("context is full")), "{end:?}");
 }
 
 #[tokio::test]
@@ -1153,7 +1237,7 @@ async fn a_server_of_ones_own_gets_what_it_was_said_to_take() {
     let last = r.sent(1);
     assert_eq!((&last["model"], &last["max_tokens"]), (&"zai-org/GLM-5.3-Flash".into(), &5000.into()));
     assert_eq!(last["output_config"]["effort"], "low");
-    assert!(last["messages"].to_string().contains("/ 100,000 tokens"));
+    assert_eq!(r.agent.meter().window, 100_000);
 }
 
 /// What the model says between commands, as OpenAI marks it.
@@ -1246,8 +1330,10 @@ async fn openai_says_what_waiting_does_not_help() {
         2 => broken("server_error", "Try again."),
         3 => Answer::Ends(vec![think("Long."), bash("call_1", "", "touch never")], cut.clone()),
         4 => now(vec![say("Short.")]),
-        5 => broken("context_length_exceeded", "Your input exceeds the context window of this model."),
-        6 => broken("cyber_policy", "This looks dangerous."),
+        // Once more without its old thoughts, which does not help here.
+        5 | 6 => broken("context_length_exceeded", "Your input exceeds the context window of this model."),
+        // And once more with them: the shorter context was not accepted yet.
+        7 | 8 => broken("cyber_policy", "This looks dangerous."),
         _ => Answer::Ends(vec![say("Well")], filtered.clone()),
     };
     let mut r = rig("openai-errors", Box::new(script));
@@ -1264,9 +1350,9 @@ async fn openai_says_what_waiting_does_not_help() {
     assert!(ends[2].contains("context is full"), "{}", ends[2]);
     assert_eq!(ends[3], "HTTP 400: This looks dangerous.");
     assert!(ends[4].contains("content_filter"), "{}", ends[4]);
-    assert_eq!(r.mock.requests.lock().unwrap().len(), 8, "only a trouble of the service is tried again");
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 10, "only a trouble of the service is tried again");
     assert_eq!(r.sent(1)["reasoning"]["summary"], "auto");
-    assert!((2..8).all(|n| r.sent(n)["reasoning"].get("summary").is_none()), "and it is not asked for again");
+    assert!((2..10).all(|n| r.sent(n)["reasoning"].get("summary").is_none()), "and it is not asked for again");
     assert!(!r.dir.join("never").exists());
     let after_cut = r.sent(4)["input"].to_string();
     assert!(after_cut.contains("not run: the reply ended in the middle of this call"));
@@ -1808,7 +1894,7 @@ async fn without_consent_nothing_is_searched() {
 /// In a benchmark the answer could be on the web.
 #[tokio::test]
 async fn who_works_alone_searches_only_if_that_was_said() {
-    for (name, search, expected) in [("alone", Search::Ask, 0), ("alone-on", Search::On, 1)] {
+    for (name, search, expected) in [("search-off", Search::Ask, 0), ("search-on", Search::On, 1)] {
         let (mut r, asked) = with_search(name, &["search 'is it so?'"]);
         (r.agent.sandbox.mode, r.agent.sandbox.search) = (Mode::Yolo, search);
         r.agent.work_alone();

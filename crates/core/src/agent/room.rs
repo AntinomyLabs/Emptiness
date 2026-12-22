@@ -1,0 +1,79 @@
+//! How large the context may get. The model hears it in time and decides itself what it still needs. If it goes on all
+//! the same, old outputs are taken out for it, and shortly before the window is full old commands altogether, so that
+//! the work does not end there.
+
+use std::io;
+
+use super::{Agent, By, grouped};
+use crate::journal::Record;
+
+/// In tokens, for a window of a million. Twice as much would fit, but by then a context is mostly what was needed once,
+/// and all of it is paid for in every round. The model is asked at half of this, before OpenAI takes twice as much for
+/// each token, which begins at 272,000.
+const LIMIT: u64 = 512_000;
+const LARGE_WINDOW: u64 = 1_000_000;
+
+impl Agent {
+    /// From here on old outputs go. In a smaller window it is as much of it as in a large one.
+    fn limit(&self) -> u64 {
+        let usual = LIMIT * self.model.window.min(LARGE_WINDOW) / LARGE_WINDOW;
+        self.context_limit.unwrap_or(usual).min(self.last_limit()).max(1)
+    }
+
+    /// From here on old commands go too. The rest of the window is for the reply and for what comes before the next look.
+    fn last_limit(&self) -> u64 {
+        self.model.window / 10 * 9
+    }
+
+    /// Asks the model whether all of its context is still useful, once it is half as large as it may get, and again
+    /// whenever it has grown by a quarter of that.
+    pub(super) fn note_size(&mut self) {
+        let (context, limit) = (self.meta.told.context, self.limit());
+        self.asked_at = self.asked_at.min(context);
+        if context < limit / 2 {
+            (self.asked_at, self.full_at) = (0, 0);
+        } else if self.asked_at == 0 || context >= self.asked_at + limit / 4 {
+            self.asked_at = context;
+            self.note(&format!(
+                "your context has grown to {} tokens. Is all of it still useful? When this step of the work is done, \
+                 shorten transcript.json by one large edit to what you will still need. At {} tokens old outputs, long \
+                 commands and thoughts are taken out by rule.",
+                grouped(context),
+                grouped(limit)
+            ));
+        }
+    }
+
+    /// Shortens the context once it is as large as it may get. If little could go, not again before it has grown.
+    pub(super) fn make_room(&mut self) -> io::Result<()> {
+        let context = self.meta.told.context;
+        if context >= self.limit().max(self.full_at) {
+            self.shorten(context >= self.last_limit())?;
+        }
+        Ok(())
+    }
+
+    /// Takes what can be found again out of the context, and with `rounds` old commands altogether if that is too
+    /// little. Says whether there was anything.
+    pub(super) fn shorten(&mut self, rounds: bool) -> io::Result<bool> {
+        let (context, limit) = (self.meta.told.context.max(1), self.limit());
+        let records = self.journal.read();
+        // The same command may have run before: how it ended and how long it took tell which one it was.
+        let file = |command: &str, seen: &str| {
+            records.iter().rev().find_map(|record| match record {
+                Record::Command(ran) if ran.command == command => {
+                    let end = format!("[{}, {:.1}s]", ran.result, ran.seconds);
+                    ran.output.clone().filter(|_| seen.contains(&end))
+                }
+                _ => None,
+            })
+        };
+        let gone = self.transcript.shorten((limit as f64 / context as f64).min(1.0), rounds, file)?;
+        if let Some(gone) = gone {
+            self.adopt_edit(By::Harness(gone))?;
+        }
+        let next = self.meta.told.context + limit / 4;
+        self.full_at = if rounds { next } else { next.min(self.last_limit()) };
+        Ok(gone.is_some())
+    }
+}

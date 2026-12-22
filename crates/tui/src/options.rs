@@ -45,7 +45,8 @@ server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL
           EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens)
 also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
           EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
-          EMPTINESS_KEEP_CACHE=off (or seconds, 240)";
+          EMPTINESS_KEEP_CACHE=off (or seconds, 240), EMPTINESS_CONTEXT (how large
+          the context may get, 512000 tokens)";
 
 pub struct Options {
     pub message: String,
@@ -56,6 +57,7 @@ pub struct Options {
     pub model: Model,
     pub effort: String,
     pub keep_cache: Option<Duration>,
+    pub context_limit: Option<u64>,
     pub sandbox: Mode,
     pub network: bool,
     pub search: Search,
@@ -137,6 +139,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
         model,
         effort,
         keep_cache: keep_cache(set("EMPTINESS_KEEP_CACHE").as_deref())?,
+        context_limit: context_limit(set("EMPTINESS_CONTEXT").as_deref())?,
         sandbox: pick_mode(sandbox.as_deref())?,
         network,
         search,
@@ -180,6 +183,13 @@ fn keep_cache(value: Option<&str>) -> Result<Option<Duration>, String> {
             _ => Err("EMPTINESS_KEEP_CACHE is off, or a number of seconds below 300".into()),
         },
     }
+}
+
+/// How large the context may get, in tokens.
+fn context_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(value) = value else { return Ok(None) };
+    let tokens = value.replace([',', '_'], "").parse().ok().filter(|tokens| *tokens >= 10_000);
+    tokens.map(Some).ok_or("EMPTINESS_CONTEXT is a number of tokens, 10000 or more".into())
 }
 
 /// Without a sandbox for this system the person has to say that they go without.

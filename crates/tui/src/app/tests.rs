@@ -149,6 +149,7 @@ fn a_turn_from_start_to_end() {
         tokens_before: 48_200,
         tokens_after: 12_100,
         tokens_resent: 0,
+        forced: false,
         thinking_dropped: 2,
         removed: vec!["message: never touch the lock file".into(), "output: 1 2 3".into()],
     };
@@ -699,6 +700,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
         tokens_before: 9000,
         tokens_after: 1000,
         tokens_resent: 0,
+        forced: false,
         thinking_dropped: 0,
         removed: vec!["output: a long one".into()],
     };

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Agent, listed};
+use super::{Agent, By, listed};
 use crate::bash;
 use crate::journal::Record;
 use crate::session::Told;
@@ -63,7 +63,7 @@ impl Agent {
     /// Takes back the last turn that was not taken back yet: what was said in it, and what it did to files. `None` when
     /// there is none.
     pub fn undo(&mut self) -> io::Result<Option<(Turn, Restored)>> {
-        self.adopt_edit(true)?;
+        self.adopt_edit(By::Person)?;
         let Some(turn) = turns(&self.history()).0.pop() else { return Ok(None) };
         self.undo.git = self.sandbox.program("git");
         // Without it there would be no way back to the context of now.
@@ -75,7 +75,7 @@ impl Agent {
 
     /// Brings again what was taken back last.
     pub fn redo(&mut self) -> io::Result<Option<(Turn, Restored)>> {
-        self.adopt_edit(true)?;
+        self.adopt_edit(By::Person)?;
         let Some(turn) = turns(&self.history()).1.pop() else { return Ok(None) };
         self.undo.git = self.sandbox.program("git");
         let restored = self.go_to(&turn, true)?;

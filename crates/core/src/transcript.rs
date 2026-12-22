@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::picture;
 use crate::provider::Thinking;
+use crate::shorten::shortened;
 
 pub type Raw = Box<RawValue>;
 type Sha = [u8; 32];
@@ -63,6 +64,9 @@ pub struct Edit {
     /// Those from there on. They are not in the cache any more.
     #[serde(default)]
     pub tokens_resent: usize,
+    /// The harness did it, because the context had grown too large.
+    #[serde(default)]
+    pub forced: bool,
     /// Thinking blocks that the edit made invalid and that were taken out.
     pub thinking_dropped: usize,
     /// What is gone or was rewritten, each in a few words.
@@ -293,8 +297,7 @@ impl Transcript {
 
     /// About how many tokens the messages are.
     pub fn tokens(&self) -> usize {
-        let (text, images) = weigh(&self.items);
-        text / TOKEN_CHARS + images * IMAGE_TOKENS
+        size(&self.items) / TOKEN_CHARS
     }
 
     /// Takes the file if someone changed it since it was written. The round under way is not in the file yet; it is
@@ -368,6 +371,7 @@ impl Transcript {
             tokens_before: tokens,
             tokens_after: worth(new_text, new_images),
             tokens_resent: worth(resent_text, resent_images),
+            forced: false,
             thinking_dropped,
             removed,
         }))
@@ -406,6 +410,30 @@ impl Transcript {
         let items = self.later_items();
         let _ = fs::remove_file(&self.later);
         Some(items.and_then(|items| self.write(&items, &self.path).map(drop).map_err(|e| e.to_string())))
+    }
+
+    /// Puts the context into its file without what can be found again, where [`Self::adopt_edit`] takes it. A quarter of
+    /// `share`, the part of it that may stay, are the last messages as they are. With `rounds` old commands go
+    /// altogether if it is still more than half of that. Says what went, if anything could.
+    pub fn shorten(
+        &mut self,
+        share: f64,
+        rounds: bool,
+        file: impl Fn(&str, &str) -> Option<PathBuf>,
+    ) -> io::Result<Option<&'static str>> {
+        let saved = &self.items[..self.saved_len];
+        let all = size(saved) as f64;
+        let recent = (all * share / 4.0) as usize;
+        let (mut items, mut gone) = (shortened(saved, recent, false, &file), "old outputs, long commands and thoughts");
+        if rounds && size(&items) as f64 > all * share / 2.0 {
+            items = shortened(saved, recent, true, &file);
+            gone = "old commands and their outputs, which are still in $EMPTINESS_SESSION/outputs,";
+        }
+        if size(&items) >= size(saved) {
+            return Ok(None);
+        }
+        self.write(&items, &self.path)?;
+        Ok(Some(gone))
     }
 
     /// Takes the thinking blocks out of every message from `first` on.
@@ -661,6 +689,12 @@ fn block_ids(m: &RawValue, kind: &str, key: &str) -> Vec<String> {
 fn same(a: &RawValue, b: &RawValue) -> bool {
     let value = |m: &RawValue| serde_json::from_str::<Value>(m.get()).ok();
     a.get() == b.get() || value(a) == value(b)
+}
+
+/// In characters, with an image at what its tokens are worth.
+pub fn size(items: &[Raw]) -> usize {
+    let (text, images) = weigh(items);
+    text + images * IMAGE_TOKENS * TOKEN_CHARS
 }
 
 /// (characters without image data, images) of some messages.

@@ -6,6 +6,7 @@ mod cache;
 mod commands;
 mod jobs;
 mod long;
+mod room;
 mod turns;
 
 use std::collections::{HashSet, VecDeque};
@@ -53,6 +54,8 @@ const IDLE: u32 = 3;
 const SHORTEST: u64 = 1000;
 /// How a message begins that is not from the person.
 pub const HARNESS: &str = "[harness] ";
+/// And how the line begins that follows every round.
+pub const STATUS: &str = "[harness] context ";
 const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
 /// How many files the model is told about by name at once.
 const NAMED: usize = 20;
@@ -109,6 +112,15 @@ pub enum Event {
     Jobs(Vec<Job>),
 }
 
+/// Who changed the context.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Person,
+    Model,
+    /// With what it took out.
+    Harness(&'static str),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum End {
     Done,
@@ -140,8 +152,11 @@ pub struct Agent {
     pub budget: Option<f64>,
     /// Nobody is there to answer.
     alone: bool,
-    /// The model hears that its context is nearly full once no more than this is left of it.
-    room: u64,
+    /// How large the context may get, in tokens, before old outputs are taken out of it, if not as usual.
+    pub context_limit: Option<u64>,
+    /// How large it was when the model was last asked about it, and how large it has to be to be shortened again.
+    asked_at: u64,
+    full_at: u64,
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
@@ -222,7 +237,9 @@ impl Agent {
             warned: false,
             budget: None,
             alone: false,
-            room: u64::MAX,
+            context_limit: None,
+            asked_at: 0,
+            full_at: 0,
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
@@ -279,10 +296,11 @@ impl Agent {
     pub async fn turn(&mut self, text: &str) -> io::Result<End> {
         let started = Instant::now();
         self.cancel.reset();
-        self.adopt_edit(true)?;
+        self.adopt_edit(By::Person)?;
         if self.cache_gone() {
             self.take_later()?;
         }
+        self.make_room()?;
         self.begin_turn().await?;
         if self.meta.told.provider != self.model.provider {
             self.transcript.hand_over();
@@ -323,7 +341,7 @@ impl Agent {
         let end = self.rounds(started, before).await;
         self.model = chosen; // another one may have stood in for it
         self.meta.seconds = before + started.elapsed().as_secs_f64();
-        self.adopt_edit(true)?; // saving must not overwrite what the person changed during the last reply
+        self.adopt_edit(By::Person)?; // saving must not overwrite what the person changed during the last reply
         self.transcript.save()?;
         self.session.save(&self.meta)?;
         self.finish_turn().await;
@@ -372,7 +390,7 @@ impl Agent {
                 self.transcript.save_round()?;
                 let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
-                self.adopt_edit(false)?;
+                self.adopt_edit(By::Model)?;
                 self.look_at_later();
                 if stopped {
                     self.meta.told.notes.push("[harness] the person interrupted you.".into());
@@ -380,7 +398,8 @@ impl Agent {
                 }
             }
             match reply.stop {
-                Stop::ContextFull => return Ok(End::Stopped(CONTEXT_FULL.into())),
+                Stop::ContextFull if !self.shorten(true)? => return Ok(End::Stopped(CONTEXT_FULL.into())),
+                Stop::ContextFull => self.note("your reply was cut off, because the context was full."),
                 Stop::MaxTokens if idle == IDLE => return Ok(stuck()),
                 Stop::MaxTokens => self.note(&format!(
                     "your reply was cut off at the output limit of {} tokens, thoughts included, and none of its \
@@ -399,10 +418,11 @@ impl Agent {
                 self.log(Record::Message { text: text.clone() });
                 self.emit(Event::Delivered(text));
             }
+            self.make_room()?;
             let seconds = before + started.elapsed().as_secs_f64();
             self.meta.told.notes.push(self.status(seconds));
             self.note_time();
-            self.note_room();
+            self.note_size();
             self.flush_notes();
             self.transcript.save()?;
             self.session.save(&self.meta)?;
@@ -506,30 +526,14 @@ impl Agent {
         }
     }
 
-    /// Once a fifth of the context is left the model hears it, and again whenever half of that is gone: when it is
-    /// full, nobody can shorten it who works alone.
-    fn note_room(&mut self) {
-        let left = self.model.window.saturating_sub(self.meta.told.context);
-        if left > self.model.window / 5 {
-            self.room = u64::MAX;
-        } else if left <= self.room {
-            self.room = left / 2;
-            self.note(&format!(
-                "only {} tokens of your context are left, and the work ends when it is full. Shorten transcript.json \
-                 now, by one large edit.",
-                grouped(left)
-            ));
-        }
-    }
-
     /// What the model is told after every round. What it has cost is for the person: the model can do nothing about it.
+    /// How much more would fit is no reason to keep what is of no use, so that comes only when it gets tight.
     fn status(&self, seconds: f64) -> String {
         let time = match self.time {
             Some((begun, limit)) => format!("{:.1} of {} min", begun.elapsed().as_secs_f64() / 60.0, minutes(limit)),
             None => format!("{:.1} min", seconds / 60.0),
         };
-        let (context, window) = (grouped(self.meta.told.context), grouped(self.model.window));
-        format!("[harness] context {context} / {window} tokens | {time}")
+        format!("{STATUS}{} tokens | {time}", grouped(self.meta.told.context))
     }
 
     fn flush_notes(&mut self) {
@@ -540,7 +544,8 @@ impl Agent {
         }
     }
 
-    fn adopt_edit(&mut self, by_person: bool) -> io::Result<()> {
+    fn adopt_edit(&mut self, by: By) -> io::Result<()> {
+        let by_person = by == By::Person;
         let effort = self.transcript.effort();
         match self.transcript.adopt_edit(self.meta.told.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
@@ -552,7 +557,8 @@ impl Agent {
                 self.log(Record::EditRefused { why: why.clone() });
                 self.emit(Event::EditRefused(why));
             }
-            Adopted::Edited(edit) => {
+            Adopted::Edited(mut edit) => {
+                edit.forced = matches!(by, By::Harness(_));
                 self.meta.told.context = edit.tokens_after as u64;
                 (self.edited, self.cache_entry) = (true, None);
                 // What comes before the change is in the cache still, and a mark there finds it.
@@ -564,12 +570,18 @@ impl Agent {
                 }
                 // Paid in full once more only if the cache would still have it.
                 let price = if self.cache_gone() { String::new() } else { self.price_of(&edit) };
-                self.meta.told.notes.push(format!(
-                    "[harness] your edited context is in use: {} -> {} messages, about {} tokens.{price}",
-                    edit.messages_before,
-                    edit.messages_after,
-                    grouped(self.meta.told.context),
-                ));
+                let (now, before) = (grouped(self.meta.told.context), grouped(edit.tokens_before as u64));
+                self.meta.told.notes.push(match by {
+                    By::Harness(gone) => format!(
+                        "[harness] your context had grown too large, so {gone} were taken out: {before} -> about {now} \
+                         tokens. All that was said is still there, and so are your files. Go on from there, and look up \
+                         again only what the next step cannot do without."
+                    ),
+                    _ => format!(
+                        "[harness] your edited context is in use: {} -> {} messages, about {now} tokens.{price}",
+                        edit.messages_before, edit.messages_after,
+                    ),
+                });
                 self.log(Record::Edited { edit: edit.clone(), by_person });
                 self.emit(Event::Edited { edit, by_person });
                 self.emit(Event::Meter(self.meter()));
@@ -593,7 +605,7 @@ impl Agent {
             Some(Ok(())) => {
                 self.note(&format!("the cache was gone, so the edit in {LATER} is used now."));
                 let edited = self.edited;
-                self.adopt_edit(false)?;
+                self.adopt_edit(By::Model)?;
                 self.edited = edited; // the cache was lost for another reason
             }
             Some(Err(why)) => self.note(&format!("{LATER} was not used: {why}")),
@@ -623,7 +635,8 @@ impl Agent {
 
     /// One reply, through retries and through an edit that the API does not accept.
     async fn request_reply(&mut self) -> io::Result<Result<Reply, End>> {
-        let (mut failed, mut unreached, mut lost, mut stripped, mut undone) = (0, 0, 0, false, None);
+        let (mut failed, mut unreached, mut lost, mut undone) = (0, 0, 0, None);
+        let (mut stripped, mut shortened) = (false, false);
         loop {
             if self.affordable() < SHORTEST {
                 let spent = self.meta.cost;
@@ -643,6 +656,11 @@ impl Agent {
             if failure.rejects_thinking() && !stripped {
                 stripped = true;
                 self.transcript.strip_thinking(0);
+                self.transcript.save()?;
+                continue;
+            }
+            if failure.context_full() && !std::mem::replace(&mut shortened, true) && self.shorten(true)? {
+                self.flush_notes();
                 self.transcript.save()?;
                 continue;
             }

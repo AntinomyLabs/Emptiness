@@ -18,6 +18,7 @@ pub mod provider;
 pub mod sandbox;
 pub mod search;
 pub mod session;
+pub mod shorten;
 pub mod transcript;
 pub mod undo;
 pub mod variables;
