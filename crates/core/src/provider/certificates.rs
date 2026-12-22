@@ -7,6 +7,9 @@ use anthropic::transport::ReqwestClient;
 use anthropic::transport::reqwest::Certificate;
 
 pub fn bring(builder: ClientBuilder) -> Result<ClientBuilder, ConfigError> {
-    let all = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| Certificate::from_der(c).ok());
-    Ok(builder.http_client(ReqwestClient::configure(|http| http.tls_certs_merge(all))?))
+    Ok(builder.http_client(ReqwestClient::configure(|http| http.tls_certs_merge(all()))?))
+}
+
+pub fn all() -> impl Iterator<Item = Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|c| Certificate::from_der(c).ok())
 }

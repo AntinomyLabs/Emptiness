@@ -92,6 +92,11 @@ pub fn named(command: &str, writable: &[PathBuf]) -> Vec<PathBuf> {
     programs
 }
 
+/// Whether a command starts the program of that name.
+pub fn starts(command: &str, name: &str) -> bool {
+    words(command).iter().any(|(word, first)| *first && word == name)
+}
+
 fn can_go(program: &Path, writable: &[PathBuf]) -> bool {
     let name = program.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let runs_anything = RUNNERS.contains(&name.as_str()) || name.starts_with("python");
@@ -173,6 +178,16 @@ mod tests {
         assert_eq!(first("python3 - <<'EOF'\nimport os\nEOF\necho done"), ["python3", "echo"]);
         let all: Vec<String> = words("C=\"/A B/c\"\n/A\\ B/d 'it'").into_iter().map(|w| w.0).collect();
         assert_eq!(all, ["/A B/c", "/A B/d", "it"]);
+    }
+
+    #[test]
+    fn a_program_is_started_and_not_only_named() {
+        for yes in ["search 'a b'", "cd x && search a | head", "for q in a b; do\nsearch $q\ndone", "x=$(search a)"] {
+            assert!(starts(yes, "search"), "{yes}");
+        }
+        for no in ["grep search a", "./search a", "cat <<'E'\nsearch a\nE", "echo 'search a'", "git log --search a"] {
+            assert!(!starts(no, "search"), "{no}");
+        }
     }
 
     #[test]

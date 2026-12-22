@@ -5,7 +5,7 @@
 //! and questions go through [`Person`]. To add one, implement [`Provider`] and name it in [`all`].
 
 #[cfg(target_os = "linux")]
-mod certificates;
+pub(crate) mod certificates;
 pub mod claude;
 pub mod deepseek;
 mod list;

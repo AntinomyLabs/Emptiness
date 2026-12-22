@@ -11,7 +11,7 @@ use emptiness_core::provider::{Provider, old};
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
 use emptiness_core::transcript::{self, Part, role, text_of};
-use emptiness_core::{EFFORTS, Job, Mode, Model, Session, models};
+use emptiness_core::{EFFORTS, Job, Mode, Model, Search, Session, models};
 use futures_util::future::join_all;
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
@@ -498,6 +498,11 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
                 } else {
                     Item::new("network on", "let commands go online without asking", "network on").ink(Ink::Caution)
                 });
+                items.push(if host.agent.sandbox.search == Search::On {
+                    Item::new("search off", "ask before the model searches the web", "search off")
+                } else {
+                    Item::new("search on", "let the model search the web without asking", "search on")
+                });
                 let names: Vec<String> = host.agent.sandbox.outside.iter().map(|p| program_name(p)).collect();
                 if !names.is_empty() {
                     let note = format!("{} runs in the sandbox again", names.join(", "));
@@ -508,12 +513,19 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
         }
         ["network", "on"] => host.agent.sandbox.network = true,
         ["network", "off"] => host.agent.sandbox.network = false,
+        ["search", "on"] => host.agent.sandbox.search = Search::On,
+        ["search", "off"] => host.agent.sandbox.search = Search::Ask,
         ["programs", "in"] => host.agent.sandbox.outside.clear(),
         [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
             Ok(mode) => host.agent.sandbox.mode = mode,
             Err(why) => return ui.app.notice("sandbox", &why),
         },
-        _ => return ui.app.notice("sandbox", "/sandbox read-only, workspace or yolo\n/sandbox network on or off"),
+        _ => {
+            return ui.app.notice(
+                "sandbox",
+                "/sandbox read-only, workspace or yolo\n/sandbox network on or off\n/sandbox search on or off",
+            );
+        }
     }
     ui.app.sync(&host.agent);
     ui.app.notice("sandbox", &describe_sandbox(host));
@@ -521,7 +533,10 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
 
 /// What commands may do, in a sentence or two for the person.
 fn describe_sandbox(host: &Host) -> String {
-    let limits = describe_limits(host);
+    let mut limits = describe_limits(host);
+    if host.agent.sandbox.search == Search::On && host.agent.sandbox.mode != Mode::Yolo {
+        limits += " The model can search the web.";
+    }
     let outside: Vec<String> = host.agent.sandbox.outside.iter().map(|p| program_name(p)).collect();
     if host.agent.sandbox.mode == Mode::Yolo || outside.is_empty() {
         return limits;

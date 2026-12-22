@@ -8,8 +8,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::provider::{self, server};
+use crate::search;
 
-/// The variables that are set and belong to a provider: `ANTHROPIC_API_KEY`, and others that begin like it.
+/// The variables that are set and belong to a provider or to the search: `ANTHROPIC_API_KEY`, and others that begin like
+/// it.
 pub fn sign_ins() -> Vec<(OsString, OsString)> {
     let owners = owners();
     env::vars_os().filter(|(name, _)| belongs(name, &owners)).collect()
@@ -19,7 +21,7 @@ pub fn sign_ins() -> Vec<(OsString, OsString)> {
 /// among the providers.
 fn owners() -> Vec<String> {
     let providers = provider::all();
-    let keys = providers.iter().map(|p| p.variable()).chain([server::VARIABLE]);
+    let keys = providers.iter().map(|p| p.variable()).chain([server::VARIABLE, search::VARIABLE]);
     keys.filter_map(|key| key.strip_suffix("_API_KEY")).map(str::to_string).collect()
 }
 
@@ -55,7 +57,8 @@ mod tests {
 
     #[test]
     fn a_key_without_the_rest_of_its_server_is_known_too() {
-        assert!(owners().contains(&"EMPTINESS_SERVER".to_string()) && owners().contains(&"ANTHROPIC".to_string()));
+        let owners = owners();
+        assert!(["EMPTINESS_SERVER", "ANTHROPIC", "PARALLEL"].iter().all(|owner| owners.iter().any(|o| o == owner)));
     }
 
     #[test]

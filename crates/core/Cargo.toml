@@ -16,6 +16,7 @@ sha2 = "0.11"
 similar = { version = "2", default-features = false, features = ["text"] }
 image.workspace = true
 libc.workspace = true
+reqwest.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 anthropic = { workspace = true, features = ["reqwest-0_13"] }

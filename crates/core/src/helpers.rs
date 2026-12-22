@@ -5,11 +5,11 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::{edit, look};
+use crate::{edit, look, search};
 
 type Run = fn(&[String]) -> Result<String, String>;
 
-const ALL: [(&str, Run); 2] = [(edit::NAME, edit::run), (look::NAME, look::run)];
+const ALL: [(&str, Run); 3] = [(edit::NAME, edit::run), (look::NAME, look::run), (search::NAME, search::run)];
 
 /// The one that this process was started as.
 pub fn called(name: &str) -> Option<Run> {

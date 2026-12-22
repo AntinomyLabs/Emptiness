@@ -6,7 +6,7 @@ use std::time::Duration;
 use emptiness_core::agent::REFRESH_AFTER;
 use emptiness_core::provider::server;
 use emptiness_core::session::home;
-use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, models};
+use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, Search, models};
 use futures_util::future::join_all;
 
 use crate::settings;
@@ -26,6 +26,8 @@ usage: emptiness [options] [message]
       --yolo            the same as --sandbox yolo: commands can do anything you
                         can, and nothing is asked
       --network         open the network to sandboxed commands
+      --search          let the model search the web without asking; with --print it
+                        cannot do that otherwise
       --add-dir DIR     another folder that commands may write in; can be repeated
       --time-limit TIME how long the work may take, such as 15m or 900s: the
                         model is told, and hears it when little is left
@@ -37,6 +39,7 @@ Inside the sandbox commands run without asking. What needs more is asked about f
 
 sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY or
           AI_GATEWAY_API_KEY
+search:   works without a key, a few at a time; PARALLEL_API_KEY allows more
 server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL,
           EMPTINESS_SERVER_MODEL and EMPTINESS_SERVER_API_KEY, and for the model
           EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens)
@@ -55,6 +58,7 @@ pub struct Options {
     pub keep_cache: Option<Duration>,
     pub sandbox: Mode,
     pub network: bool,
+    pub search: Search,
     pub folders: Vec<PathBuf>,
     pub time_limit: Option<Duration>,
     pub budget: Option<f64>,
@@ -66,6 +70,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
     let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
     let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
+    let mut search = Search::Ask;
     let (mut time_limit, mut budget) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -89,6 +94,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
             "--sandbox" => sandbox = Some(value("--sandbox")?),
             "--yolo" => sandbox = Some("yolo".into()),
             "--network" => network = true,
+            "--search" => search = Search::On,
             "--add-dir" => folders.push(value("--add-dir")?.into()),
             "--time-limit" => time_limit = Some(duration(&value("--time-limit")?)?),
             "--budget" => budget = Some(dollars(&value("--budget")?)?),
@@ -133,6 +139,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
         keep_cache: keep_cache(set("EMPTINESS_KEEP_CACHE").as_deref())?,
         sandbox: pick_mode(sandbox.as_deref())?,
         network,
+        search,
         folders,
         time_limit,
         budget,

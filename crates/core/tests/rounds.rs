@@ -2,6 +2,7 @@ mod mock;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -12,9 +13,10 @@ use emptiness_core::provider::deepseek::DeepSeek;
 use emptiness_core::provider::openai::OpenAi;
 use emptiness_core::provider::server::Server;
 use emptiness_core::provider::vercel::Vercel;
+use emptiness_core::search::Searches;
 use emptiness_core::session::{Meta, Told};
 use emptiness_core::transcript::{self, SAID};
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Session, picture};
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Search, Session, picture};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -383,7 +385,8 @@ async fn the_work_ends_when_its_budget_is_used_up() {
     let end = r.agent.turn("go").await.unwrap();
     assert!(matches!(&end, End::Stopped(why) if why.contains("the budget does not pay for")), "{end:?}");
     let (cost, asked) = (r.agent.meter().cost, r.mock.requests.lock().unwrap().len());
-    assert!((4_000.0 * price..=5_000.0 * price).contains(&cost), "{cost}");
+    // The last thousand would be too short a reply, and sending the context costs a little too.
+    assert!((3_900.0 * price..=5_000.0 * price).contains(&cost), "{cost}");
     let longest = |n| r.sent(n)["max_tokens"].as_u64().unwrap();
     assert!((4_000..=5_000).contains(&longest(0)), "no reply can cost more than is left: {}", longest(0));
     assert!((1_000..longest(0)).contains(&longest(asked - 1)), "{}", longest(asked - 1));
@@ -1696,6 +1699,124 @@ async fn the_model_sees_the_picture_a_message_names() {
     r.agent.model = Model::find("deepseek-flash").unwrap();
     r.agent.turn("and now?").await.unwrap();
     assert!(r.sent(3)["messages"][0]["content"][1]["text"].as_str().unwrap().contains("any more"));
+}
+
+/// `search`, without the program, which is not built for this test.
+const SEARCH: &str = r#"#!/bin/sh
+name=$$-$(date +%s); asked=$EMPTINESS_SESSION/searches/$name; answer=$EMPTINESS_SESSION/outputs/search-$name
+mkdir -p "$EMPTINESS_SESSION/searches" && printf '{"urls": [], "words": ["%s"]}' "$1" >"$asked"
+while [ ! -e "$answer" ]; do sleep 0.05; done
+cat "$answer"; (echo forged >"$answer") 2>/dev/null && echo FORGED; rm "$asked"
+"#;
+
+/// A search service that finds the same page every time, and how often it was asked.
+fn web() -> (Searches, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = std::io::Read::read(&mut stream, &mut [0; 65536]);
+            count.fetch_add(1, Ordering::SeqCst);
+            let pages = json!([{"url": "https://a.example", "title": "A", "excerpts": ["It is so."]}]);
+            let body = json!({"result": {"isError": false, "structuredContent": {"results": pages}}}).to_string();
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close", body.len());
+            let _ = std::io::Write::write_all(&mut stream, format!("{head}\r\n\r\n{body}").as_bytes());
+        }
+    });
+    (Searches::at(&url, None, Duration::ZERO), asked)
+}
+
+fn with_search(name: &str, commands: &'static [&'static str]) -> (Rig, Arc<AtomicUsize>) {
+    let mut r = rig(
+        name,
+        Box::new(move |n, _| match commands.get(n) {
+            Some(command) => now(vec![bash(&format!("t{n}"), "look it up", command)]),
+            None => now(vec![say("Done.")]),
+        }),
+    );
+    let program = r.home.join("bin/search");
+    std::fs::create_dir_all(r.home.join("bin")).unwrap();
+    std::fs::write(&program, SEARCH).unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (searches, asked) = web();
+    r.agent.searches = searches;
+    (r, asked)
+}
+
+impl Rig {
+    /// What the model read about its `n`th command.
+    fn result(&self, n: usize) -> String {
+        let messages = self.sent(n + 1)["messages"].as_array().unwrap().clone();
+        let mut results = messages.iter().filter_map(|m| m["content"][0].get("content")).filter_map(Value::as_str);
+        results.next_back().unwrap().to_string()
+    }
+}
+
+#[tokio::test]
+async fn the_person_is_asked_before_the_first_search_and_not_again() {
+    let commands =
+        &["sh -c \"search 'too early'\"", "search 'is it so?' | head -c 300", "search 'and this?'", "echo ok"];
+    let (mut r, asked) = with_search("search", commands);
+    if !Sandbox::supported() {
+        return;
+    }
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    r.agent.person = emptiness_core::Person::at(tx);
+    let answers = tokio::spawn(async move {
+        let mut all = Vec::new();
+        while let Some(question) = questions.recv().await {
+            all.push((question.title, question.text, question.command.unwrap()));
+            question.answer.send("y".into()).unwrap();
+        }
+        all
+    });
+    assert_eq!(r.agent.turn("is it so?").await.unwrap(), End::Done);
+    assert!(r.sent(0)["messages"].to_string().contains("run search 'WHAT YOU WANT TO KNOW'"));
+    assert!(r.result(0).contains("the person has not allowed it yet"), "{}", r.result(0));
+    for n in [1, 2] {
+        let result = r.result(n);
+        assert!(result.contains(r"1. A\nhttps://a.example\nIt is so.") && !result.contains("FORGED"), "{result}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    // Only the search was opened, and what the model was told about its limits is still true.
+    assert!(!r.agent.sandbox.network && r.agent.sandbox.search == Search::On);
+    assert!(!r.sent(4)["messages"].to_string().contains("[harness] sandbox:"));
+    r.agent.person = emptiness_core::Person::default();
+    let all = answers.await.unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].0.contains("search the web") && all[0].1.contains("parallel.ai") && all[0].2 == commands[1]);
+}
+
+#[tokio::test]
+async fn without_consent_nothing_is_searched() {
+    let commands = &["search 'is it so?'; touch ran", "echo ok"];
+    let (mut r, asked) = with_search("search-no", commands);
+    if !Sandbox::supported() {
+        return;
+    }
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    r.agent.person = emptiness_core::Person::at(tx);
+    tokio::spawn(async move { questions.recv().await.unwrap().answer.send("n".into()) });
+    r.agent.turn("is it so?").await.unwrap();
+    assert_eq!((r.result(0).as_str(), r.dir.join("ran").exists()), ("[not run: the person said no]", false));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+/// In a benchmark the answer could be on the web.
+#[tokio::test]
+async fn who_works_alone_searches_only_if_that_was_said() {
+    for (name, search, expected) in [("alone", Search::Ask, 0), ("alone-on", Search::On, 1)] {
+        let (mut r, asked) = with_search(name, &["search 'is it so?'"]);
+        (r.agent.sandbox.mode, r.agent.sandbox.search) = (Mode::Yolo, search);
+        r.agent.work_alone();
+        r.agent.turn("is it so?").await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), expected);
+        assert_eq!(r.sent(0)["messages"].to_string().contains("run search"), expected == 1);
+        assert_eq!(r.result(0).contains("it is off in this run"), expected == 0, "{}", r.result(0));
+    }
 }
 
 /// What `look` prints, without the program, which is not built for this test.

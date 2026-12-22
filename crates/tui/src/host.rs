@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use emptiness_core::session::{Past, home};
-use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session, helpers};
+use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Search, Session, helpers};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::format::{ago, tilde};
@@ -19,6 +19,7 @@ pub struct Host {
     pub person: Person,
     pub agent: Agent,
     network: bool,
+    search: Search,
 }
 
 /// What comes in from work under way.
@@ -43,7 +44,7 @@ impl Host {
         };
         helpers::install(&home()).map_err(|e| format!("{}: {e}", home().display()))?;
         let mut sandbox = Sandbox::new(options.sandbox, &home(), &cwd);
-        sandbox.network = options.network;
+        (sandbox.network, sandbox.search) = (options.network, options.search);
         for folder in &options.folders {
             sandbox.add(folder)?;
         }
@@ -59,7 +60,8 @@ impl Host {
         if !options.print {
             agent.person = person.clone();
         }
-        Ok(Self { accounts, cwd, sender, feed: Feed { events, questions }, person, agent, network: options.network })
+        let (feed, network, search) = (Feed { events, questions }, options.network, options.search);
+        Ok(Self { accounts, cwd, sender, feed, person, agent, network, search })
     }
 
     /// A new session with the same settings. What was allowed for the old one is over.
@@ -70,7 +72,7 @@ impl Host {
     pub fn open_session(&mut self, session: Session) -> io::Result<()> {
         let old = &self.agent;
         let mut sandbox = old.sandbox.clone();
-        sandbox.network = self.network;
+        (sandbox.network, sandbox.search) = (self.network, self.search);
         sandbox.outside.clear();
         let mut new = Agent::new(self.accounts.clone(), session, old.model, &old.effort, sandbox, self.sender.clone())?;
         (new.refresh_after, new.person) = (old.refresh_after, self.person.clone());

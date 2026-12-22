@@ -25,7 +25,8 @@ use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
 use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Thinking, Usage, models};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{Sandbox, Search};
+use crate::search::Searches;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, LATER, Raw, Transcript, message, said};
 use crate::undo::Undo;
@@ -144,6 +145,8 @@ pub struct Agent {
     pub sandbox: Sandbox,
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
+    /// Puts what commands look for on the web to the search service.
+    pub searches: Searches,
     /// Commands the person let out of the sandbox for the rest of the session, word for word.
     allowed: HashSet<String>,
     /// Commands that asked to leave the sandbox and ran in it, with the programs that were let out.
@@ -223,6 +226,7 @@ impl Agent {
             edited: transcript.edit_pending(),
             sandbox,
             person: Person::default(),
+            searches: Searches::default(),
             allowed: HashSet::new(),
             tried_inside: HashSet::new(),
             accounts,
@@ -412,6 +416,9 @@ impl Agent {
     /// Nobody can answer the model in this run, so it need not hear how to work with somebody.
     pub fn work_alone(&mut self) {
         self.alone = true;
+        if self.sandbox.search == Search::Ask {
+            self.sandbox.search = Search::Off;
+        }
         if self.transcript.is_empty() {
             self.begin_with_instructions();
         }

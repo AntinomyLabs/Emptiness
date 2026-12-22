@@ -51,7 +51,9 @@ impl Agent {
         let Long { command, running } = long;
         let (output, begun) = (running.output.clone(), Instant::now());
         let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
-        let (outcome, result) = match self.keeping_cache(running.wait(enough, &cancel)).await {
+        let (searches, session, refused) = (self.searches.clone(), self.session.dir.clone(), self.no_search(None));
+        let waiting = searches.during(&session, refused, running.wait(enough, &cancel));
+        let (outcome, result) = match self.keeping_cache(waiting).await {
             Ok(Waited::Cancelled(running)) => {
                 self.long.push(Long { command: command.clone(), running });
                 (Outcome::Stopped(INTERRUPTED), "stopped".into())

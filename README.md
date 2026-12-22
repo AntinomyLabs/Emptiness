@@ -75,6 +75,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
 | `--network` | Let sandboxed commands use the network |
+| `--search` | Let the model search the web without asking; with `-p` it cannot do that otherwise |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
 | `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left |
 | `--budget DOLLARS` | With `--print`: end the work when it has cost that much |
@@ -93,7 +94,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
 | `/jobs` | Show what commands left running, such as a server, and end it |
 | `/workspace` | Show, add or remove writable folders |
-| `/sandbox` | Choose what commands may do, and open or close the network |
+| `/sandbox` | Choose what commands may do, and open or close the network and the web search |
 | `/yolo` | Turn the sandbox and all questions off, or back on |
 | `/login`, `/logout` | Sign in, or remove the stored sign-in. For DeepSeek the list shows your balance |
 
@@ -135,6 +136,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
 | `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
+| `PARALLEL_API_KEY` | A key for the web search, see below |
 | `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of DeepSeek's or the gateway; it has to speak the Claude Messages format |
 | `OPENAI_BASE_URL` | Another server in the place of OpenAI's; it has to speak the Responses format |
 
@@ -149,6 +151,7 @@ The workspace is the git repository you start in, or the current directory if th
 | Read files | Allowed, except stored sign-ins and Emptiness's own records |
 | Write in the workspace and temporary folders | Allowed |
 | Write anywhere else | Asks first |
+| Search the web and read pages with `search` | Asks once in a session |
 | Start servers and connect to them on this computer | Allowed |
 | Use the network, or connect to what other programs run on this computer | Asks first |
 | Change git config or hooks | Asks first |
@@ -167,8 +170,8 @@ Limits are enforced by the system for the command and everything it starts: Seat
 
 Good to know:
 
-- Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `OPENAI_`, `AI_GATEWAY_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
+- Commands can read files outside the workspace. Once the network is open, they can also send what they read. What the model searches for, and the addresses it opens, leave your computer too once you have allowed that.
+- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `OPENAI_`, `AI_GATEWAY_`, `PARALLEL_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered, and neither are hooks that `core.hooksPath` keeps among the files of the project, as Husky does.
@@ -189,6 +192,14 @@ Images are shown where they come up: those you add, those the model looks at, an
 There is no tool for images either. To look at one, the model runs a small program, `look`, and the image comes to it with the output of the command. To show you one, it names the file in its answer, in Markdown.
 
 Large images are made smaller, to 2000 pixels at most. When there are too many for one request, the oldest are no longer sent, and the model is told where they are. `deepseek-v4-pro` cannot see images; the other models can.
+
+## Web search
+
+The model looks things up with a small program as well: `search 'a question' 'keywords'` prints what pages say about it and where they are, and `search URL` prints a page as text. It works like any other command, so a long page can go into a file or through `grep` instead of into the context.
+
+The searches are done by [Parallel](https://parallel.ai), which receives what is searched for and the addresses of the pages. Commands get no network for it: Emptiness itself asks Parallel, after you have allowed it once in a session. `--search` or `/sandbox search on` allows it without a question, and in `yolo` mode nothing is asked. With `-p` it is off unless you give `--search`, so that a benchmark does not find its answers on the web by accident.
+
+It works without an account, a few searches at a time. With `PARALLEL_API_KEY` set, more are possible, and Parallel charges your account for them. Emptiness does not count that in what a session costs.
 
 ## Context
 
@@ -254,7 +265,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |
-| [`edit.rs`](crates/core/src/edit.rs), [`look.rs`](crates/core/src/look.rs) | The programs with which commands edit files and show images to the model |
+| [`edit.rs`](crates/core/src/edit.rs), [`look.rs`](crates/core/src/look.rs), [`search.rs`](crates/core/src/search.rs) | The programs with which commands edit files, show images to the model and search the web |
 | [`picture.rs`](crates/core/src/picture.rs) | Images, in a form that belongs to no provider |
 | [`auth.rs`](crates/core/src/auth.rs), [`keychain.rs`](crates/core/src/keychain.rs) | Sign-ins and where they are kept |
 | [`variables.rs`](crates/core/src/variables.rs) | Keeping sign-ins in environment variables from commands |

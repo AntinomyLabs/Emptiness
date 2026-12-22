@@ -14,10 +14,13 @@ use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
 use crate::picture;
 use crate::ports;
+use crate::programs;
 use crate::provider::Call;
-use crate::sandbox::Access;
+use crate::sandbox::{Access, Search};
+use crate::search;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
+const SAID_NO: &str = "[not run: the person said no]";
 const NOT_YET: &str = "[not run: what the call before it waited for goes on]";
 const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
                              command needs to leave it too, send the same command again, and the person is asked]";
@@ -200,7 +203,10 @@ impl Agent {
                     }
                     enough.await;
                 };
-                self.keeping_cache(bash::run(command, input.timeout_s, enough, path, &cancel)).await
+                let (searches, session, refused) =
+                    (self.searches.clone(), self.session.dir.clone(), self.no_search(access));
+                let running = bash::run(command, input.timeout_s, enough, path, &cancel);
+                self.keeping_cache(searches.during(&session, refused, running)).await
             }
             Err(e) => Err(e),
         };
@@ -295,6 +301,9 @@ impl Agent {
     /// What a command may do beyond the sandbox. The person decides about that.
     async fn permission(&mut self, input: &bash::Input) -> Result<Option<Access>, Outcome> {
         let Some(access) = input.access.filter(|a| self.sandbox.lacks(*a)) else {
+            if self.sandbox.asks_to_search() && programs::starts(&input.command, search::NAME) {
+                self.permission_to_search(input).await?;
+            }
             return Ok(input.access);
         };
         let programs = if access == Access::Full { self.sandbox.programs(&input.command) } else { Vec::new() };
@@ -322,34 +331,70 @@ impl Agent {
         if held.is_some() {
             choices.insert(1, ('p', &program));
         }
-        let (person, cancel) = (self.person.clone(), self.cancel.clone());
-        let question = person.choose(title, &input.reason, Some(&input.command), &choices);
-        let answer = self.keeping_cache(async {
-            tokio::select! {
-                answer = question => Some(answer),
-                _ = cancel.cancelled() => None,
-            }
-        });
-        let granted = match answer.await {
-            None => return Err(Outcome::Stopped(INTERRUPTED)),
-            Some(Some('y')) => Some(access),
-            Some(Some('p')) => {
+        let granted = match self.ask_person(title, &input.reason, &input.command, &choices).await? {
+            'y' => Some(access),
+            'p' => {
                 self.sandbox.outside.extend(held);
                 self.tried_inside.insert(input.command.clone());
                 None
             }
-            Some(Some('a')) => {
+            'a' => {
                 match access {
                     Access::Network => self.sandbox.network = true,
                     Access::Full => drop(self.allowed.insert(input.command.clone())),
                 }
                 Some(access)
             }
-            Some(_) => return Err(Outcome::NotRun("[not run: the person said no]".into())),
+            _ => return Err(Outcome::NotRun(SAID_NO.into())),
         };
         self.note_limits();
         self.emit(Event::Allowed(self.sandbox.clone()));
         Ok(granted)
+    }
+
+    /// The first search of a session. What it asks for leaves this computer.
+    async fn permission_to_search(&mut self, input: &bash::Input) -> Result<(), Outcome> {
+        if !self.person.is_there() {
+            return Err(Outcome::NotRun("[not run: it searches the web, and there is nobody to ask]".into()));
+        }
+        let text = "What it looks for is sent to parallel.ai, a search service. The network stays closed to commands.";
+        let choices = [('y', "allow searches in this session"), ('n', "no")];
+        if self.ask_person("wants to search the web", text, &input.command, &choices).await? != 'y' {
+            return Err(Outcome::NotRun(SAID_NO.into()));
+        }
+        self.sandbox.search = Search::On;
+        self.emit(Event::Allowed(self.sandbox.clone()));
+        Ok(())
+    }
+
+    /// Asks about a command. Another key than those of the choices means that there was no answer.
+    async fn ask_person(
+        &mut self,
+        title: &str,
+        text: &str,
+        command: &str,
+        choices: &[(char, &str)],
+    ) -> Result<char, Outcome> {
+        let (person, cancel) = (self.person.clone(), self.cancel.clone());
+        let question = person.choose(title, text, Some(command), choices);
+        let answer = self.keeping_cache(async {
+            tokio::select! {
+                answer = question => Ok(answer.unwrap_or_default()),
+                _ = cancel.cancelled() => Err(Outcome::Stopped(INTERRUPTED)),
+            }
+        });
+        answer.await
+    }
+
+    /// Why a command with this access cannot search the web, where it cannot.
+    pub(super) fn no_search(&self, access: Option<Access>) -> Option<&'static str> {
+        match self.sandbox.search {
+            Search::Off => Some("it is off in this run"),
+            Search::Ask if access.is_none() && self.sandbox.asks_to_search() => Some(
+                "the person has not allowed it yet, and is asked when a command starts search itself, not a script",
+            ),
+            _ => None,
+        }
     }
 }
 

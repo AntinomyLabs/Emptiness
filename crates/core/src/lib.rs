@@ -16,6 +16,7 @@ pub mod ports;
 pub mod programs;
 pub mod provider;
 pub mod sandbox;
+pub mod search;
 pub mod session;
 pub mod transcript;
 pub mod undo;
@@ -28,7 +29,7 @@ pub use changes::Change;
 pub use jobs::Job;
 pub use journal::{Finished, Miss, Record};
 pub use provider::{EFFORTS, Model, models};
-pub use sandbox::{Access, Mode, Sandbox};
+pub use sandbox::{Access, Mode, Sandbox, Search};
 pub use session::Session;
 
 use std::sync::Arc;

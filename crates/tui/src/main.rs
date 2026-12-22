@@ -24,6 +24,7 @@ mod thumbnail;
 mod ui;
 mod window;
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use emptiness_core::{bash, helpers, variables};
@@ -60,7 +61,7 @@ fn main() -> ExitCode {
 fn help(outcome: Result<String, String>) -> ExitCode {
     match outcome {
         Ok(done) => {
-            println!("{done}");
+            let _ = writeln!(std::io::stdout(), "{done}"); // whoever reads it may have enough
             ExitCode::SUCCESS
         }
         Err(why) => {
