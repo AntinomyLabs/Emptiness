@@ -91,10 +91,16 @@ fn binds<T>(family: i32, address: &T) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, PoisonError};
+
     use super::*;
+
+    /// Looking whether a port is free takes it for a moment, so the tests do that one after the other.
+    static ONE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_port_in_use_is_never_allowed() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let hosts = ["127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
         let others = hosts.map(|host| TcpListener::bind(format!("{host}:0")).unwrap());
         let ports = others.each_ref().map(|l| l.local_addr().unwrap().port());
@@ -107,6 +113,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_next_servers_are_allowed() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let allowed = for_command("", &[]);
         let next: Vec<TcpListener> = (0..20).map(|_| TcpListener::bind("[::]:0").unwrap()).collect();
         assert!(next.iter().all(|l| allowed.contains(&l.local_addr().unwrap().port())));
