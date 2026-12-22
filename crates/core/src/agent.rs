@@ -734,7 +734,7 @@ impl Agent {
                 if self.ends.len() > 3 {
                     self.ends.remove(0);
                 }
-                let thoughts = thoughts || self.model.thinking == Thinking::Plain;
+                let thoughts = thoughts || self.model.thinking != Thinking::Signed;
                 let seconds = thought_for.as_secs_f64();
                 let records = reply.message.iter().flat_map(|m| journal::of_reply(m, thoughts, seconds));
                 records.for_each(|record| self.log(record));

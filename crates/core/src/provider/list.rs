@@ -12,7 +12,7 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{EFFORTS, Model, Provider, all, claude, deepseek, server, vercel};
+use super::{EFFORTS, Model, Provider, all, claude, deepseek, openai, server, vercel};
 
 /// How long to wait for a list. The person waits for it too.
 pub(super) const PATIENCE: Duration = Duration::from_secs(5);
@@ -51,7 +51,7 @@ static LISTED: Mutex<Vec<Model>> = Mutex::new(Vec::new());
 pub fn models() -> Vec<Model> {
     let listed = LISTED.lock().unwrap();
     let mut models: Vec<Model> = server::named().iter().flatten().map(|named| named.model).collect();
-    for known in [claude::MODELS.as_slice(), &deepseek::MODELS, &vercel::MODELS] {
+    for known in [claude::MODELS.as_slice(), &deepseek::MODELS, &openai::MODELS, &vercel::MODELS] {
         let theirs = || listed.iter().filter(|m| m.provider == known[0].provider);
         models.extend(known.iter().map(|m| theirs().find(|l| l.id == m.id).unwrap_or(m)));
         models.extend(theirs().filter(|l| !known.iter().any(|m| m.id == l.id)));

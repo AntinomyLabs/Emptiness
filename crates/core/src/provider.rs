@@ -10,6 +10,8 @@ pub mod claude;
 pub mod deepseek;
 mod list;
 mod messages;
+pub mod openai;
+mod responses;
 pub mod server;
 pub mod vercel;
 
@@ -94,11 +96,13 @@ async fn ask_for_key(person: &Person, title: &str, text: &str) -> SignIn {
     }
 }
 
-/// Whoever names a server of their own means to use it, so it comes first.
+/// The first there is a sign-in for is used if nobody chose. Whoever names a server of their own means to use it, so it
+/// comes first.
 pub fn all() -> Vec<Arc<dyn Provider>> {
     let mut all: Vec<Arc<dyn Provider>> = vec![
         Arc::new(claude::Claude::default()),
         Arc::new(deepseek::DeepSeek::default()),
+        Arc::new(openai::OpenAi::default()),
         Arc::new(vercel::Vercel::default()),
     ];
     if let Ok(Some(named)) = server::named() {
@@ -116,6 +120,8 @@ pub enum Thinking {
     Signed,
     /// The model's thoughts in plain text. They have to be sent back.
     Plain,
+    /// Encrypted, and valid only after the messages they were written for. Their text sums up what the model thought.
+    Sealed,
 }
 
 /// What differs between models.
@@ -153,6 +159,8 @@ pub struct Model {
     pub retires: Option<&'static str>,
     /// The one to ask when a safety classifier declines what this one was asked.
     pub deputy: Option<&'static str>,
+    /// With more tokens sent than this, all of them cost twice as much, and the reply half as much again.
+    pub long_from: Option<u64>,
 }
 
 impl Model {
@@ -193,10 +201,12 @@ impl Model {
     }
 
     fn cost_at(&self, u: &Usage, when: SystemTime) -> f64 {
-        let dollars = u.input as f64 * self.input
+        let sent = u.input as f64 * self.input
             + u.cache_write as f64 * self.cache_write
-            + u.cache_read as f64 * self.cache_read
-            + u.output as f64 * self.output;
+            + u.cache_read as f64 * self.cache_read;
+        let written = u.output as f64 * self.output;
+        let long = self.long_from.is_some_and(|most| u.sent() > most);
+        let dollars = if long { sent * 2.0 + written * 1.5 } else { sent + written };
         let hours = when.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 3600;
         let weekday = (hours / 24 + 3) % 7; // Monday is 0; 1970 began on a Thursday
         let peak = weekday < 5 && self.peak_hours.iter().any(|h| h.contains(&(hours % 24)));
@@ -324,7 +334,8 @@ impl Failure {
     }
 
     pub fn rejects_thinking(&self) -> bool {
-        self.status == 400 && self.text.contains("thinking") && self.text.contains("signature")
+        let signed = self.text.contains("thinking") && self.text.contains("signature");
+        self.status == 400 && (signed || self.text.to_lowercase().contains("encrypted content"))
     }
 
     pub fn context_full(&self) -> bool {
@@ -364,6 +375,14 @@ mod tests {
         assert_eq!([0, 1, 3, 4, 6, 10].map(|h| cost(&flash, friday + h)), [0.15, 0.3, 0.3, 0.15, 0.3, 0.15]);
         assert_eq!(cost(&flash, friday + 24 + 1), 0.15, "not on a Saturday");
         assert_eq!(cost(&opus, friday + 1), 4.0);
+    }
+
+    #[test]
+    fn a_long_context_costs_more_as_a_whole() {
+        let sol = Model::find("sol").unwrap();
+        let cost = |input, cache_read| sol.cost(&Usage { input, cache_read, output: 100_000, ..Usage::default() });
+        assert!((cost(72_000, 200_000) - (0.144 + 0.02 + 1.0)).abs() < 1e-9);
+        assert!((cost(100_000, 200_000) - (0.4 + 0.04 + 1.5)).abs() < 1e-9);
     }
 
     #[test]

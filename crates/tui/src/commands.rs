@@ -185,7 +185,8 @@ fn price(m: &Model) -> String {
         return format!("price not known here, so its costs are not counted{end}");
     }
     let peak = if m.peak_hours.is_empty() { "" } else { "; twice that at peak hours" };
-    format!("{} in, {} out per million tokens{peak}{end}", dollars(m.input), dollars(m.output))
+    let long = m.long_from.map_or_else(String::new, |most| format!("; more with over {} of context", short(most)));
+    format!("{} in, {} out per million tokens{peak}{long}{end}", dollars(m.input), dollars(m.output))
 }
 
 fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {

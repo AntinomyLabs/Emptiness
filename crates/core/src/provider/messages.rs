@@ -58,8 +58,19 @@ impl Connection {
         thinking: Thinking,
         on: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
+        self.send_as(call, thinking, as_it_is, on).await
+    }
+
+    /// The same, for a service whose reply comes in a format of its own.
+    pub async fn send_as(
+        &self,
+        call: anthropic::Call<Value>,
+        thinking: Thinking,
+        translate: Translate,
+        on: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Failure> {
         match call.raw().await {
-            Ok(reply) => read(reply.into_events(), thinking, on).await,
+            Ok(reply) => read(reply.into_events(), thinking, translate, on).await,
             Err(e) => {
                 let failure = Failure::from(e);
                 if failure.status == 401 {
@@ -69,6 +80,24 @@ impl Connection {
             }
         }
     }
+}
+
+/// Hands on what an event of a service means as events of this format, or says why there will be no more of them.
+pub type Translate = fn(&Value, &mut dyn FnMut(&Value)) -> Result<(), Failure>;
+
+fn as_it_is(v: &Value, hand_on: &mut dyn FnMut(&Value)) -> Result<(), Failure> {
+    // DeepSeek reports a timeout with an error that has no type.
+    if v["error"].is_object() {
+        let error = &v["error"];
+        let kind = error["type"].as_str().unwrap_or("timeout_error");
+        return Err(Failure {
+            status: if kind == "invalid_request_error" { 400 } else { 200 },
+            retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"),
+            ..Failure::fatal(error["message"].as_str().unwrap_or(kind))
+        });
+    }
+    hand_on(v);
+    Ok(())
 }
 
 /// Whether a system message can be at `i`: after what the person said, and before an answer or at the end. An edit can
@@ -103,7 +132,7 @@ impl From<CallError> for Failure {
             CallError::Api(api) => Self {
                 status: api.status().as_u16(),
                 text: api.message().map_or_else(|| api.to_string(), str::to_string),
-                retry: api.is_retryable(),
+                retry: api.is_retryable() && !used_up(&parse_text(api.raw_body())["error"]),
                 retry_after: api.retry_after(),
                 spent: Usage::default(),
             },
@@ -133,7 +162,42 @@ impl From<StreamError> for Failure {
 }
 
 pub fn parse(item: &RawValue) -> Value {
-    serde_json::from_str(item.get()).unwrap_or_default()
+    parse_text(item.get())
+}
+
+fn parse_text(json: &str) -> Value {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// Whether an error means that the account has nothing left to spend. OpenAI gives it the status of a request that came
+/// too soon, but no waiting helps.
+pub fn used_up(error: &Value) -> bool {
+    let code = error["code"].as_str().unwrap_or_default();
+    matches!(code, "insufficient_quota" | "credit_balance_exhausted")
+        || code.ends_with("_spend_limit_exceeded")
+        || code.ends_with("_usage_limit_exceeded")
+        || error["type"] == "insufficient_quota"
+}
+
+/// How many messages of a request can be marked as ends of what is in the cache.
+const CACHE_POINTS: usize = 3;
+
+/// Where the last requests ended, at a message that can be marked.
+///
+/// The service itself caches each request whole. After an edit that entry no longer matches, and without an older one
+/// the entire context would be written to the cache again at a higher price than plain input.
+pub fn cache_points(ends: &[usize], items: &[Raw], can_be: impl Fn(&RawValue) -> bool) -> Vec<usize> {
+    let mut points = Vec::new();
+    for &end in ends.iter().rev() {
+        let end = end.min(items.len().saturating_sub(1));
+        if let Some(i) = (0..end).rev().find(|&i| can_be(&items[i]))
+            && !points.contains(&i)
+            && points.len() < CACHE_POINTS
+        {
+            points.push(i);
+        }
+    }
+    points
 }
 
 /// How much all pictures of a request may take, in base64. The services refuse a request of more than 32 MB.
@@ -234,15 +298,25 @@ pub fn count(usage: &mut Usage, v: &Value) {
 /// How long a server may say that it is there, and nothing else. A model that thinks in silence can take many minutes.
 const SILENCE: Duration = Duration::from_secs(20 * 60);
 
-async fn read(events: ServerSentEvents, thinking: Thinking, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
+async fn read(
+    events: ServerSentEvents,
+    thinking: Thinking,
+    translate: Translate,
+    on: &mut dyn FnMut(Delta),
+) -> Result<Reply, Failure> {
     let mut reply = Assembly::new(thinking);
-    match follow(events, &mut reply, on).await {
+    match follow(events, &mut reply, translate, on).await {
         Ok(()) => Ok(reply.finish()),
         Err(failure) => Err(Failure { spent: reply.spent(), ..failure }),
     }
 }
 
-async fn follow(mut events: ServerSentEvents, reply: &mut Assembly, on: &mut dyn FnMut(Delta)) -> Result<(), Failure> {
+async fn follow(
+    mut events: ServerSentEvents,
+    reply: &mut Assembly,
+    translate: Translate,
+    on: &mut dyn FnMut(Delta),
+) -> Result<(), Failure> {
     let mut heard = Instant::now();
     while let Some(event) = events.try_next().await? {
         let v: Value = match event.data() {
@@ -250,24 +324,14 @@ async fn follow(mut events: ServerSentEvents, reply: &mut Assembly, on: &mut dyn
             data => serde_json::from_str(data).map_err(|e| Failure::lost(format!("unreadable event: {e}")))?,
         };
         // Something between that only keeps the connection open, which it could do forever.
-        if v.is_null() || event.event() == "ping" || v["type"] == "ping" {
+        if v.is_null() || event.event() == "ping" || v["type"] == "ping" || v["type"] == "keepalive" {
             if heard.elapsed() > SILENCE {
                 return Err(Failure::lost("nothing of the reply has come for a long time"));
             }
             continue;
         }
         heard = Instant::now();
-        // DeepSeek reports a timeout with an error that has no type.
-        if v["error"].is_object() {
-            let error = &v["error"];
-            let kind = error["type"].as_str().unwrap_or("timeout_error");
-            return Err(Failure {
-                status: if kind == "invalid_request_error" { 400 } else { 200 },
-                retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"),
-                ..Failure::fatal(error["message"].as_str().unwrap_or(kind))
-            });
-        }
-        reply.event(&v, on);
+        translate(&v, &mut |v| reply.event(v, on))?;
         if reply.finished {
             return Ok(());
         }
@@ -342,6 +406,7 @@ impl Assembly {
             "content_block_delta" => {
                 let Some(at) = self.place(v) else { return };
                 let (delta, block) = (&v["delta"], &mut self.blocks[at]);
+                let between_commands = block["phase"] == "commentary";
                 let mut append = |key: &str| {
                     let piece = delta[key].as_str().unwrap_or_default();
                     match &mut block[key] {
@@ -351,13 +416,14 @@ impl Assembly {
                     piece.to_string()
                 };
                 match delta["type"].as_str().unwrap_or_default() {
+                    "text_delta" if between_commands => on(Delta::Update(append("text"))),
                     "text_delta" => on(Delta::Text(append("text"))),
                     "thinking_delta" => {
                         let piece = append("thinking");
                         if !piece.is_empty() {
                             on(match self.thinking {
                                 Thinking::Signed => Delta::Update(piece),
-                                Thinking::Plain => Delta::Thought(piece),
+                                Thinking::Plain | Thinking::Sealed => Delta::Thought(piece),
                             });
                         }
                     }
@@ -414,6 +480,13 @@ impl Assembly {
         let name = block["name"].as_str().unwrap_or_default();
         let input = if name == "bash" { bash::Input::parse(json) } else { Err(format!("there is no tool {name}")) };
         block["input"] = serde_json::from_str(json).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+        // Where the call goes back as text it has to be the same one, or what follows is not in the cache any more.
+        if self.thinking == Thinking::Sealed {
+            let again = block["input"].to_string();
+            if again != json {
+                block["arguments"] = json.into();
+            }
+        }
         self.calls.push((at, Call { id: block["id"].as_str().unwrap_or_default().to_string(), input }));
     }
 
@@ -442,13 +515,13 @@ impl Assembly {
         // An empty text block is refused, and so is a signed thinking block that was cut off before its signature.
         self.blocks.retain(|b| match b["type"].as_str() {
             Some("text") => b["text"] != "",
-            Some("thinking") if self.thinking == Thinking::Signed => {
+            Some("thinking") if self.thinking != Thinking::Plain => {
                 b["signature"].as_str().is_some_and(|s| !s.is_empty())
             }
             _ => true,
         });
         // Thoughts alone are no message, as after a cut in the middle of them.
-        if self.thinking == Thinking::Plain && self.blocks.iter().all(|b| b["type"] == "thinking") {
+        if self.thinking != Thinking::Signed && self.blocks.iter().all(|b| b["type"] == "thinking") {
             self.blocks.clear();
         }
         let text = self.blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();

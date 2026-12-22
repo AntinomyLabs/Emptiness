@@ -19,7 +19,7 @@ usage: emptiness [options] [message]
   -c, --continue        resume the last session in this directory
   -r, --resume          choose an earlier session of this directory
   -p, --print           print the answer to the message (or standard input) and exit
-      --model NAME      opus (default), sonnet, fable, deepseek, or a full model ID
+      --model NAME      opus (default), sonnet, fable, deepseek, gpt, or a full model ID
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
                         read-only: they change nothing   yolo: no limits
@@ -35,7 +35,8 @@ usage: emptiness [options] [message]
 
 Inside the sandbox commands run without asking. What needs more is asked about first.
 
-sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY or AI_GATEWAY_API_KEY
+sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY or
+          AI_GATEWAY_API_KEY
 server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL,
           EMPTINESS_SERVER_MODEL and EMPTINESS_SERVER_API_KEY, and for the model
           EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens)

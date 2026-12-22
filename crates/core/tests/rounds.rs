@@ -9,6 +9,7 @@ use emptiness_core::Person;
 use emptiness_core::provider::Provider;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
+use emptiness_core::provider::openai::OpenAi;
 use emptiness_core::provider::server::Server;
 use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::session::{Meta, Told};
@@ -29,11 +30,13 @@ fn agent(
     let key = |key: &str| serde_json::json!({"type": "api_key", "key": key});
     let keys = serde_json::json!({
         "claude": key("c-key"), "deepseek": key("d-key"), "vercel": key("v-key"), "server": key("s-key"),
+        "openai": key("o-key"),
     });
     std::fs::write(home.join("auth.json"), keys.to_string()).unwrap();
     let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
     let (gateway, server) = (Arc::new(Vercel::at(url)), Arc::new(Server::at(url)));
-    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), gateway, server]);
+    let openai = Arc::new(OpenAi::at(&format!("{url}/v1/")));
+    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), openai, gateway, server]);
     let mode = if Sandbox::supported() { Mode::Workspace } else { Mode::Yolo };
     let sandbox = Sandbox::new(mode, home, &session.cwd);
     let (tx, events) = unbounded_channel();
@@ -1148,6 +1151,122 @@ async fn a_server_of_ones_own_gets_what_it_was_said_to_take() {
     assert_eq!((&last["model"], &last["max_tokens"]), (&"zai-org/GLM-5.3-Flash".into(), &5000.into()));
     assert_eq!(last["output_config"]["effort"], "low");
     assert!(last["messages"].to_string().contains("/ 100,000 tokens"));
+}
+
+/// What the model says between commands, as OpenAI marks it.
+fn aside(text: &str) -> Value {
+    json!({"type": "text", "text": text, "phase": "commentary"})
+}
+
+#[tokio::test]
+async fn openai_gets_the_conversation_in_its_own_format() {
+    // Not as this program would write it: that has to go back as it came.
+    let written = r#"{ "command":"echo h\u0069", "description":"greet" }"#;
+    let mut call = bash("call_1", "greet", "echo hi");
+    call["arguments"] = written.into();
+    let script = move |n, _: &Value| match n {
+        0 => now(vec![think("Easy."), aside("I greet."), call.clone()]),
+        1 => now(vec![think("Now shorter."), bash("call_2", "shorten", &edit("m[2]['content'][0]['content'] = 'hi'"))]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("openai", Box::new(script));
+    r.agent.model = Model::find("gpt").unwrap();
+    r.agent.turn("greet me").await.unwrap();
+
+    let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
+    assert!(head.starts_with("post /v1/responses ") && head.contains("authorization: bearer o-key"), "{head}");
+    let first = r.sent(0);
+    assert_eq!((&first["model"], &first["store"]), (&"gpt-6.2-sol".into(), &false.into()));
+    assert_eq!(first["reasoning"], json!({"effort": "high", "context": "all_turns", "summary": "auto"}));
+    assert_eq!((&first["tools"][0]["type"], &first["tools"][0]["strict"]), (&"function".into(), &false.into()));
+    assert_eq!(first["tools"][0]["parameters"]["type"], "object");
+    let input = first["input"].as_array().unwrap();
+    assert_eq!((input.len(), &input[0]["role"], &input[1]["role"]), (2, &"developer".into(), &"user".into()));
+    assert!(input[1]["content"][0]["text"].as_str().unwrap().ends_with("greet me"));
+
+    let second = r.sent(1)["input"].as_array().unwrap().clone();
+    let summary = json!([{"type": "summary_text", "text": "Easy."}]);
+    let sealed = json!({"type": "reasoning", "id": "rs_0", "summary": summary, "encrypted_content": "c2lnbmF0dXJl"});
+    assert_eq!(second[2], sealed);
+    assert_eq!(second[3], json!({"role": "assistant", "content": "I greet.", "phase": "commentary"}));
+    let call = json!({"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": written});
+    assert_eq!(second[4], call, "word for word");
+    assert_eq!((&second[5]["type"], &second[5]["call_id"]), (&"function_call_output".into(), &"call_1".into()));
+    assert!(second[5]["output"][0]["text"].as_str().unwrap().starts_with("hi\n"));
+    assert_eq!(second[6]["role"], "developer", "a note is no word of the person");
+    let marked = |input: &[Value]| -> Vec<usize> {
+        (0..input.len()).filter(|i| input[*i].to_string().contains("prompt_cache_breakpoint")).collect()
+    };
+    assert_eq!(marked(&second), [1], "where the request before this one ended");
+
+    let third = r.sent(2)["input"].as_array().unwrap().clone();
+    assert_eq!(third[..5], second[..5], "what came before the edit is untouched, its thought included");
+    assert_eq!(third[5]["output"], json!([{"type": "input_text", "text": "hi"}]));
+    assert_eq!(third[7]["type"], "function_call", "the thought after the edit is gone");
+    assert_eq!(marked(&third), [1], "what comes before the change is looked for in the cache");
+    let m = r.agent.meter();
+    assert_eq!((m.last.input, m.last.cache_read, m.last.cache_write, m.last.output), (3, 90, 7, 50));
+
+    let seen = r.seen();
+    assert!(seen.contains(&Event::Thought("Easy.".into())) && seen.contains(&Event::Update("I gree".into())));
+    assert!(r.agent.history().contains(&Record::Update { text: "I greet.".into() }));
+
+    r.agent.effort = "low".into();
+    r.agent.turn("again").await.unwrap();
+    let fourth = r.sent(3);
+    assert_eq!(fourth["reasoning"]["effort"], "high", "at the beginning it stays, and so does the cache");
+    let input = fourth["input"].as_array().unwrap();
+    let change = json!({"type": "configuration_update", "reasoning": {"effort": "low"}});
+    let at = input.iter().position(|item| *item == change).unwrap();
+    assert!(input[at + 1]["content"].to_string().contains("again"), "before what the person says next");
+
+    r.agent.model = Model::find("opus").unwrap();
+    r.agent.turn("and now you").await.unwrap();
+    let there = r.sent(4)["messages"].to_string();
+    assert!(there.contains("I greet.") && there.contains("call_1"));
+    let own = ["phase", "arguments", "signature", "output_config"];
+    assert!(own.iter().all(|field| !there.contains(&format!("\"{field}\""))), "{there}");
+}
+
+#[tokio::test]
+async fn openai_says_what_waiting_does_not_help() {
+    let spent = r#"{"error": {"message": "You have no credits left.", "type": "insufficient_quota", "code": "credit_balance_exhausted"}}"#;
+    let unverified = r#"{"error": {"message": "Your organization must be verified to generate reasoning summaries.", "type": "invalid_request_error"}}"#;
+    let broken = |code: &str, why: &str| {
+        Answer::Ends(vec![think("Hm.")], json!({"status": "failed", "error": {"code": code, "message": why}}))
+    };
+    let cut = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}});
+    let filtered = json!({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}});
+    let script = move |n, _: &Value| match n {
+        0 => Answer::Error(429, spent),
+        1 => Answer::Error(400, unverified),
+        2 => broken("server_error", "Try again."),
+        3 => Answer::Ends(vec![think("Long."), bash("call_1", "", "touch never")], cut.clone()),
+        4 => now(vec![say("Short.")]),
+        5 => broken("context_length_exceeded", "Your input exceeds the context window of this model."),
+        6 => broken("cyber_policy", "This looks dangerous."),
+        _ => Answer::Ends(vec![say("Well")], filtered.clone()),
+    };
+    let mut r = rig("openai-errors", Box::new(script));
+    (r.agent.model, r.agent.retry_after) = (Model::find("luna").unwrap(), Duration::from_millis(1));
+    let mut ends = Vec::new();
+    for _ in 0..5 {
+        ends.push(match r.agent.turn("go").await.unwrap() {
+            End::Stopped(why) => why,
+            end => format!("{end:?}"),
+        });
+    }
+    assert_eq!(ends[0], "HTTP 429: You have no credits left.");
+    assert_eq!(ends[1], "Done");
+    assert!(ends[2].contains("context is full"), "{}", ends[2]);
+    assert_eq!(ends[3], "HTTP 400: This looks dangerous.");
+    assert!(ends[4].contains("content_filter"), "{}", ends[4]);
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 8, "only a trouble of the service is tried again");
+    assert_eq!(r.sent(1)["reasoning"]["summary"], "auto");
+    assert!((2..8).all(|n| r.sent(n)["reasoning"].get("summary").is_none()), "and it is not asked for again");
+    assert!(!r.dir.join("never").exists());
+    let after_cut = r.sent(4)["input"].to_string();
+    assert!(after_cut.contains("not run: the reply ended in the middle of this call"));
 }
 
 #[tokio::test]

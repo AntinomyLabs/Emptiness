@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::list::PATIENCE;
-use super::messages::{Body, Connection, Pictures, count, parse, takes_note};
+use super::messages::{Body, Connection, Pictures, cache_points, count, parse, takes_note};
 use super::{
     BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
 };
@@ -24,8 +24,6 @@ const ID: &str = "claude";
 /// `mid-conversation-output-config`: the effort can change without a new beginning.
 const BETAS: &str = "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,\
                      mid-conversation-output-config-2026-07-01";
-/// The API allows four cache breakpoints; the automatic one on the last message is the fourth.
-const CACHE_POINTS: usize = 3;
 
 /// What the models have in common.
 const CLAUDE: Model = Model {
@@ -47,6 +45,7 @@ const CLAUDE: Model = Model {
     sees: true,
     retires: None,
     deputy: None,
+    long_from: None,
 };
 
 /// The newest first: a name such as `sonnet` finds the first that fits.
@@ -234,7 +233,7 @@ fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>
         cache_control: Some(json!({"type": "ephemeral"})),
         messages: Conversation {
             items: request.items,
-            marked: cache_points(request.ends, request.items),
+            marked: cache_points(request.ends, request.items, cacheable),
             pictures: Pictures::of(request.items, request.model.sees),
             model: request.model,
         },
@@ -276,24 +275,6 @@ impl Serialize for Conversation<'_> {
     }
 }
 
-/// Where the last requests ended.
-///
-/// The automatic breakpoint caches each request whole. After an edit that entry no longer matches, and without an
-/// older one the entire context would be written to the cache again at a higher price than plain input.
-fn cache_points(ends: &[usize], items: &[Raw]) -> Vec<usize> {
-    let mut points = Vec::new();
-    for &end in ends.iter().rev() {
-        let end = end.min(items.len().saturating_sub(1));
-        if let Some(i) = (0..end).rev().find(|&i| cacheable(&items[i]))
-            && !points.contains(&i)
-            && points.len() < CACHE_POINTS
-        {
-            points.push(i);
-        }
-    }
-    points
-}
-
 fn cacheable(item: &RawValue) -> bool {
     let v = parse(item);
     let last = v["content"].as_array().and_then(|c| c.last());
@@ -330,7 +311,7 @@ mod tests {
             message("system", "last".into()),
         ];
         let send = |name: &str, items: &[Raw]| {
-            let (marked, model) = (cache_points(&[2, 4], items), Model::find(name).unwrap());
+            let (marked, model) = (cache_points(&[2, 4], items, cacheable), Model::find(name).unwrap());
             serde_json::to_value(Conversation { items, marked, pictures: Pictures::of(items, true), model }).unwrap()
         };
         let roles = |v: &Value| {
@@ -363,7 +344,7 @@ mod tests {
     fn models_and_cost() {
         assert_eq!(["opus", "sonnet"].map(|m| Model::find(m).unwrap().id), ["claude-opus-5-6", "claude-sonnet-5-6"]);
         assert_eq!(Model::find("claude-opus-5").unwrap().id, "claude-opus-5");
-        assert!(Model::find("").is_none() && Model::find("gpt").is_none());
+        assert!(Model::find("").is_none() && Model::find("gemini").is_none());
         let u = Usage { input: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000, output: 1_000_000 };
         assert!((Model::find("opus").unwrap().cost(&u) - 29.2).abs() < 1e-9);
     }

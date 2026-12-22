@@ -2,7 +2,7 @@
 
 Build the programs for Linux first, with scripts/build-linux.sh. Then, in the root of this repository:
 
-    export AI_GATEWAY_API_KEY=...    # or DEEPSEEK_API_KEY, with -m deepseek-flash
+    export AI_GATEWAY_API_KEY=...    # or DEEPSEEK_API_KEY with -m deepseek-flash, OPENAI_API_KEY with -m gpt-6.2-sol
     PYTHONPATH=scripts uvx --python 3.12 harbor run -a harbor_agent:Emptiness \\
         -m deepseek/deepseek-v4.1-flash-1017 --effort max -d frontier-harness-eval/frontier-harness-eval-lite
 
@@ -35,7 +35,7 @@ LONGEST_TEXT = 20_000
 # What the start of the program takes of the agent's time.
 START = 10
 OWN = "EMPTINESS_SERVER"
-SERVERS = {"AI_GATEWAY": "Vercel AI Gateway", "DEEPSEEK": "DeepSeek", "ANTHROPIC": "Anthropic"}
+SERVERS = {"AI_GATEWAY": "Vercel AI Gateway", "DEEPSEEK": "DeepSeek", "OPENAI": "OpenAI", "ANTHROPIC": "Anthropic"}
 
 
 class Emptiness(BaseInstalledAgent):
@@ -108,7 +108,8 @@ class Emptiness(BaseInstalledAgent):
             return OWN
         if "/" in self.model_name:
             return "AI_GATEWAY"
-        return "DEEPSEEK" if "deepseek" in self.model_name else "ANTHROPIC"
+        lines = {"deepseek": "DEEPSEEK", "gpt": "OPENAI"}
+        return next((owner for name, owner in lines.items() if name in self.model_name), "ANTHROPIC")
 
     def server(self):
         if self.owner() == OWN:

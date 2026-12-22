@@ -352,7 +352,7 @@ impl Transcript {
             items.extend(tail.iter().cloned());
             self.items = items;
             match thinking {
-                Thinking::Signed => self.strip_thinking(first),
+                Thinking::Signed | Thinking::Sealed => self.strip_thinking(first),
                 Thinking::Plain => 0,
             }
         };
@@ -410,7 +410,7 @@ impl Transcript {
 
     /// Takes the thinking blocks out of every message from `first` on.
     ///
-    /// Claude ties a thinking block to the conversation before it. After an edit the later ones no longer verify, and
+    /// Claude and OpenAI tie a thinking block to the conversation before it. After an edit the later ones no longer verify, and
     /// as long as one of them is sent the API also drops every block that follows, the new and valid ones included.
     pub fn strip_thinking(&mut self, first: usize) -> usize {
         let mut dropped = 0;
@@ -475,14 +475,14 @@ fn without_thinking(item: &mut Raw) -> (usize, bool) {
     (gone, left || gone == 0)
 }
 
-/// Takes the fields out of the calls in a message that only one provider knows.
+/// Takes the fields out of the calls and the text of a reply that only one provider knows.
 fn without_extras(item: &mut Raw) {
-    if !item.get().contains("\"tool_use\"") {
+    if role(item) != "assistant" {
         return;
     }
     let mut v: Value = serde_json::from_str(item.get()).unwrap_or_default();
-    for call in v["content"].as_array_mut().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
-        call.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "type" | "id" | "name" | "input"));
+    for block in v["content"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        block.retain(|k, _| matches!(k.as_str(), "type" | "text" | "id" | "name" | "input"));
     }
     *item = raw(&v);
 }

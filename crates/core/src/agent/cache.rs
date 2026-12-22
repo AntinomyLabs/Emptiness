@@ -9,6 +9,8 @@ use crate::transcript::Edit;
 
 /// When an entry is refreshed, counted from the last time it was read.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
+/// An entry that lives as long as this outlasts whatever is waited for here.
+const LONG_LIVED: Duration = Duration::from_secs(30 * 60);
 /// Fewer tokens than this are not worth a word when the cache did not have them.
 pub const WORTH_A_WORD: u64 = 4_000;
 /// After a pause of so many minutes, the pause is the likely reason.
@@ -50,7 +52,8 @@ impl Agent {
     /// Without this, a command that runs longer than the entry lives makes the next request write the whole context
     /// again. A refresh only reads it, which is far cheaper, until many of them together cost what they save.
     fn time_to_refresh(&self) -> Option<Duration> {
-        let (after, cache_entry, life) = (self.refresh_after?, self.cache_entry.as_ref()?, self.model.cache_life?);
+        let life = self.model.cache_life.filter(|life| *life < LONG_LIVED)?;
+        let (after, cache_entry) = (self.refresh_after?, self.cache_entry.as_ref()?);
         let (read, write) = self.model.cache_cost(cache_entry.tokens);
         let age = cache_entry.read_at.elapsed().unwrap_or_default();
         let worth = cache_entry.spent + read < write - read && self.affordable() >= SHORTEST;
@@ -246,6 +249,8 @@ mod tests {
         agent.cache_entry = cache_entry(100, 0.0);
         agent.model = Model::find("deepseek").unwrap();
         assert!(agent.time_to_refresh().is_none(), "its cache lives for hours");
+        agent.model = Model::find("gpt").unwrap();
+        assert!(agent.time_to_refresh().is_none(), "half an hour is long enough");
         agent.model = Model::find("opus").unwrap();
         agent.refresh_after = None;
         assert!(agent.time_to_refresh().is_none());

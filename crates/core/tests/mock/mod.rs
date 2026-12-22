@@ -1,4 +1,5 @@
-//! A stand-in for the Messages API on localhost: it streams scripted replies and keeps what it was sent.
+//! A stand-in for the Messages API on localhost, and for the Responses API: it streams scripted replies and keeps what it
+//! was sent.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -85,9 +86,13 @@ impl Mock {
                 let n = kept.lock().unwrap().len();
                 let answer = script(n, &body);
                 let usage = cached(&mut known, &body);
+                let responses = body.get("input").is_some();
                 kept.lock().unwrap().push(body);
                 kept_heads.lock().unwrap().push(head);
-                std::thread::spawn(move || drop(write(stream, answer, usage)));
+                std::thread::spawn(move || match responses {
+                    true => drop(respond(stream, answer)),
+                    false => drop(write(stream, answer, usage)),
+                });
             }
         });
         Self { url, requests, heads, refreshes, refresh_answer }
@@ -226,6 +231,58 @@ fn write(mut s: TcpStream, answer: Answer, usage: Value) -> std::io::Result<()> 
         event(&mut s, json!({"type": "message_stop"}))?;
     }
     Ok(())
+}
+
+/// An answer in the Responses format. An error is the JSON of its body there, and what [`Answer::Ends`] says of the end
+/// are fields of the response.
+fn respond(mut s: TcpStream, answer: Answer) -> std::io::Result<()> {
+    let (blocks, end) = match answer {
+        Answer::Reply(blocks, _) => (blocks, json!({"status": "completed"})),
+        Answer::Ends(blocks, end) => (blocks, end),
+        Answer::Error(status, body) => {
+            let head =
+                format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}", body.len());
+            return write!(s, "{head}\r\nconnection: close\r\n\r\n{body}");
+        }
+        _ => return Ok(()),
+    };
+    s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
+    event(&mut s, json!({"type": "response.created", "response": {"id": "resp_1", "model": "mock", "usage": null}}))?;
+    for (i, block) in blocks.iter().enumerate() {
+        let at = |mut v: Value| {
+            v["output_index"] = i.into();
+            v
+        };
+        let (mut item, kind, text) = match block["type"].as_str().unwrap() {
+            "text" => {
+                let item = json!({"type": "message", "id": format!("msg_{i}"), "phase": block["phase"], "content": []});
+                (item, "response.output_text.delta", block["text"].as_str().unwrap().to_string())
+            }
+            "thinking" => {
+                let item =
+                    json!({"type": "reasoning", "id": format!("rs_{i}"), "summary": [], "encrypted_content": "half"});
+                (item, "response.reasoning_summary_text.delta", block["thinking"].as_str().unwrap().to_string())
+            }
+            _ => {
+                let item = json!({"type": "function_call", "id": format!("fc_{i}"), "call_id": block["id"], "name": "bash", "arguments": ""});
+                let written = block["arguments"].as_str().map_or_else(|| block["input"].to_string(), str::to_string);
+                (item, "response.function_call_arguments.delta", written)
+            }
+        };
+        event(&mut s, at(json!({"type": "response.output_item.added", "item": item})))?;
+        for piece in split(&text.into(), "", "delta") {
+            event(&mut s, at(json!({"type": kind, "delta": piece["delta"]})))?;
+        }
+        if let Some(signature) = block.get("signature") {
+            item["encrypted_content"] = signature.clone();
+        }
+        event(&mut s, at(json!({"type": "response.output_item.done", "item": item})))?;
+    }
+    let mut response = end;
+    let details = json!({"cached_tokens": 90, "cache_write_tokens": 7});
+    response["usage"] = json!({"input_tokens": 100, "input_tokens_details": details, "output_tokens": 50});
+    let kind = format!("response.{}", response["status"].as_str().unwrap());
+    event(&mut s, json!({"type": kind, "response": response}))
 }
 
 fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value) -> std::io::Result<()> {

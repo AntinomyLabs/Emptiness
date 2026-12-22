@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use emptiness_core::auth::{Auth, Credential, Key, Secret, Store};
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
+use emptiness_core::provider::openai::OpenAi;
 use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::provider::{Listed, Prices, Provider};
 use emptiness_core::{Accounts, Model};
@@ -82,6 +83,23 @@ async fn deepseek_has_its_list_beside_the_other_format() {
     assert_eq!((found.len(), facts(&found[0])), (2, new));
     let heads = heads.lock().unwrap();
     assert!(heads.starts_with("get /models ") && heads.contains("authorization: bearer k-1"), "{heads}");
+}
+
+#[tokio::test]
+async fn openai_lists_what_is_like_the_models_known_here() {
+    let model = |id: &str, created: u64| json!({"id": id, "object": "model", "created": created, "owned_by": "system"});
+    let mut leaving = model("gpt-6-luna", 5);
+    leaving["shutdown_date"] = "2027-06-30".into();
+    let others = ["gpt-4o", "gpt-6-sol", "gpt-image-3", "gpt-7-transcribe", "gpt-6.2-sol-2026-11-02", "whisper-1"];
+    let mut data: Vec<Value> = others.iter().map(|id| model(id, 9)).collect();
+    data.extend([leaving, model("gpt-6.2-sol", 7), model("gpt-6.10-sol", 8)]);
+    let (url, heads) = serve(200, &json!({"object": "list", "data": data}));
+    let found = listed(&OpenAi::at(&format!("{url}/v1"))).await;
+    let ids: Vec<_> = found.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6.10-sol", "gpt-6.2-sol", "gpt-6-luna"]);
+    assert_eq!((found[2].retires.as_deref(), found[2].efforts.len()), (Some("2027-06-30"), 5));
+    let heads = heads.lock().unwrap();
+    assert!(heads.starts_with("get /v1/models ") && heads.contains("authorization: bearer k-1"), "{heads}");
 }
 
 #[tokio::test]

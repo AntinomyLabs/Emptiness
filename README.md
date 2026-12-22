@@ -8,7 +8,7 @@
 
 The model gets one tool, `bash`, and a context it can edit itself. Commands run in a sandbox: the agent works freely inside your project and asks before it goes online or changes anything else.
 
-Written in Rust. Works with Claude and DeepSeek models.
+Written in Rust. Works with Claude, OpenAI and DeepSeek models.
 
 The idea comes from [FreeHand](https://github.com/microsoft/FreeHand) by Microsoft and its [paper](https://arxiv.org/abs/2612.02442): one tool, a short prompt, and a model that looks after its own context. Emptiness implements it anew in Rust. Beyond that, we are working on the engineering around it, such as sandboxing, cost and reliability, and use further research to make the whole system more efficient and to find out what else this approach can do. The project is under active development.
 
@@ -38,9 +38,10 @@ Run `/login` and choose a provider:
 |---|---|---|
 | Claude | Claude Console account or API key | `ANTHROPIC_API_KEY` |
 | DeepSeek | API key | `DEEPSEEK_API_KEY` |
+| OpenAI | API key | `OPENAI_API_KEY` |
 | Vercel AI Gateway | API key | `AI_GATEWAY_API_KEY` |
 
-API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude subscription is not supported.
+API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude or ChatGPT subscription is not supported.
 
 The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead. `/model` lists the other models your key can use, except for Claude, which needs a sign-in of its own.
 
@@ -69,7 +70,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, a full model ID, or a part of one such as `1017` |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017` |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
@@ -107,7 +108,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Up, Down | Earlier messages, also from previous sessions |
 | Ctrl+R | Search earlier messages |
 | Ctrl+G | Write the message in your editor |
-| Ctrl+T | Show or hide what the model thinks (DeepSeek only) |
+| Ctrl+T | Show or hide what the model thinks (DeepSeek, and OpenAI in summary) |
 | Ctrl+O | Show long commands and changes whole, or shorten them |
 | Esc | Stop; twice to clear the input |
 | Ctrl+C | Stop; twice to quit |
@@ -135,6 +136,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
 | `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
 | `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of DeepSeek's or the gateway; it has to speak the Claude Messages format |
+| `OPENAI_BASE_URL` | Another server in the place of OpenAI's; it has to speak the Responses format |
 
 </details>
 
@@ -166,7 +168,7 @@ Limits are enforced by the system for the command and everything it starts: Seat
 Good to know:
 
 - Commands can read files outside the workspace. Once the network is open, they can also send what they read.
-- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `AI_GATEWAY_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
+- No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `OPENAI_`, `AI_GATEWAY_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered, and neither are hooks that `core.hooksPath` keeps among the files of the project, as Husky does.
@@ -201,11 +203,11 @@ Because the context is the model's to change, what happened is recorded separate
 
 What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; the model is told how many rounds it takes until that pays off. Messages that are only added, such as an image, leave the cache as it is, and so does updating Emptiness in the middle of a session.
 
-The status line shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. DeepSeek keeps it for hours.
+The status line shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. OpenAI keeps it for at least half an hour, DeepSeek for hours.
 
-`/effort` leaves the cache as it is with Claude, which takes the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
+`/effort` leaves the cache as it is with Claude and OpenAI, which take the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
 
-The cost is an estimate from list prices. A Token Pass counts DeepSeek at lower ones. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days.
+The cost is an estimate from list prices. A Token Pass counts DeepSeek at lower ones. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days. OpenAI charges twice as much for what is sent, and half as much again for the reply, once more than 272,000 tokens are sent; that is counted too.
 
 Sessions are kept in `~/.emptiness`, and each can be open in one window at a time. They contain command output and changed files, which may include sensitive data.
 
@@ -261,7 +263,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
 | [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
 
-To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
+To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it, as [`responses.rs`](crates/core/src/provider/responses.rs) does for OpenAI. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
 
 ## License
 

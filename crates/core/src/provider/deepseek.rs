@@ -39,6 +39,7 @@ pub(super) const DEEPSEEK: Model = Model {
     sees: true,
     retires: None,
     deputy: None,
+    long_from: None,
 };
 
 /// The prices are those outside the peak hours. Writing to the cache costs nothing extra.

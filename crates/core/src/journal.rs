@@ -184,6 +184,7 @@ pub fn of_reply(message: &Raw, thoughts: bool, seconds: f64) -> Vec<Record> {
                 text if thoughts => Record::Thought { text, seconds },
                 text => Record::Update { text },
             }),
+            "text" if block["phase"] == "commentary" => Some(Record::Update { text: text("text")? }),
             "text" => Some(Record::Answer { text: text("text")? }),
             _ => None,
         }
@@ -197,7 +198,7 @@ fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
     let mut records = Vec::new();
     for (i, (item, v)) in items.iter().zip(&values).enumerate() {
         if role(item) == "assistant" {
-            records.extend(of_reply(item, thinking == Thinking::Plain, 0.0));
+            records.extend(of_reply(item, thinking != Thinking::Signed, 0.0));
             let results = values.get(i + 1).map(blocks).unwrap_or_default();
             for call in blocks(v).iter().filter(|b| b["type"] == "tool_use") {
                 let result = results.iter().find(|r| r["tool_use_id"] == call["id"]);
