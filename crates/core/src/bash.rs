@@ -22,7 +22,11 @@ pub const PATIENCE: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_S: u64 = 86_400;
 /// How much of an output the model is shown. The middle of a longer one is left out: it stays in the file, where the
 /// model can look for what it needs, and does not fill the context of every later round.
-const SHOWN_BYTES: u64 = 10_000;
+const SHOWN_BYTES: u64 = 16_000;
+/// How far the two parts of it are shortened to end with whole lines.
+const LONG_LINE: usize = 1_000;
+/// In a longer output the lines are not counted.
+const COUNTED_BYTES: u64 = 100_000_000;
 
 /// The process groups of the commands that are running.
 static RUNNING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -96,7 +100,7 @@ pub fn spec() -> Value {
              you get what it printed so far and its number. So run a long one as it is, without a timeout to make it \
              fit, and let it print how far it is. Start a server, and whatever has to go on when you are done, \
              detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left running is reported with its number. \
-             Of an output over {shown} characters the middle is left out, and you are told where all of it is."
+             Of an output over {shown} characters the middle is left out, and you are told which lines, and where all of it is."
         ),
         "input_schema": {
             "type": "object",
@@ -341,25 +345,50 @@ pub fn kill_running() {
 fn read_shown(path: &Path, from: u64) -> io::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let mut read = |from: u64, count: u64| -> io::Result<String> {
+    let mut read = |from: u64, count: u64| -> io::Result<Vec<u8>> {
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
         (&mut file).take(count).read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
     };
     let from = from.min(size); // the command may have emptied the file
     let half = SHOWN_BYTES / 2;
-    let text = match size - from {
-        new if new <= SHOWN_BYTES => read(from, new)?,
-        new => format!(
-            "{}\n[... {} bytes left out; all of it: {} ...]\n{}",
-            read(from, half)?,
-            new - 2 * half,
-            path.display(),
-            read(size - half, half)?
-        ),
-    };
+    if size - from <= SHOWN_BYTES {
+        return Ok((String::from_utf8_lossy(&read(from, size - from)?).into_owned(), size));
+    }
+    let (mut first, mut last) = (read(from, half)?, read(size - half, half)?);
+    let end = first.iter().rposition(|b| *b == b'\n').map(|i| i + 1).filter(|end| first.len() - end <= LONG_LINE);
+    let start = last.iter().position(|b| *b == b'\n').map(|i| i + 1).filter(|start| *start <= LONG_LINE);
+    let mut lines = None;
+    if let (Some(end), Some(start), true) = (end, start, size <= COUNTED_BYTES) {
+        first.truncate(end);
+        last.drain(..start);
+        let (before, until) = (from + end as u64, size - last.len() as u64);
+        let above = lines_in(path, 0, before)?;
+        lines = Some((above + 1, above + lines_in(path, before, until)?));
+    }
+    let bytes = size - from - (first.len() + last.len()) as u64;
+    let what = lines.map_or(format!("{bytes} bytes"), |(a, b)| format!("lines {a} to {b} ({bytes} bytes)"));
+    let text = format!(
+        "{}\n[... {what} left out; all of it: {} ...]\n{}",
+        String::from_utf8_lossy(first.strip_suffix(b"\n").unwrap_or(&first)),
+        path.display(),
+        String::from_utf8_lossy(&last)
+    );
     Ok((text, size))
+}
+
+/// How many lines end in this part of a file.
+fn lines_in(path: &Path, from: u64, to: u64) -> io::Result<usize> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let (mut part, mut piece, mut lines) = (file.take(to - from), [0; 65536], 0);
+    loop {
+        match part.read(&mut piece)? {
+            0 => return Ok(lines),
+            read => lines += piece[..read].iter().filter(|b| **b == b'\n').count(),
+        }
+    }
 }
 
 /// The last lines of an output that is still being written, for a display.
@@ -495,8 +524,31 @@ mod tests {
     #[tokio::test]
     async fn a_long_output_keeps_its_ends() {
         let out = sh("d", "echo first; yes x | head -c 3000000; echo last", None, &Cancel::new()).await.unwrap();
-        assert!(out.text.len() < 11_000);
-        assert!(out.text.starts_with("first\n") && out.text.contains("bytes left out") && out.text.contains("last\n["));
+        assert!(out.text.len() < 17_000);
+        assert!(
+            out.text.starts_with("first\n") && out.text.contains("bytes) left out") && out.text.contains("last\n[")
+        );
+        let out = sh("line", "printf 'first\\n%030000d\\nlast' 0", None, &Cancel::new()).await.unwrap();
+        assert!(out.text.contains("0\n[... 14011 bytes left out; all of it: "), "{}", &out.text[8_000..8_200]);
+    }
+
+    /// The model reads what is missing by the numbers of its lines.
+    #[tokio::test]
+    async fn what_is_left_out_is_named_by_its_lines() {
+        let out = sh("lines", "seq 1 20000", None, &Cancel::new()).await.unwrap();
+        let (first, rest) = out.text.split_once("\n[... lines ").unwrap();
+        let (range, rest) = rest.split_once(" (").unwrap();
+        let (from, to) = range.split_once(" to ").unwrap();
+        let (from, to): (u32, u32) = (from.parse().unwrap(), to.parse().unwrap());
+        assert_eq!(first.lines().last(), Some(&*(from - 1).to_string()));
+        assert_eq!(rest.lines().nth(1), Some(&*(to + 1).to_string()));
+
+        // The same in what was printed after the first part was shown.
+        let path = std::env::temp_dir().join(format!("emptiness-bash-{}", std::process::id())).join("lines");
+        let already = (1..=9000).map(|n: u32| n.to_string().len() as u64 + 1).sum();
+        let text = read_shown(&path, already).unwrap().0;
+        let from: u32 = text.split_once("[... lines ").unwrap().1.split_once(' ').unwrap().0.parse().unwrap();
+        assert!(text.starts_with("9001\n") && text.contains(&format!("\n{}\n[... lines {from} ", from - 1)));
     }
 
     #[test]
