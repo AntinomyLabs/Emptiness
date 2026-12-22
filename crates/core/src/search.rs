@@ -42,6 +42,8 @@ const WAITS: [u64; 4] = [2, 4, 8, 16];
 /// middle of an output.
 const SHOWN: usize = 9_000;
 const SHOWN_OF_EACH: usize = 1_500;
+/// In bytes. A link that is longer is not shown whole beside what a page says.
+const LONG_LINK: usize = 200;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,7 +303,33 @@ fn text<'a>(of: &'a Value, field: &str) -> &'a str {
 
 fn excerpts(page: &Value) -> String {
     let excerpts = page["excerpts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim);
-    excerpts.collect::<Vec<_>>().join("\n[...]\n")
+    shortened(&excerpts.collect::<Vec<_>>().join("\n[...]\n"))
+}
+
+/// Without the long ends of links. The one behind "Run this example" may carry all of the example once more. In the
+/// text of a whole page they stay.
+fn shortened(text: &str) -> String {
+    let (mut short, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(at) = ["https://", "http://", "data:image/"].iter().filter_map(|begin| rest.find(begin)).min() {
+        let (before, link) = rest.split_at(at);
+        // In Markdown a link stands in brackets, and may have some of its own.
+        let mut open = 0;
+        let ends = |c: char| {
+            open += i32::from(c == '(') - i32::from(c == ')');
+            open < 0 || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`')
+        };
+        let (link, after) = link.split_at(link.find(ends).unwrap_or(link.len()));
+        short += before;
+        if link.len() > LONG_LINK {
+            let kept = link.find('?').map_or(LONG_LINK, |at| at + 1).min(LONG_LINK / 2);
+            short += &link[..link.floor_char_boundary(kept)];
+            short.push('…');
+        } else {
+            short += link;
+        }
+        rest = after;
+    }
+    short + rest
 }
 
 /// Pages that were found, the best first, with what they say. Of those there is no more room for, only where they are.
@@ -489,6 +517,23 @@ mod tests {
         let other = session("other");
         std::os::unix::fs::symlink(dir.join(QUESTIONS), other.join(QUESTIONS)).unwrap();
         assert!(questions(&other).is_empty());
+    }
+
+    #[test]
+    fn long_links_are_shortened_beside_what_a_page_says() {
+        let code = "fn+main()+%7B%0A++++assert_eq!(a.len(),+3);%0A%7D".repeat(6);
+        let run = format!("https://play.example/?code={code}&edition=2024");
+        let usual = "see [len](https://d.example/str.html#len \"str::len\"), (https://d.example/a_(b)) and https://e.example/色";
+        let says = |link: &str| format!("```\nlet a = 1;\n```\n[]({link} \"Run\") 1.0\n{usual}");
+        assert_eq!(shortened(&says(&run)), says("https://play.example/?…"));
+        assert_eq!(shortened(&format!("cut off: {run}")), "cut off: https://play.example/?…");
+        assert_eq!(shortened(&"https://e.example/色".repeat(20)).chars().last(), Some('…'));
+        assert_eq!(shortened(&format!("![]({})", "data:image/png;base64,".to_owned() + &"A".repeat(5000))).len(), 108);
+
+        let found = json!({"url": "https://a.example/1", "title": "One", "excerpts": [run], "full_content": null});
+        assert!(page(&found).ends_with("/?…") && list(std::slice::from_ref(&found)).ends_with("/?…"));
+        let whole = json!({"url": "https://a.example/1", "title": "One", "excerpts": [], "full_content": run});
+        assert!(page(&whole).ends_with(&run), "the whole page has its links as they are");
     }
 
     #[test]

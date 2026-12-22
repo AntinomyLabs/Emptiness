@@ -195,7 +195,7 @@ Large images are made smaller, to 2000 pixels at most. When there are too many f
 
 ## Web search
 
-The model looks things up with a small program as well: `search 'a question' 'keywords'` prints what pages say about it and where they are, and `search URL` prints a page as text. It works like any other command, so a long page can go into a file or through `grep` instead of into the context.
+The model looks things up with a small program as well: `search 'a question' 'keywords'` prints what pages say about it and where they are, `search URL 'a question'` prints what one page says about it, and `search URL` prints a page as text. It works like any other command, so a long page can go into a file or through `grep` instead of into the context.
 
 The searches are done by [Parallel](https://parallel.ai), which receives what is searched for and the addresses of the pages. Commands get no network for it: Emptiness itself asks Parallel, after you have allowed it once in a session. `--search` or `/sandbox search on` allows it without a question, and in `yolo` mode nothing is asked. With `-p` it is off unless you give `--search`, so that a benchmark does not find its answers on the web by accident.
 
