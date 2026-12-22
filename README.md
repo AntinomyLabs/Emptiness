@@ -156,7 +156,7 @@ The workspace is the git repository you start in, or the current directory if th
 | Use the network, or connect to what other programs run on this computer | Asks first |
 | Change git config or hooks | Asks first |
 
-When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. With `-p` there is nobody to ask, so those commands are not run.
+When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. For more work in another repository, the agent asks you to open it first, with `/workspace add DIR`. With `-p` there is nobody to ask, so those commands are not run.
 
 A command can leave something running, such as a development server: later commands can use it, and the agent can end it when it is no longer needed. The status line counts these jobs, `/jobs` lists and ends them, and when you quit you are asked whether they should go on.
 
