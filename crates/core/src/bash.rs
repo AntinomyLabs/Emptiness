@@ -100,7 +100,7 @@ pub fn spec() -> Value {
              you get what it printed so far and its number. So run a long one as it is, without a timeout to make it \
              fit, and let it print how far it is. Start a server, and whatever has to go on when you are done, \
              detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left running is reported with its number. \
-             Of an output over {shown} characters the middle is left out, and you are told which lines, and where all of it is."
+             Of an output over {shown} bytes the middle is left out, and you are told which lines, and where all of it is."
         ),
         "input_schema": {
             "type": "object",
@@ -530,6 +530,17 @@ mod tests {
         );
         let out = sh("line", "printf 'first\\n%030000d\\nlast' 0", None, &Cancel::new()).await.unwrap();
         assert!(out.text.contains("0\n[... 14011 bytes left out; all of it: "), "{}", &out.text[8_000..8_200]);
+    }
+
+    /// The limit is in bytes, as the model is told. It stands for tokens, and a Chinese character takes more of them
+    /// than a Latin one, as it takes more bytes.
+    #[tokio::test]
+    async fn chinese_is_cut_between_its_lines() {
+        let line = "这一行是中文，用来看截断的地方。";
+        let out = sh("chinese", &format!("yes {line} | head -n 1000"), None, &Cancel::new()).await.unwrap();
+        assert!(out.text.len() < SHOWN_BYTES as usize + 500 && !out.text.contains('\u{fffd}'));
+        let whole = |l: &&str| **l == *line;
+        assert_eq!(out.text.lines().filter(whole).count(), out.text.lines().filter(|l| l.contains("中文")).count());
     }
 
     /// The model reads what is missing by the numbers of its lines.
