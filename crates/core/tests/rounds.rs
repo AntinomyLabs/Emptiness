@@ -385,38 +385,99 @@ async fn a_context_that_grows_is_asked_about_and_then_shortened() {
     assert!(std::fs::read_to_string(file).unwrap().starts_with("round 0\n1\n2\n") && end.starts_with("[exit 0, "));
 }
 
-/// Many small steps leave little that could be found again. Then old commands go, shortly before the window is full.
-#[tokio::test]
-async fn before_the_window_is_full_only_what_was_said_is_left_of_old_rounds() {
-    let script = |n: usize, _: &Value| {
-        let small = bash(&format!("t{n}"), "", &format!("echo small {n}; seq 1 110"));
-        match n {
-            59 => now(vec![say("Done.")]),
-            n if n % 10 == 0 => now(vec![say(&format!("Step {n}.")), small]),
-            _ => now(vec![small]),
+/// Small steps, until the window is nearly full. `summary` answers when one is asked for, by how often it was.
+fn until_full(name: &str, mut summary: impl FnMut(usize) -> Answer + Send + 'static) -> Rig {
+    let (mut step, mut asked) = (0, 0);
+    let script = move |_: usize, body: &Value| {
+        let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
+        if last.contains("a summary that you write now") {
+            asked += 1;
+            return summary(asked);
+        }
+        step += 1;
+        match step {
+            45 => now(vec![say("Done.")]),
+            n => {
+                now(vec![say(&format!("Step {n}.")), bash(&format!("t{n}"), "", &format!("echo small {n}; seq 1 110"))])
+            }
         }
     };
-    let mut r = rig("last-room", Box::new(script));
+    let mut r = rig(name, Box::new(script));
     r.agent.model.window = 10_000;
+    r
+}
+
+fn edits(r: &mut Rig) -> Vec<emptiness_core::transcript::Edit> {
+    r.seen().into_iter().filter_map(|e| if let Event::Edited { edit, .. } = e { Some(edit) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn before_the_window_is_full_the_model_writes_a_summary_and_goes_on_with_it() {
+    let mut r = until_full("summary", |asked| match asked {
+        1 => Answer::Error(529, "Overloaded"),
+        n => now(vec![say(&format!("Well.\n<summary>\nSummary {n}: small steps, all fine.\n</summary>"))]),
+    });
     assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
-    let sizes: Vec<_> = r
-        .seen()
-        .into_iter()
-        .filter_map(|e| {
-            if let Event::Edited { edit, .. } = e { Some((edit.tokens_before, edit.tokens_after)) } else { None }
-        })
-        .collect();
-    assert!(sizes.iter().any(|(before, after)| *before >= 9_000 && *after <= 2_560), "{sizes:?}");
-    assert!(sizes.len() <= 4, "it is not shortened in every round: {sizes:?}");
-    let last = r.sent(59)["messages"].to_string();
-    assert!(last.contains("a wish") && last.contains("Step 0.") && last.contains("Step 50."), "{last}");
-    assert!(!last.contains("echo small 3;") && last.contains("echo small 58;"), "{last}");
+    let requests = r.mock.requests.lock().unwrap().clone();
+    let asked: Vec<usize> =
+        (0..requests.len()).filter(|n| requests[*n]["messages"].to_string().contains("that you write now")).collect();
+    assert_eq!(asked[1], asked[0] + 1, "a service in trouble is asked once more");
+    let (before, ask, after) = (&requests[asked[0] - 1], &requests[asked[1]], &requests[asked[1] + 1]);
+    assert_eq!((&before["system"], &before["tools"]), (&ask["system"], &ask["tools"]), "the cache has them");
+    let same = before["messages"].as_array().unwrap().len();
+    let words = |v: &Value, n: usize| v["messages"][n]["content"][0]["text"].clone();
+    assert!((0..same - 1).all(|n| words(before, n) == words(ask, n)));
+
+    let sent = after["messages"].to_string();
+    assert!(sent.contains("a wish") && sent.contains("Summary 2: small steps") && !sent.contains("Well."), "{sent}");
     assert!(
-        last.contains(
-            "so old commands and their outputs, which are still in $EMPTINESS_SESSION/outputs, were taken out"
-        ),
-        "{last}"
+        !sent.contains("Step 1.") && !sent.contains("echo small 1;"),
+        "what the model said and did is gone: {sent}"
     );
+    assert!(!sent.contains("that you write now"), "and so is the question: {sent}");
+    assert!(sent.matches("\"tool_result\"").count() >= 2, "the last rounds stay: {sent}");
+    assert!(sent.contains("[harness] sandbox: ") && sent.contains("your summary is in use"), "{sent}");
+    let edits = edits(&mut r);
+    let made: Vec<_> = edits.iter().filter(|e| e.summary.is_some()).collect();
+    assert!(!made.is_empty() && made.len() < 4, "it is not written in every round: {}", made.len());
+    assert!(made[0].forced && made[0].tokens_before >= 9_000 && made[0].tokens_after <= 3_500, "{:?}", made[0]);
+    assert!(edits.iter().all(|e| e.removed.iter().all(|r| !r.starts_with("message"))), "nothing the person said");
+}
+
+#[tokio::test]
+async fn a_summary_may_be_stopped() {
+    let mut r = until_full("summary-stop", |_| Answer::Hang("<summary>"));
+    let cancel = r.agent.cancel.clone();
+    let requests = r.mock.requests.clone();
+    let stop = async {
+        while !requests.lock().unwrap().iter().any(|v| v["messages"].to_string().contains("that you write now")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    };
+    let (end, ()) = tokio::join!(r.agent.turn("a wish"), stop);
+    assert_eq!(end.unwrap(), End::Interrupted);
+    assert!(edits(&mut r).iter().all(|e| e.tokens_before < 9_000), "the context stays as it is");
+}
+
+/// Then old commands go by rule, shortly before the window is full.
+#[tokio::test]
+async fn without_a_summary_only_what_was_said_is_left_of_old_rounds() {
+    for (name, answer) in [("no-summary", "I would rather go on."), ("half-summary", "<summary>\nIt was cut")] {
+        let mut r = until_full(name, move |_| now(vec![say(answer)]));
+        assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
+        let edits = edits(&mut r);
+        assert!(edits.iter().all(|e| e.forced && e.summary.is_none()));
+        assert!(edits.iter().any(|e| e.tokens_before >= 9_000 && e.tokens_after <= 3_500), "{edits:?}");
+        assert!(edits.len() <= 5, "it is not shortened in every round: {}", edits.len());
+        let last = r.mock.requests.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(last.contains("a wish") && last.contains("Step 1.") && last.contains("Step 44."), "{last}");
+        assert!(!last.contains("echo small 1;") && last.contains("echo small 44;") && !last.contains(answer), "{last}");
+        assert!(
+            last.contains("so old commands and their outputs, which are still in $EMPTINESS_SESSION/outputs"),
+            "{last}"
+        );
+    }
 }
 
 #[tokio::test]

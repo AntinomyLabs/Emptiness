@@ -156,6 +156,7 @@ impl<W: Write> App<W> {
         let (before, after) = (edit.tokens_before as f64, edit.tokens_after as f64);
         let verb = match (by_person, after <= before) {
             (true, _) => "EDITED BY YOU",
+            _ if edit.summary.is_some() => "SUMMARIZED",
             _ if edit.forced => "SHORTENED",
             (_, true) => "EMPTIED",
             _ => "REWRITTEN",
@@ -171,9 +172,9 @@ impl<W: Write> App<W> {
         }
         self.print(lines);
         let width = self.width;
-        self.pending.push(Entry::Details(
-            edit.removed.iter().map(|r| Line::of(format!("  − {r}"), Ink::Mute).cut(width)).collect(),
-        ));
+        let summary = edit.summary.iter().flat_map(|text| indented(text, Ink::Dim, width));
+        let removed = edit.removed.iter().map(|r| Line::of(format!("  − {r}"), Ink::Mute).cut(width));
+        self.pending.push(Entry::Details(summary.chain(removed).collect()));
     }
 
     /// What the person said and the model will not see again. A wish could be among it, so this is never folded.

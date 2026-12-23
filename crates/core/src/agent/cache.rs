@@ -214,6 +214,7 @@ mod tests {
             tokens_after: 94_000,
             tokens_resent: 12_000,
             forced: false,
+            summary: None,
             thinking_dropped: 0,
             removed: Vec::new(),
         };

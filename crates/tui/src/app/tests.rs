@@ -150,6 +150,7 @@ fn a_turn_from_start_to_end() {
         tokens_after: 12_100,
         tokens_resent: 0,
         forced: false,
+        summary: None,
         thinking_dropped: 2,
         removed: vec!["message: never touch the lock file".into(), "output: 1 2 3".into()],
     };
@@ -700,7 +701,8 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
         tokens_before: 9000,
         tokens_after: 1000,
         tokens_resent: 0,
-        forced: false,
+        forced: true,
+        summary: Some("Fix it, then run the tests.".into()),
         thinking_dropped: 0,
         removed: vec!["output: a long one".into()],
     };
@@ -713,6 +715,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     let shown = live.shown();
     let at = shown.iter().position(|l| l == "○ CACHE MISSED  99.3K TOKENS PAID IN FULL AGAIN, $0.015").unwrap();
     assert_eq!(shown[at + 1], "  nothing was sent for 39 min");
+    assert!(shown.iter().any(|l| l.starts_with("○ SUMMARIZED  9K → 1K")), "{shown:#?}");
 
     let message = |text: &str| Record::Message { text: text.into() };
     let thought = |text: &str| Record::Thought { text: text.into(), seconds: 0.1 };

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Agent;
 use crate::auth::Accounts;
-use crate::provider::{Failure, Model, Request};
+use crate::provider::{Failure, Model, Reply, Request};
 use crate::session::name_of;
 use crate::transcript::{from_person, handed_over, read};
 
@@ -57,28 +57,31 @@ impl Agent {
 
 impl Aside {
     pub async fn ask(self, question: String) -> Answer {
-        let (text, cost) = match self.request(&question).await {
-            Ok((text, cost)) if text.trim().is_empty() => (Err("There was no answer in words.".into()), cost),
-            Ok((text, cost)) => (Ok(text), cost),
+        let (text, cost) = match self.request(&format!("{ASIDE}\n\n{question}")).await {
+            Ok(reply) => {
+                let empty = reply.text.trim().is_empty();
+                let text = if empty { Err("There was no answer in words.".into()) } else { Ok(reply.text) };
+                (text, self.model.cost(&reply.usage))
+            }
             Err(failure) => (Err(failure.text), 0.0),
         };
         *self.spent.lock().unwrap() += cost;
         Answer { question, text, cost }
     }
 
-    async fn request(&self, question: &str) -> Result<(String, f64), Failure> {
+    /// Sends the context and `text` after it.
+    pub(super) async fn request(&self, text: &str) -> Result<Reply, Failure> {
         // The file is what was sent last, so the cache has nearly all of it.
         let mut items = read(&self.transcript);
         let own = items.split_off(self.foreign.min(items.len()));
         items = handed_over(items);
         items.extend(own);
-        items.push(from_person(&format!("{ASIDE}\n\n{question}"), &self.transcript));
+        items.push(from_person(text, &self.transcript));
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
         let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
-        let reply = provider.send(&auth, request, &mut |_| {}).await?;
-        Ok((reply.text, self.model.cost(&reply.usage)))
+        provider.send(&auth, request, &mut |_| {}).await
     }
 }

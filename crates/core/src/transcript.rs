@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::picture;
 use crate::provider::Thinking;
-use crate::shorten::shortened;
+use crate::shorten::{shortened, summarized};
 
 pub type Raw = Box<RawValue>;
 type Sha = [u8; 32];
@@ -67,6 +67,9 @@ pub struct Edit {
     /// The harness did it, because the context had grown too large.
     #[serde(default)]
     pub forced: bool,
+    /// What the model wrote then, which takes the place of the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     /// Thinking blocks that the edit made invalid and that were taken out.
     pub thinking_dropped: usize,
     /// What is gone or was rewritten, each in a few words.
@@ -372,6 +375,7 @@ impl Transcript {
             tokens_after: worth(new_text, new_images),
             tokens_resent: worth(resent_text, resent_images),
             forced: false,
+            summary: None,
             thinking_dropped,
             removed,
         }))
@@ -434,6 +438,18 @@ impl Transcript {
         }
         self.write(&items, &self.path)?;
         Ok(Some(gone))
+    }
+
+    /// Puts a summary into the file in the place of what the model said and did, except the last `share` of it. Says
+    /// whether that is shorter.
+    pub fn summarize(&mut self, share: f64, summary: &str) -> io::Result<bool> {
+        let saved = &self.items[..self.saved_len];
+        let items = summarized(saved, (size(saved) as f64 * share) as usize, summary);
+        let shorter = size(&items) < size(saved);
+        if shorter {
+            self.write(&items, &self.path)?;
+        }
+        Ok(shorter)
     }
 
     /// Takes the thinking blocks out of every message from `first` on.

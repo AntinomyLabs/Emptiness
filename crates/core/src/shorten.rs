@@ -1,6 +1,6 @@
-//! Makes a context shorter that has grown too large, by rule and without asking a model. What can be found again goes:
-//! old outputs, long commands and thoughts. Every word that was said stays, and where an output was, the file is named
-//! that still has all of it.
+//! Makes a context shorter that has grown too large. By rule, what can be found again goes: old outputs, long commands and
+//! thoughts. Every word that was said stays, and where an output was, the file is named that still has all of it. Or a
+//! summary takes the place of all that the model said and did.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,11 +16,9 @@ const SHORT: usize = 500;
 /// How much of a longer command stays, to see what it was.
 const BEGINNING: usize = 300;
 
-/// The messages without what can be found again. The last of them stay as they are, about `recent` characters, and the
-/// last round however large it is. `file`
-/// knows where everything is that a command printed, by the command and what the model saw of it. With `rounds` old
-/// commands go altogether, and only what was said is left of that time.
-pub fn shortened(items: &[Raw], recent: usize, rounds: bool, file: impl Fn(&str, &str) -> Option<PathBuf>) -> Vec<Raw> {
+/// How many messages are old. The others stay as they are: about `recent` characters, and the last round however large
+/// it is.
+fn old(items: &[Raw], recent: usize) -> usize {
     let last = items.iter().rposition(|m| role(m) == "assistant").unwrap_or(items.len());
     let (mut old, mut room) = (items.len(), recent);
     while old > 0 && (old > last || size(from_ref(&items[old - 1])) <= room) {
@@ -31,6 +29,40 @@ pub fn shortened(items: &[Raw], recent: usize, rounds: bool, file: impl Fn(&str,
     while items.get(old).is_some_and(|m| role(m) == "system" || m.get().contains("\"tool_result\"")) {
         old += 1;
     }
+    old
+}
+
+/// The messages with a summary in the place of the old ones, except what the person said.
+pub fn summarized(items: &[Raw], recent: usize, summary: &str) -> Vec<Raw> {
+    let old = old(items, recent);
+    let mut kept: Vec<Raw> = items[..old].iter().filter_map(of_person).collect();
+    kept.push(message("user", json!([{"type": "text", "text": summary}])));
+    kept.extend_from_slice(&items[old..]);
+    kept
+}
+
+/// What the person said in a message, and the pictures they added.
+fn of_person(item: &Raw) -> Option<Raw> {
+    if role(item) != "user" {
+        return None;
+    }
+    let mut v: Value = serde_json::from_str(item.get()).ok()?;
+    let said = |text: &Value| text.as_str().is_some_and(|text| !text.starts_with(HARNESS));
+    let Some(blocks) = v["content"].as_array_mut() else { return said(&v["content"]).then(|| item.clone()) };
+    let all = blocks.len();
+    blocks.retain(|block| block["type"] == "image" || said(&block["text"]));
+    match blocks.len() {
+        0 => None,
+        left if left == all => Some(item.clone()),
+        _ => Some(raw(&v)),
+    }
+}
+
+/// The messages without what can be found again, except the last of them, see [`old`]. `file` knows where everything is
+/// that a command printed, by the command and what the model saw of it. With `rounds` old commands go altogether, and
+/// only what was said is left of that time.
+pub fn shortened(items: &[Raw], recent: usize, rounds: bool, file: impl Fn(&str, &str) -> Option<PathBuf>) -> Vec<Raw> {
+    let old = old(items, recent);
     let mut commands: HashMap<String, String> = HashMap::new(); // by the name of the call
     let mut kept = Vec::with_capacity(items.len());
     for item in &items[..old] {
@@ -179,6 +211,25 @@ mod tests {
         assert_eq!(roles, ["user", "user", "assistant", "user", "assistant", "user", "assistant", "user", "system"]);
         assert!(text.contains("a wish") && text.contains("sandbox: open") && !text.contains("context 1,000"), "{text}");
         assert!(!text.contains("look a.png") && text.contains("seq 1 900"));
+    }
+
+    #[test]
+    fn a_summary_takes_the_place_of_all_but_the_persons_words_and_the_last_rounds() {
+        let mut items = conversation();
+        items.insert(5, message("user", json!([{"type": "text", "text": "[harness] an older summary"}])));
+        let picture = json!({"type": "image", "source": {"type": "base64", "data": "BBBB"}});
+        items.insert(5, message("user", json!([{"type": "text", "text": "see this"}, picture])));
+        let short = summarized(&items, 5000, "[harness] the summary");
+        let text = all(&short);
+        let roles: Vec<String> = short.iter().map(|m| role(m)).collect();
+        assert_eq!(roles, ["user", "user", "user", "user", "assistant", "user", "assistant", "user", "system"]);
+        assert!(
+            text.contains("a wish") && text.contains("see this") && text.contains("BBBB") && text.contains("go on")
+        );
+        assert!(!text.contains("I see.") && !text.contains("an older summary") && !text.contains("AAAA"), "{text}");
+        assert!(short[3].get().contains("[harness] the summary"));
+        assert_eq!(all(&short[4..]), all(&items[items.len() - 5..]));
+        assert_eq!(short[0].get(), items[0].get(), "to the byte, as the cache has it");
     }
 
     #[test]

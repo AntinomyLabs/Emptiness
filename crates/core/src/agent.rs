@@ -7,6 +7,7 @@ mod commands;
 mod jobs;
 mod long;
 mod room;
+mod summary;
 mod turns;
 
 use std::collections::{HashSet, VecDeque};
@@ -113,12 +114,14 @@ pub enum Event {
 }
 
 /// Who changed the context.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum By {
     Person,
     Model,
-    /// With what it took out.
-    Harness(&'static str),
+    /// The harness, with what it took out.
+    Rule(&'static str),
+    /// The harness too, with what the model wrote for it.
+    Summary(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,7 +303,7 @@ impl Agent {
         if self.cache_gone() {
             self.take_later()?;
         }
-        self.make_room()?;
+        self.make_room().await?;
         self.begin_turn().await?;
         if self.meta.told.provider != self.model.provider {
             self.transcript.hand_over();
@@ -418,7 +421,7 @@ impl Agent {
                 self.log(Record::Message { text: text.clone() });
                 self.emit(Event::Delivered(text));
             }
-            self.make_room()?;
+            self.make_room().await?;
             let seconds = before + started.elapsed().as_secs_f64();
             self.meta.told.notes.push(self.status(seconds));
             self.note_time();
@@ -558,7 +561,7 @@ impl Agent {
                 self.emit(Event::EditRefused(why));
             }
             Adopted::Edited(mut edit) => {
-                edit.forced = matches!(by, By::Harness(_));
+                edit.forced = matches!(by, By::Rule(_) | By::Summary(_));
                 self.meta.told.context = edit.tokens_after as u64;
                 (self.edited, self.cache_entry) = (true, None);
                 // What comes before the change is in the cache still, and a mark there finds it.
@@ -572,11 +575,18 @@ impl Agent {
                 let price = if self.cache_gone() { String::new() } else { self.price_of(&edit) };
                 let (now, before) = (grouped(self.meta.told.context), grouped(edit.tokens_before as u64));
                 self.meta.told.notes.push(match by {
-                    By::Harness(gone) => format!(
+                    By::Rule(gone) => format!(
                         "[harness] your context had grown too large, so {gone} were taken out: {before} -> about {now} \
                          tokens. All that was said is still there, and so are your files. Go on from there, and look up \
                          again only what the next step cannot do without."
                     ),
+                    By::Summary(text) => {
+                        edit.summary = Some(text);
+                        format!(
+                            "[harness] your summary is in use: {before} -> about {now} tokens. Go on with the next step. \
+                             What earlier commands printed is still in $EMPTINESS_SESSION/outputs."
+                        )
+                    }
                     _ => format!(
                         "[harness] your edited context is in use: {} -> {} messages, about {now} tokens.{price}",
                         edit.messages_before, edit.messages_after,

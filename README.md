@@ -212,11 +212,11 @@ All of a context is paid for in every round, and most of it was needed only once
 |---|---|
 | 256,000 tokens | The model is asked whether all of it is still useful, and again at 384,000 |
 | 512,000 tokens | Emptiness takes out what can be found again: old outputs, long commands and thoughts |
-| 900,000 tokens | If that is not enough, old commands go altogether |
+| 900,000 tokens | The model writes a summary of what it needs to go on, which takes the place of the rest |
 
 In a smaller window each step comes at the same share of it. `EMPTINESS_CONTEXT` sets another number of tokens for the second step, and the model is asked at a half and at three quarters of that.
 
-This follows a rule and asks no model for a summary. What you and the model said stays word for word. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. In the place of an older output is the name of the file that has all of it.
+What you said stays word for word in all of them. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. The second step follows a rule and asks no model: in the place of an older output is the name of the file that has all of it. The third step is like the one of Claude Code. The summary is asked for right after the conversation, which comes from the cache. If there is none, because the request fails or does not fit, old commands go by rule.
 
 - An edit makes everything after its first change uncached once. One that can wait goes to `later.json` beside the context, and is used when the cache is gone anyway: after it expired, or with another model.
 - If an edit leaves the file unusable, the previous version is kept and the model is told why.
@@ -271,7 +271,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`crates/core`](crates/core/src) | The agent, without any interface |
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
-| [`agent/room.rs`](crates/core/src/agent/room.rs), [`shorten.rs`](crates/core/src/shorten.rs) | When a context is too large, and what goes then |
+| [`agent/room.rs`](crates/core/src/agent/room.rs), [`agent/summary.rs`](crates/core/src/agent/summary.rs), [`shorten.rs`](crates/core/src/shorten.rs) | When a context is too large, and what goes then |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do, with [Seatbelt](crates/core/src/sandbox/macos.rs) or [bubblewrap](crates/core/src/sandbox/linux.rs) |
 | [`jobs.rs`](crates/core/src/jobs.rs) | What commands leave running, and how it ends |

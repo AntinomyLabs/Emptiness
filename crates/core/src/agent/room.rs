@@ -1,6 +1,6 @@
 //! How large the context may get. The model hears it in time and decides itself what it still needs. If it goes on all
-//! the same, old outputs are taken out for it, and shortly before the window is full old commands altogether, so that
-//! the work does not end there.
+//! the same, old outputs are taken out for it, and shortly before the window is full it writes a summary to go on with,
+//! so that the work does not end there.
 
 use std::io;
 
@@ -20,7 +20,8 @@ impl Agent {
         self.context_limit.unwrap_or(usual).min(self.last_limit()).max(1)
     }
 
-    /// From here on old commands go too. The rest of the window is for the reply and for what comes before the next look.
+    /// From here on a summary takes the place of the rest. What is left of the window is for the summary, for replies and
+    /// for what comes before the next look.
     fn last_limit(&self) -> u64 {
         self.model.window / 10 * 9
     }
@@ -45,10 +46,16 @@ impl Agent {
     }
 
     /// Shortens the context once it is as large as it may get. If little could go, not again before it has grown.
-    pub(super) fn make_room(&mut self) -> io::Result<()> {
-        let context = self.meta.told.context;
-        if context >= self.limit().max(self.full_at) {
-            self.shorten(context >= self.last_limit())?;
+    pub(super) async fn make_room(&mut self) -> io::Result<()> {
+        let (context, limit) = (self.meta.told.context, self.limit());
+        if context < limit.max(self.full_at) {
+            return Ok(());
+        }
+        let full = context >= self.last_limit();
+        if full && self.summarize(limit / 4).await? {
+            self.full_at = self.meta.told.context + limit / 4;
+        } else if !self.cancel.is_cancelled() {
+            self.shorten(full)?;
         }
         Ok(())
     }
@@ -70,7 +77,7 @@ impl Agent {
         };
         let gone = self.transcript.shorten((limit as f64 / context as f64).min(1.0), rounds, file)?;
         if let Some(gone) = gone {
-            self.adopt_edit(By::Harness(gone))?;
+            self.adopt_edit(By::Rule(gone))?;
         }
         let next = self.meta.told.context + limit / 4;
         self.full_at = if rounds { next } else { next.min(self.last_limit()) };
