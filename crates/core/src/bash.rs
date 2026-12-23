@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
+use tokio::time::sleep;
 
 use crate::Cancel;
 use crate::jobs::alive_in;
@@ -20,6 +21,8 @@ use crate::sandbox::Access;
 /// How long a call waits for a command. One that takes longer goes on, and the model decides what to do about it.
 pub const PATIENCE: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_S: u64 = 86_400;
+/// In bytes. A command that has printed more most likely never ends, and would fill the disk.
+const MOST_PRINTED: u64 = 1 << 30;
 /// How much of an output the model is shown. The middle of a longer one is left out: it stays in the file, where the
 /// model can look for what it needs, and does not fill the context of every later round.
 const SHOWN_BYTES: u64 = 16_000;
@@ -149,7 +152,8 @@ pub struct Output {
     /// What the model reads.
     pub text: String,
     pub code: Option<i32>,
-    pub timed_out: bool,
+    /// Why the harness ended it, where it did.
+    pub killed: Option<&'static str>,
     pub took: Duration,
     /// The number of its session, in which jobs may still be running.
     pub session: i32,
@@ -160,21 +164,21 @@ pub struct Output {
 impl Output {
     /// How it ended, in a word.
     pub fn result(&self) -> String {
-        match (&self.rest, self.timed_out, self.code) {
+        match (&self.rest, self.killed, self.code) {
             (Some(_), ..) => "running".into(),
-            (_, true, _) => "timeout".into(),
+            (_, Some(why), _) => why.into(),
             (.., Some(code)) => format!("exit {code}"),
             (.., None) => "signal".into(),
         }
     }
 
     pub fn failed(&self) -> bool {
-        self.rest.is_none() && (self.timed_out || self.code != Some(0))
+        self.rest.is_none() && (self.killed.is_some() || self.code != Some(0))
     }
 
     /// A signal ended it. Where something else had started the shell, such as a sandbox, only the exit code says so.
     pub fn by_signal(&self) -> bool {
-        self.rest.is_none() && !self.timed_out && self.code.is_none_or(|code| code > 128)
+        self.rest.is_none() && self.killed.is_none() && self.code.is_none_or(|code| code > 128)
     }
 }
 
@@ -214,7 +218,7 @@ struct Ended {
     code: Option<i32>,
     /// The one that ended it, where one did.
     signal: i32,
-    timed_out: bool,
+    killed: Option<&'static str>,
     took: Duration,
 }
 
@@ -227,7 +231,7 @@ impl Running {
     fn start(mut command: Command, timeout_s: Option<u64>, out: &Path) -> io::Result<Self> {
         let started = Instant::now();
         let file = File::create(out)?;
-        command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
+        command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file.try_clone()?);
         // A session of its own: killing it takes everything the command started along, and nothing in it can write to
         // the terminal the interface is drawn on.
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
@@ -240,15 +244,25 @@ impl Running {
         // On its own, so that the time limit holds and the end is noticed while nobody waits.
         let ending = tokio::spawn(async move {
             let limit = Duration::from_secs(timeout_s.unwrap_or(MAX_TIMEOUT_S));
-            let (status, timed_out) = tokio::select! {
-                status = child.wait() => (status?, false),
-                _ = tokio::time::sleep(limit) => {
+            let too_much = async {
+                while !file.metadata().is_ok_and(|about| about.len() > MOST_PRINTED) {
+                    sleep(Duration::from_secs(1)).await;
+                }
+            };
+            let ended = tokio::select! {
+                status = child.wait() => Ok(status?),
+                _ = sleep(limit) => Err("timeout"),
+                _ = too_much => Err("too much output"),
+            };
+            let (status, killed) = match ended {
+                Ok(status) => (status, None),
+                Err(why) => {
                     group.kill();
-                    (child.wait().await?, true)
+                    (child.wait().await?, Some(why))
                 }
             };
             let signal = status.signal().unwrap_or(0);
-            Ok(Ended { code: status.code(), signal, timed_out, took: started.elapsed() })
+            Ok(Ended { code: status.code(), signal, killed, took: started.elapsed() })
         });
         Ok(Self { session, output: out.into(), shown: 0, started, ending })
     }
@@ -273,23 +287,23 @@ impl Running {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        let Some(Ended { code, signal, timed_out, took }) = ended else {
+        let Some(Ended { code, signal, killed, took }) = ended else {
             let took = self.started.elapsed();
             text += &format!(
                 "[not over after {:.0}s: it goes on as {session}. Give bash that number as `wait` to wait for it, or as \
                  `stop` to end it]",
                 took.as_secs_f64()
             );
-            let output = Output { text, code: None, timed_out: false, took, session, rest: Some(self) };
+            let output = Output { text, code: None, killed: None, took, session, rest: Some(self) };
             return Ok(Waited::For(output));
         };
         let seconds = took.as_secs_f64();
-        text += &match (timed_out, code) {
-            (true, _) => format!("[killed after {seconds:.0}s, with everything it started]"),
+        text += &match (killed, code) {
+            (Some(why), _) => format!("[killed after {seconds:.0}s, with its background jobs: {why}]"),
             (_, Some(code)) => format!("[exit {code}, {seconds:.1}s]"),
             (_, None) => format!("[ended by signal {signal}, {seconds:.1}s]"),
         };
-        Ok(Waited::For(Output { text, code, timed_out, took, session, rest: None }))
+        Ok(Waited::For(Output { text, code, killed, took, session, rest: None }))
     }
 }
 
@@ -418,8 +432,6 @@ pub fn output_path(session: &Path, round: u64, call: usize) -> PathBuf {
 mod tests {
     use std::future::pending;
 
-    use tokio::time::sleep;
-
     use super::*;
 
     async fn sh(name: &str, command: &str, timeout_s: Option<u64>, cancel: &Cancel) -> Option<Output> {
@@ -451,8 +463,18 @@ mod tests {
     async fn a_timeout_kills_everything_the_command_started() {
         let started = Instant::now();
         let out = sh("b", "(sleep 30; echo late) & sleep 30", Some(1), &Cancel::new()).await.unwrap();
-        assert!(out.timed_out && started.elapsed() < Duration::from_secs(5));
-        assert!(out.text.ends_with("[killed after 1s, with everything it started]"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(out.text.ends_with("[killed after 1s, with its background jobs: timeout]"));
+        assert_eq!(out.result(), "timeout");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_prints_without_end_is_killed() {
+        // A gigabyte that takes no room on the disk: nothing is written before its last part.
+        let line = "dd if=/dev/zero bs=1048576 count=1 seek=1024 2> /dev/null; sleep 30";
+        let out = sh("much", line, Some(20), &Cancel::new()).await.unwrap();
+        assert!(out.text.ends_with("s, with its background jobs: too much output]") && out.failed());
+        assert_eq!(out.result(), "too much output");
     }
 
     /// Detached from the call, but not from its time limit: that is why the model is told what a timeout took along.
@@ -473,7 +495,7 @@ mod tests {
         let late = std::env::temp_dir().join(format!("emptiness-bash-{}/late", std::process::id()));
         // `timeout` makes one on Linux. The job starts others all the time, for longer than this test takes.
         let job = "sh -c 'for i in $(seq 50); do (sleep 1; echo > late) & sleep 0.2; done'";
-        assert!(sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap().timed_out);
+        assert!(sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap().killed.is_some());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = std::fs::remove_file(&late); // the first may have been done by then
         tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -510,7 +532,7 @@ mod tests {
         let running = out.rest.unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(alive_in(running.session).is_empty());
-        assert!(wait(running, 20_000).await.timed_out);
+        assert_eq!(wait(running, 20_000).await.killed, Some("timeout"));
     }
 
     #[tokio::test]
