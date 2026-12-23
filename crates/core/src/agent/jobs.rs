@@ -24,6 +24,7 @@ impl Agent {
                 self.meta.jobs.push(job.clone());
             }
         }
+        self.nested = other.nested.take();
         self.note_jobs();
     }
 

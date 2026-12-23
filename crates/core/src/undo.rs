@@ -442,10 +442,7 @@ impl Undo {
     /// Git for the files below `folder`. Neither the person's settings nor those of a repository in there count: they
     /// could start programs, outside the sandbox.
     fn git(&self, folder: &Path, index: &Path) -> Command {
-        let mut git = programs::start(&self.git);
-        for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(b"GIT_")) {
-            git.env_remove(name);
-        }
+        let mut git = programs::git(&self.git);
         git.env("GIT_DIR", &self.store).env("GIT_WORK_TREE", folder).env("GIT_INDEX_FILE", index);
         git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").current_dir(folder);
         git
@@ -569,7 +566,7 @@ fn made(path: &Path) -> Option<SystemTime> {
     known.then(|| UNIX_EPOCH + Duration::new(stat.stx_btime.tv_sec.max(0) as u64, stat.stx_btime.tv_nsec))
 }
 
-fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut stdin = child.stdin.take().expect("it was asked for");
     let out = std::thread::scope(|s| {
@@ -584,7 +581,7 @@ fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// What a command prints, unless that takes too long.
-fn in_time(command: &mut Command) -> io::Result<Vec<u8>> {
+pub(crate) fn in_time(command: &mut Command) -> io::Result<Vec<u8>> {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut stdout = child.stdout.take().expect("it was asked for");
     let (to, read) = channel();

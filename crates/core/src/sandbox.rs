@@ -7,10 +7,12 @@
 //!
 //! The limits are enforced by the system for a command and everything it starts, not by looking at the command:
 //! Seatbelt on macOS, bubblewrap on Linux. What the program itself relies on stays closed inside the workspace too: a
-//! git hook or setting written there would run outside the sandbox the next time the person uses git.
+//! git hook or setting written there would run outside the sandbox the next time the person uses git. In repositories
+//! further down that cannot be kept from happening, so it is taken back: see [`Nested`].
 
 mod linux;
 mod macos;
+mod nested;
 
 use std::ffi::OsString;
 use std::fs;
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub use self::linux::Guard;
+pub use self::nested::Nested;
 use crate::{auth, programs, variables};
 
 /// How the model gets past the limits. Said with them, so that it is not said where there are none.

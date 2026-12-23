@@ -27,7 +27,7 @@ use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
 use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Stop, Thinking, Usage, models};
-use crate::sandbox::{Sandbox, Search};
+use crate::sandbox::{Nested, Sandbox, Search};
 use crate::search::Searches;
 use crate::session::{Meta, Session};
 use crate::transcript::{Adopted, Edit, LATER, Part, Raw, Transcript, message, parts, role, said, text_of};
@@ -230,6 +230,8 @@ pub struct Agent {
     transcript: Transcript,
     journal: Journal,
     undo: Undo,
+    /// The repositories in the project, while commands can change something about them.
+    nested: Option<Nested>,
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
@@ -307,6 +309,7 @@ impl Agent {
             transcript,
             journal,
             undo,
+            nested: None,
             ends: Vec::new(),
             cache_entry: None,
             long: Vec::new(),

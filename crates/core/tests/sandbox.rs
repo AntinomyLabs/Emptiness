@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command as Plain;
 
-use emptiness_core::sandbox::Access;
+use emptiness_core::sandbox::{Access, Nested};
 use emptiness_core::{Mode, Sandbox};
 
 /// Under the build directory, because the system's temporary directory is open to every command. Gone after the test:
@@ -62,13 +62,14 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl Place {
     async fn run(&self, line: &str, access: Option<Access>) -> (bool, String) {
-        let guard = self.sandbox.guard(access);
+        let (guard, mut nested) = (self.sandbox.guard(access), Nested::look(&self.sandbox));
         let mut command = self.sandbox.command(line, access, &self.dir.join("home/sessions/one")).unwrap();
         command.current_dir(self.dir.join("work")).env("PLACE", &*self.dir).stdin(std::process::Stdio::null());
         command.env("TEST", std::process::id().to_string());
         let out = command.output().await.unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        let removed = guard.undo();
+        let mut removed: Vec<String> = guard.undo().iter().map(|path| path.display().to_string()).collect();
+        removed.extend(nested.check());
         let text = if removed.is_empty() { text } else { format!("{text}taken away: {removed:?}") };
         (out.status.success() && removed.is_empty(), text)
     }

@@ -7,6 +7,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,6 +53,15 @@ pub fn start(program: impl AsRef<OsStr>) -> Command {
         command.env_remove(name);
     }
     command
+}
+
+/// Git, for the repository it is started in. The variables that a hook or an alias of git is given name another one.
+pub fn git(program: impl AsRef<OsStr>) -> Command {
+    let mut git = start(program);
+    for (name, _) in std::env::vars_os().filter(|(name, _)| name.as_bytes().starts_with(b"GIT_")) {
+        git.env_remove(name);
+    }
+    git
 }
 
 /// A program of that name, but none from a folder below one of `writable`: a command could have put it there, to be
