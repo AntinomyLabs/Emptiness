@@ -1445,3 +1445,32 @@ fn a_wide_window_keeps_its_edges_empty() {
     let typed = r.shown().iter().position(|l| l == "  › ab").unwrap() as u16;
     assert_eq!(r.term.screen().cursor_position(), (typed, 6));
 }
+
+#[test]
+fn it_is_said_how_fast_the_model_writes() {
+    let mut r = rig("speed", 30, 80);
+    r.app.agent.thinks_aloud = true;
+    r.app.begin_turn("go");
+    let reply = |r: &mut Rig, round, output| {
+        r.app.handle_event(Event::Thinking);
+        r.app.handle_event(Event::Thought("Hm.".into()));
+        std::thread::sleep(Duration::from_millis(50));
+        let last = Usage { output, ..Usage::default() };
+        r.app.handle_event(Event::Meter(Meter { round, last, ..r.app.agent.meter }));
+    };
+    let speed = |shown: &[String]| -> Option<f64> {
+        let line = shown.iter().rfind(|l| l.contains(" TOK/S   "))?;
+        line.split(" TOK/S").next()?.split_whitespace().last()?.parse().ok()
+    };
+    assert_eq!(speed(&r.shown()), None);
+    reply(&mut r, 1, 20);
+    let now = speed(&r.shown()).unwrap();
+    assert!((100.0..=400.0).contains(&now), "{now}");
+    // The context was changed, and no reply came.
+    r.app.handle_event(Event::Meter(Meter { context: 7, ..r.app.agent.meter }));
+    assert_eq!(speed(&r.shown()), Some(now));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    assert_eq!(speed(&shown), Some(now), "{shown:#?}");
+    assert!(shown.iter().any(|l| l.starts_with("  0S   ") && l.ends_with(" TOK/S   $0.00")), "{shown:#?}");
+}

@@ -12,45 +12,51 @@ pub const FRAME: Duration = Duration::from_millis(40);
 
 /// The circle, dot by dot, and back to nothing.
 const CIRCLE: [&str; 12] = ["⠂", "⠒", "⠲", "⢲", "⣲", "⣶", "⣴", "⣤", "⣄", "⡄", "⠄", " "];
-const STEP: u128 = 90;
+const STEP: u128 = 150;
 
-/// The light crosses a word in this time, in milliseconds, and is so many characters wide to each side.
-const PASS: u128 = 1600;
-const REACH: f32 = 5.0;
+/// The light crosses a word in this time, in milliseconds, about as long as a breath, and is so many characters wide to
+/// each side.
+const PASS: u128 = 4200;
+const REACH: f32 = 8.0;
 /// Darker than this no character gets, as a shade.
-const BASE: f32 = 120.0;
+const BASE: f32 = 150.0;
 
 /// A word stays this long.
 const WORD: u64 = 12;
 
-/// For the time in which there is only thinking.
-pub const WORDS: [&str; 26] = [
-    "SITTING",
-    "BREATHING",
-    "EMPTYING THE CUP",
-    "SWEEPING LEAVES",
-    "POURING TEA",
-    "POLISHING A TILE",
-    "WATCHING THE MIND",
-    "LETTING IT SETTLE",
-    "LISTENING TO RAIN",
-    "RAKING THE GRAVEL",
-    "CARRYING WATER",
-    "CHOPPING WOOD",
+/// For the time in which there is only thinking: what goes on in a temple in the mountains. Each is something one can see
+/// or hear, so that nobody has to know a story to understand it.
+pub const WORDS: [&str; 30] = [
+    "MEDITATING",
     "FOLLOWING THE BREATH",
-    "WALKING SLOWLY",
-    "POINTING AT THE MOON",
-    "TURNING A KOAN",
-    "HEARING ONE HAND CLAP",
-    "LEAVING THE RAFT",
-    "WAITING FOR THE BELL",
-    "RETURNING TO THE SOURCE",
-    "WATCHING CLOUDS PASS",
-    "GRINDING INK",
+    "GAZING AT THE MOON",
+    "LISTENING TO RAIN",
+    "LISTENING TO THE PINES",
+    "LISTENING TO THE BELL",
+    "WATCHING CLOUDS",
+    "WATCHING SNOW FALL",
+    "WATCHING THE KOI",
+    "WATCHING CRANES",
+    "WATCHING THE STREAM",
+    "WAITING FOR DAWN",
+    "SWEEPING LEAVES",
+    "RAKING THE SAND",
+    "WATERING THE MOSS",
+    "GATHERING HERBS",
+    "DRAWING WATER",
+    "CHOPPING WOOD",
+    "BREWING TEA",
+    "SIPPING TEA",
     "LIGHTING INCENSE",
-    "MENDING THE BOWL",
-    "CROSSING THE STREAM",
-    "FINDING THE OX",
+    "LIGHTING A LAMP",
+    "GRINDING INK",
+    "COPYING A SUTRA",
+    "READING BY LAMPLIGHT",
+    "PLAYING THE GUQIN",
+    "ARRANGING FLOWERS",
+    "WALKING IN THE BAMBOO",
+    "CLIMBING A MISTY PATH",
+    "RESTING UNDER A PINE",
 ];
 
 /// The circle after this time.
@@ -106,13 +112,13 @@ mod tests {
             let before: usize = line.spans.iter().take_while(|s| shade(s) < most).map(|s| s.text.len()).sum();
             (most > 200).then_some(before)
         };
-        let seen: Vec<usize> = (0..1600).step_by(40).filter_map(brightest).collect();
+        let seen: Vec<usize> = (0..PASS as u64).step_by(40).filter_map(brightest).collect();
         assert!(seen.is_sorted() && seen.first() == Some(&0) && seen.last() == Some(&14), "{seen:?}");
     }
 
     #[test]
     fn every_word_has_its_turn() {
-        let mut words: Vec<_> = (0..26).map(|i| word(3, Duration::from_secs(i * WORD))).collect();
+        let mut words: Vec<_> = (0..WORDS.len() as u64).map(|i| word(3, Duration::from_secs(i * WORD))).collect();
         words.sort();
         words.dedup();
         assert_eq!(words.len(), WORDS.len());

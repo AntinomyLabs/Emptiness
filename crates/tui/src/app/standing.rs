@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use emptiness_core::provider::Thinking;
 use emptiness_core::{Agent, Cancel, Inbox, Job, Meter, Mode, Sandbox};
 
 use crate::format::program_name;
@@ -12,6 +13,8 @@ use crate::line::{Ink, Line, Style};
 pub struct Standing {
     pub model: String,
     pub effort: String,
+    /// Whether all it thinks can be seen, and not only what sums it up.
+    pub thinks_aloud: bool,
     pub meter: Meter,
     /// See [`Agent::cached_until`].
     pub cached_until: Option<SystemTime>,
@@ -34,6 +37,7 @@ impl Standing {
         Self {
             model: agent.model.id.to_string(),
             effort: agent.model.effort(&agent.effort).to_string(),
+            thinks_aloud: agent.model.thinking == Thinking::Plain,
             meter: agent.meter(),
             cached_until: agent.cached_until(),
             reach: reach(&agent.sandbox),

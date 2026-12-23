@@ -23,7 +23,7 @@ use crate::tail::Tail;
 const MAX_FORGOTTEN: usize = 3;
 /// How many entries can be opened by a click, the latest of all.
 const MOST_FOLDS: usize = 5000;
-/// A turn that was shorter needs no word on how long it took.
+/// A turn that was shorter needs no word on how long it took, unless there is a speed to tell.
 const WORTH_A_LINE: Duration = Duration::from_secs(5);
 
 impl<W: Write> App<W> {
@@ -168,7 +168,8 @@ impl<W: Write> App<W> {
     /// What a turn took, below its answer.
     pub(super) fn print_effort(&mut self, work: &Work) {
         let took = work.since.elapsed();
-        if took < WORTH_A_LINE || work.quiet {
+        let speed = work.speed.of_all();
+        if work.quiet || (took < WORTH_A_LINE && speed.is_none()) {
             return;
         }
         let commands = match work.commands {
@@ -176,8 +177,11 @@ impl<W: Write> App<W> {
             1 => "   1 COMMAND".into(),
             n => format!("   {n} COMMANDS"),
         };
-        let cost = dollars(self.agent.meter.cost - work.cost);
-        self.put([Line::of(format!("  {}{commands}   {cost}", seconds(took)), Ink::Dim)]);
+        let mut line = Line::of(format!("  {}{commands}   ", seconds(took)), Ink::Dim);
+        if let Some(speed) = speed {
+            line.append(speed.with("   ", Ink::Dim));
+        }
+        self.put([Line::new(), line.with(dollars(self.agent.meter.cost - work.cost), Ink::Dim)]);
     }
 
     /// Where things stand, for someone who comes back. If nobody wanted it, nobody has to know that there is none, and

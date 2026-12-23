@@ -9,6 +9,7 @@ mod picker;
 mod print;
 mod question;
 mod side;
+mod speed;
 mod standing;
 mod suggest;
 #[cfg(test)]
@@ -353,6 +354,9 @@ impl<W: Write> App<W> {
                 work.set_label(label);
             }
         };
+        if let Event::Text(_) | Event::Update(_) | Event::Thought(_) | Event::Writing(_) = &event {
+            self.work.iter_mut().for_each(Work::hear);
+        }
         match event {
             Event::Thinking => {
                 if let Some(work) = &mut self.work {
@@ -408,7 +412,13 @@ impl<W: Write> App<W> {
                 self.input.keep(&text);
                 self.print_user_message(&text);
             }
-            Event::Meter(meter) => self.agent.meter = meter,
+            Event::Meter(meter) => {
+                // It is also said when only the context has changed.
+                if let Some(work) = self.work.as_mut().filter(|_| meter.round > self.agent.meter.round) {
+                    work.end_reply(meter.last.output, self.agent.thinks_aloud);
+                }
+                self.agent.meter = meter;
+            }
             Event::Jobs(jobs) => self.agent.jobs = jobs,
         }
     }

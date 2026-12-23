@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use emptiness_core::bash;
 
 use super::entry::{OUTPUT_ROWS, command_head, gist};
+use super::speed::Speed;
 use crate::format::{indent, indented, seconds};
 use crate::line::{Click, Ink, Line};
 use crate::tail::Tail;
@@ -25,6 +26,9 @@ pub(super) struct Work {
     pub(super) since: Instant,
     /// When the request was sent whose thoughts these are.
     asked: Instant,
+    /// When the first piece of the reply came.
+    first: Option<Instant>,
+    pub(super) speed: Speed,
     thought: String,
     /// The person opened or closed the thought under way, and with it those that follow in this turn. When it is over it
     /// is folded like the others.
@@ -63,6 +67,8 @@ impl Work {
             label: None,
             since: now,
             asked: now,
+            first: None,
+            speed: Speed::default(),
             thought: String::new(),
             open: None,
             seed: motion::seed(),
@@ -81,8 +87,20 @@ impl Work {
     /// A new request. What is left of the last one belongs to a reply that failed.
     pub(super) fn start_over(&mut self, label: Option<&'static str>) {
         (self.label, self.asked, self.seed) = (label, Instant::now(), motion::seed());
+        self.first = None;
         self.thought.clear();
         self.writing.clear();
+    }
+
+    /// A piece of the reply is there.
+    pub(super) fn hear(&mut self) {
+        self.first.get_or_insert_with(Instant::now);
+    }
+
+    /// The reply is there, with so many tokens. `all_seen` says that its thoughts were among the pieces.
+    pub(super) fn end_reply(&mut self, tokens: u64, all_seen: bool) {
+        let written = self.first.take().filter(|_| all_seen).map(|first| first.elapsed());
+        self.speed.count(tokens, written, self.asked.elapsed());
     }
 
     pub(super) fn add_thought(&mut self, text: &str) {
@@ -126,7 +144,9 @@ impl Work {
             let square = if time.as_secs().is_multiple_of(2) { "■ " } else { "□ " };
             Line::of(square, Ink::Ochre).with(word, Ink::Full)
         };
-        let mut lines = vec![head.and_right(stop(self.since), width)];
+        let mut right = self.speed.of_last().map(|speed| speed.with("   ", Ink::Dim)).unwrap_or_default();
+        right.append(stop(self.since));
+        let mut lines = vec![head.and_right(right, width)];
         if !self.writing.is_empty() {
             let code = highlight::command(&bash::unfinished(&self.writing), Ink::Mute);
             let first = code.len().saturating_sub(WRITING_ROWS);
