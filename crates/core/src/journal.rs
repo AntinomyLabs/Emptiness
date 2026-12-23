@@ -99,6 +99,12 @@ pub enum Record {
         before: String,
         after: String,
         since: u64,
+        /// Files that it changed and that were too large to be kept.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        large: Vec<PathBuf>,
+        /// Files that only the person could read before it, and that are gone or open now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        closed: Vec<PathBuf>,
     },
     /// The turn may have changed files that could not be kept.
     Unkept {

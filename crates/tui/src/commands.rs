@@ -388,7 +388,7 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
     }
     if !restored.kept.is_empty() {
         text += &format!(
-            "\nThese stay as they are: they were changed since, or are older than that turn.\n{}",
+            "\nThese stay as they are: they were changed since, are older than that turn, or are too large.\n{}",
             names(&restored.kept)
         );
     }
