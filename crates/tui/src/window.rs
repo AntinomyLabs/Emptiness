@@ -67,9 +67,9 @@ pub struct Window {
     pinned: usize,
     /// The first line in sight. `None` stays at the end.
     top: Option<usize>,
-    /// Where the wheel has turned to, and the first line in sight is on its way.
+    /// Where a page was turned to, and the first line in sight is on its way.
     goal: Option<usize>,
-    /// Whether it takes a few frames to get there, for the eye to follow.
+    /// Whether that takes a few frames, for the eye to follow.
     smooth: bool,
     /// Where marking began, and the cell it has come to.
     marked: Option<(Place, Place)>,
@@ -85,7 +85,7 @@ pub struct Window {
 }
 
 impl Window {
-    /// With `smooth`, scrolling takes a few frames.
+    /// With `smooth`, turning a page takes a few frames.
     pub fn new(height: usize, smooth: bool) -> Self {
         Self {
             height,
@@ -253,14 +253,16 @@ impl Window {
         self.top.is_some()
     }
 
+    /// Where so many rows lead to, from where it is or is about to be.
+    fn target(&self, rows: isize) -> usize {
+        self.goal.unwrap_or_else(|| self.top()).saturating_add_signed(rows).min(self.last_top())
+    }
+
+    /// Goes there at once: the wheel is under a finger, and what comes after it even a little late feels loose.
     pub fn scroll(&mut self, rows: isize) {
-        let from = self.goal.unwrap_or_else(|| self.top());
-        let to = from.saturating_add_signed(rows).min(self.last_top());
-        if self.smooth {
-            self.goal = Some(to);
-        } else {
-            self.look_at(to);
-        }
+        let to = self.target(rows);
+        self.goal = None;
+        self.look_at(to);
     }
 
     pub fn is_gliding(&self) -> bool {
@@ -278,10 +280,15 @@ impl Window {
         }
     }
 
-    /// The same, by almost a whole window.
+    /// Goes on by almost a whole window.
     pub fn page(&mut self, up: bool) {
         let rows = self.height.saturating_sub(self.pinned + 2).max(1) as isize;
-        self.scroll(if up { -rows } else { rows });
+        let to = self.target(if up { -rows } else { rows });
+        if self.smooth {
+            self.goal = Some(to);
+        } else {
+            self.look_at(to);
+        }
     }
 
     /// The rows as they are to be seen, and the row of `line`, counted from the first live one.
@@ -503,17 +510,22 @@ mod tests {
     }
 
     #[test]
-    fn a_scroll_takes_a_few_frames_when_it_may() {
-        let mut w = window(30);
-        (w.height, w.smooth) = (3, true);
+    fn a_page_takes_a_few_frames_and_the_wheel_none() {
+        let mut w = Window::new(6, true);
+        w.set(&vec![Line::new(); 16], &[], 0);
         let end = w.top();
-        w.scroll(-4);
+        w.page(true);
         let mut seen = Vec::new();
         while w.is_gliding() {
             w.glide();
             seen.push(end - w.top());
         }
         assert_eq!(seen, [2, 3, 4]);
+        w.scroll(-3);
+        assert_eq!((end - w.top(), w.is_gliding()), (7, false));
+        w.page(false);
+        w.scroll(1);
+        assert_eq!((end - w.top(), w.is_gliding()), (2, false), "it goes on from where the page was to end");
     }
 
     #[test]

@@ -138,7 +138,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_MODEL`, `EMPTINESS_EFFORT`, `EMPTINESS_SANDBOX` | Defaults for the options above |
 | `EMPTINESS_HOME` | Where sessions and settings are kept; `~/.emptiness` by default |
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
-| `EMPTINESS_MOTION` | `off` stops everything that moves by itself, and text and scrolling jump instead of gliding |
+| `EMPTINESS_MOTION` | `off` stops everything that moves by itself, and text and turned pages jump instead of gliding |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
 | `EMPTINESS_CONTEXT` | How large the context may get, in tokens (512000), see below |
 | `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
