@@ -51,12 +51,7 @@ fn main() -> ExitCode {
         let result = runtime.block_on(async {
             let Some(options) = options::parse().await? else { return Ok(()) };
             let host = Host::new(&options)?;
-            let done =
-                if options.print { headless(host, options.message).await } else { interactive(host, options).await };
-            if done.is_err() {
-                bash::kill_running(); // nobody waits for it any more
-            }
-            done
+            if options.print { headless(host, options.message).await } else { interactive(host, options).await }
         });
         runtime.shutdown_background(); // the thread that reads keys may be waiting for one
         result

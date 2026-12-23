@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use emptiness_core::{Accounts, Agent, Mode, Model, Sandbox, Session};
 use mock::{Answer, Mock, bash, now, say};
 use serde_json::{Value, json};
 
@@ -134,6 +135,28 @@ fn a_signal_that_was_ignored_from_the_start_ends_nothing() {
         assert_eq!((out.status.success(), answer == "Done.\n"), (ignored, ignored), "{sent}: {beside}");
         assert_eq!(beside == "emptiness: interrupted\n", !ignored, "{beside}");
     }
+}
+
+#[test]
+fn what_a_run_did_until_it_was_ended_can_be_taken_back() {
+    let mock = Mock::start(Box::new(|_, _| now(vec![bash("t1", "", "echo 2 > a; sleep 30")])));
+    let mut program = program("ended", &mock);
+    let work = fs::canonicalize(program.get_current_dir().unwrap()).unwrap();
+    let (file, home) = (work.join("a"), work.with_file_name("home"));
+    fs::write(&file, "1\n").unwrap();
+    let mut child = program.arg("hi").spawn().unwrap();
+    while fs::read_to_string(&file).unwrap() != "2\n" && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    signal(&child, libc::SIGTERM);
+    assert_eq!(printed(&child.wait_with_output().unwrap()).1, "emptiness: interrupted\n");
+
+    let session = Session::last(&home, &work).unwrap();
+    let (sandbox, events) = (Sandbox::new(Mode::Yolo, &home, &work), tokio::sync::mpsc::unbounded_channel().0);
+    let (accounts, model) = (Accounts::with(&home, Vec::new()), Model::find("opus").unwrap());
+    let mut agent = Agent::new(accounts, session, model, "high", sandbox, events).unwrap();
+    assert_eq!(agent.undo().unwrap().unwrap().1.files, [PathBuf::from("a")]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
 }
 
 #[test]

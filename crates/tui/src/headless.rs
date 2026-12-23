@@ -47,18 +47,19 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
         let (mut turn, mut ended) = (std::pin::pin!(host.agent.turn(&message)), std::pin::pin!(ended()));
         loop {
             tokio::select! {
-                end = &mut turn => break end.map_err(|e| e.to_string())?,
+                end = &mut turn => break end.map_err(|e| e.to_string()),
                 Some(event) = host.feed.events.recv() => tell(event),
-                _ = &mut ended => return Err("interrupted".into()),
+                _ = &mut ended => break Err("interrupted".into()),
             }
         }
     };
     // A command that the model waited for until the end, and did not mean to leave behind.
     bash::kill_running();
+    host.agent.leave_turn();
     while let Ok(event) = host.feed.events.try_recv() {
         tell(event);
     }
-    match end {
+    match end? {
         End::Done => {
             print_out(&host.agent.last_answer().unwrap_or_default())?;
             let m = host.agent.meter();
