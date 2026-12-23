@@ -12,7 +12,7 @@ use crate::window::Window;
 
 /// The bar at the left edge of a framed line, and how strong the ground behind it is, as a shade.
 const BAR: &str = "▎";
-const RAISED: Ink = Ink::Shade(20);
+const RAISED: Ink = Ink::Shade(30);
 /// What stands between the conversation and a pane beside it.
 pub const GAP: &str = " │ ";
 
@@ -29,6 +29,8 @@ pub struct Screen<W: Write> {
     pub out: W,
     pub theme: Theme,
     width: usize,
+    /// How many columns stay empty at both edges of the window.
+    pub edge: usize,
     live: Vec<Line>,
     /// The row of `live` the terminal's cursor is in.
     row: usize,
@@ -53,6 +55,7 @@ impl<W: Write> Screen<W> {
             out,
             theme,
             width,
+            edge: 0,
             live: Vec::new(),
             row: 0,
             replace: 0,
@@ -157,17 +160,17 @@ impl<W: Write> Screen<W> {
                 continue;
             }
             // Written over what was there, and only then erased behind it: nothing flickers.
-            let _ = write!(self.buf, "\x1b[{};1H", i + 1);
+            let _ = write!(self.buf, "\x1b[{};1H{:edge$}", i + 1, "", edge = self.edge);
             self.paint_row(line, self.width, other.is_some());
             if let Some(other) = other {
-                let _ = write!(self.buf, "\x1b[{};{}H", i + 1, self.width + 1);
+                let _ = write!(self.buf, "\x1b[{};{}H", i + 1, self.edge + self.width + 1);
                 self.paint_text(&Line::of(GAP, Ink::Rule), None);
                 self.paint_row(other, width, false);
             }
         }
         self.show_images(&mut window, &rows);
         if let Some((row, column)) = cursor {
-            let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1);
+            let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, self.edge + column + 1);
         }
         self.buf.extend(b"\x1b[?2026l");
         (window.shown, window.beside) = (rows, others);
@@ -317,7 +320,7 @@ impl<W: Write> Screen<W> {
         for (top, image) in now {
             if !window.images.iter().any(|old| (old.0, &old.1) == (top, &image)) {
                 self.number += 1;
-                let _ = write!(self.buf, "\x1b[{};{}H", top + 1, MARGIN + 1);
+                let _ = write!(self.buf, "\x1b[{};{}H", top + 1, self.edge + MARGIN + 1);
                 graphics.show(&mut self.buf, &image, self.number);
                 window.images.push((top, image, self.number));
             }
@@ -337,20 +340,20 @@ impl<W: Write> Screen<W> {
     fn paint_row(&mut self, line: &Line, width: usize, beside: bool) {
         let ground = line.frame.map(|_| RAISED);
         self.paint_text(line, ground);
-        let left = width.saturating_sub(line.width());
-        if left == 0 {
-            return;
-        }
-        if ground.is_some() {
+        // The bar is there even in an empty line.
+        let left = width.saturating_sub(line.width().max(usize::from(ground.is_some())));
+        if ground.is_some() && left > 0 {
             self.sgr(Style { ground, ..Style::default() });
         }
-        if beside {
+        if ground.is_some() || beside {
             self.buf.extend(" ".repeat(left).bytes());
-        } else {
-            self.buf.extend(b"\x1b[K");
         }
         if ground.is_some() {
             self.buf.extend(b"\x1b[0m");
+        }
+        // After the last column of the terminal this would erase what is in it.
+        if !beside && (self.edge > 0 || (left > 0 && ground.is_none())) {
+            self.buf.extend(b"\x1b[K");
         }
     }
 

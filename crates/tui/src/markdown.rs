@@ -4,10 +4,12 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
+use crate::format::indent;
 use crate::highlight::{self, Language};
+use crate::input::INDENT;
 use crate::line::{Ink, Line, Picture, Style};
 
-const CODE: Ink = Ink::Shade(190);
+const CODE: Ink = Ink::Shade(225);
 
 pub struct Stream {
     /// The source from the first block on that is not finished.
@@ -137,6 +139,7 @@ struct Table {
 struct Render {
     width: usize,
     styles: Vec<Style>,
+    /// The first one is the margin.
     levels: Vec<Level>,
     lists: Vec<Option<u64>>,
     text: Line,
@@ -151,11 +154,12 @@ struct Render {
     out: Vec<Line>,
 }
 
+/// The text begins where all other text does, and ends as far from the other edge.
 pub fn render(source: &str, width: usize, ink: Ink, gap: bool) -> Vec<Line> {
     let mut r = Render {
-        width,
+        width: width.saturating_sub(INDENT),
         styles: vec![ink.into()],
-        levels: Vec::new(),
+        levels: vec![Level { marker: None, rest: indent() }],
         lists: Vec::new(),
         text: Line::new(),
         code: None,
@@ -265,8 +269,8 @@ impl Render {
                 self.open();
                 let ink = self.in_ink(Ink::Ochre).ink;
                 self.restyle(|s| (s.bold, s.ink) = (true, ink));
-                if level <= HeadingLevel::H2 {
-                    self.text.push("■ ", self.style());
+                if level <= HeadingLevel::H2 && self.levels.len() == 1 {
+                    self.levels[0].marker = Some(Line::of("■ ", self.style()));
                 }
             }
             Tag::BlockQuote(_) => {
@@ -334,6 +338,7 @@ impl Render {
             TagEnd::Heading(_) => {
                 self.styles.pop();
                 self.close();
+                self.levels[0].marker = None; // of one without a word
             }
             TagEnd::BlockQuote(_) => {
                 self.styles.pop();
@@ -468,38 +473,38 @@ mod tests {
             [
                 "■ Title",
                 "",
-                "A paragraph with code, weight and a link (https://x.y).",
-                "Second line.",
+                "  A paragraph with code, weight and a link (https://x.y).",
+                "  Second line.",
                 "",
-                "– one",
-                "– two",
-                "  – nested",
+                "  – one",
+                "  – two",
+                "    – nested",
                 "",
-                "  more of two",
-                "– three",
+                "    more of two",
+                "  – three",
                 "",
-                "1. first",
-                "2. second",
+                "  1. first",
+                "  2. second",
                 "",
-                "  fn main() {",
+                "    fn main() {",
                 "",
-                "      x();",
-                "  }",
+                "        x();",
+                "    }",
                 "",
-                "│ quoted text",
+                "  │ quoted text",
                 "",
-                "a    b",
-                "──────",
-                "1   22",
+                "  a    b",
+                "  ──────",
+                "  1   22",
                 "",
-                "────────────────────────────────────────────────────────────",
+                "  ────────────────────────────────────────────────────────",
                 "",
-                "中文段落第二行。",
+                "  中文段落第二行。",
                 "",
-                "  ```",
-                "  not the end",
+                "    ```",
+                "    not the end",
                 "",
-                "end"
+                "  end"
             ]
         );
     }

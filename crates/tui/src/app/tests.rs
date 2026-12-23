@@ -105,7 +105,7 @@ fn the_mouse_scrolls_marks_and_clicks() {
         r.app.handle_terminal(Terminal::Mouse(event)).unwrap();
     };
 
-    let answer = shown.iter().position(|l| l == "All green.").unwrap() as u16;
+    let answer = shown.iter().position(|l| l == "  All green.").unwrap() as u16;
     mouse(&mut r, Mouse::Down(Left), answer, 0);
     mouse(&mut r, Mouse::Drag(Left), answer, 30);
     mouse(&mut r, Mouse::Up(Left), answer, 30);
@@ -141,13 +141,13 @@ fn the_mouse_scrolls_marks_and_clicks() {
     assert_eq!(r.shown()[12], "› drXaft");
     mouse(&mut r, Mouse::Down(Left), 11, 4);
     mouse(&mut r, Mouse::Up(Left), 11, 4);
-    assert!(r.shown().iter().any(|l| l == "All green.") && !r.shown()[11].contains("LATEST"));
+    assert!(r.shown().iter().any(|l| l == "  All green.") && !r.shown()[11].contains("LATEST"));
     r.app.input.clear();
 
     r.app.give_mouse_back().unwrap();
     let shown = r.shown();
     assert!(!r.term.screen().alternate_screen());
-    assert!(shown.iter().any(|l| l == "All green.") && shown[13].contains("WORKSPACE"));
+    assert!(shown.iter().any(|l| l == "  All green.") && shown[13].contains("WORKSPACE"));
     r.term.screen_mut().set_scrollback(1000);
     assert!(r.term.screen().contents().contains("It stays in the terminal."));
 }
@@ -198,7 +198,7 @@ fn a_turn_from_start_to_end() {
         shown[3..20],
         [
             "",
-            "Looking at the tests.",
+            "  Looking at the tests.",
             "",
             "↳ Run the tests                               EXIT 101  1.2S",
             "  cargo test  +1 LINES",
@@ -210,9 +210,9 @@ fn a_turn_from_start_to_end() {
             "○ EMPTIED  48.2K → 12.1K  30 → 8 MESSAGES  ⋯            −75%",
             "  − YOU SAID  never touch the lock file",
             "",
-            "All green.",
+            "  All green.",
             "",
-            "Second part.",
+            "  Second part.",
             "",
         ]
     );
@@ -639,7 +639,7 @@ fn thoughts_are_folded_and_open_in_their_place() {
     let command = ["↳ Run the tests                                         1.2S", "  cargo test  +1 LINES"];
     let folded = timeless(r.shown());
     let expected =
-        [&["▸ First the tests."][..], &command, &["", "▸ Now"], &command, &["", "▸ It works.", "", "Done.", ""]];
+        [&["▸ First the tests."][..], &command, &["", "▸ Now"], &command, &["", "▸ It works.", "", "  Done.", ""]];
     let expected = expected.concat();
     let from = folded.iter().position(|l| l == expected[0]).unwrap();
     assert_eq!(folded[from..from + expected.len()], expected);
@@ -651,7 +651,7 @@ fn thoughts_are_folded_and_open_in_their_place() {
         &command,
         &["", "▾ THOUGHT", "  Now", "  the code."],
         &command,
-        &["", "▾ THOUGHT", "  It works.", "", "Done.", ""],
+        &["", "▾ THOUGHT", "  It works.", "", "  Done.", ""],
     ];
     let expected = expected.concat();
     assert_eq!(open[from..from + expected.len()], expected);
@@ -1121,7 +1121,7 @@ fn answered(question: &str, text: &str) -> Answer {
 
 /// What is left and right of the line between the conversation and the talk on the side.
 fn halves(shown: &[String]) -> (Vec<String>, Vec<String>) {
-    let half = |line: &String| line.split_once(" │").map(|(a, b)| (a.trim_end().to_string(), b.trim().to_string()));
+    let half = |line: &String| line.split_once(" │").map(|(a, b)| (a.trim().to_string(), b.trim().to_string()));
     shown.iter().map(|line| half(line).unwrap_or_else(|| panic!("{line}: {shown:#?}"))).unzip()
 }
 
@@ -1160,7 +1160,8 @@ fn a_talk_on_the_side_stands_beside_the_work() {
     r.press(KeyCode::Esc);
     let shown = r.shown();
     assert!(!shown.iter().any(|l| l.contains('│') || l.contains("why?")), "{shown:#?}");
-    assert!(shown.last().unwrap().ends_with("$0.50") && !r.app.agent.cancel.is_cancelled(), "{shown:#?}");
+    let foot = shown.iter().rfind(|l| !l.is_empty()).unwrap();
+    assert!(foot.ends_with("$0.50") && !r.app.agent.cancel.is_cancelled(), "{shown:#?}");
     r.press(KeyCode::Tab);
     assert_eq!(r.app.draft(), "faster");
 
@@ -1236,7 +1237,7 @@ fn a_long_question_on_the_side_stays_in_sight() {
         let shown = r.shown();
         let row = shown.iter().position(|l| l.ends_with("  the end")).unwrap_or_else(|| panic!("{shown:#?}"));
         assert_eq!(r.term.screen().cursor_position().0 as usize, row, "{shown:#?}");
-        assert!(shown[row + 1].contains("back to the work"), "{shown:#?}");
+        assert!(shown[row + 1..].join("").contains("back to the work"), "{shown:#?}");
     }
 }
 
@@ -1260,9 +1261,9 @@ fn the_mouse_works_in_the_talk_on_the_side() {
     let (work, _) = mouse(&mut r, MouseEventKind::ScrollUp, 5, 10);
     assert!(!work.contains(&"line 39".into()), "{work:#?}");
     let (row, column) = (talk.iter().position(|l| l == "– item 30").unwrap(), 120 - 48);
-    mouse(&mut r, MouseEventKind::Down(Left), row, column + 2);
+    mouse(&mut r, MouseEventKind::Down(Left), row, column + 4);
     mouse(&mut r, MouseEventKind::Drag(Left), row, 10);
-    mouse(&mut r, MouseEventKind::Drag(Left), row, column + 8);
+    mouse(&mut r, MouseEventKind::Drag(Left), row, column + 10);
     mouse(&mut r, MouseEventKind::Up(Left), row, 10);
     assert_eq!(r.app.marked.take().as_deref(), Some("item 30"));
     mouse(&mut r, MouseEventKind::Down(Left), 5, 10);
@@ -1363,8 +1364,8 @@ fn an_image_in_the_window_is_not_read_again() {
     r.app.end_turn(End::Done);
     let inks = |r: &mut Rig| -> Vec<vt100::Color> {
         let shown = r.shown();
-        let rows = (0..shown.len()).filter(|&row| shown[row].starts_with("  ▀"));
-        rows.map(|row| r.term.screen().cell(row as u16, 2).unwrap().fgcolor()).collect()
+        let rows = (0..shown.len()).filter(|&row| shown[row].starts_with("    ▀"));
+        rows.map(|row| r.term.screen().cell(row as u16, 4).unwrap().fgcolor()).collect()
     };
     let before = inks(&mut r);
     assert_eq!(before.len(), 10, "two images");
@@ -1390,4 +1391,37 @@ fn a_command_that_has_ended_does_not_speak_for_the_person() {
     r.app.end_turn(End::Done);
     r.press(KeyCode::Up);
     assert_eq!(r.app.input.text(), "run it");
+}
+
+#[test]
+fn a_wide_window_keeps_its_edges_empty() {
+    let mut r = rig("edges", 30, 100);
+    r.app.take_mouse();
+    r.app.begin_turn("go");
+    r.command(true, &["12 passed"]);
+    r.app.handle_event(Event::Text(format!("# Why\n\n{}\n\n- one\n- two", "All of them are green. ".repeat(12))));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    assert!(shown.iter().all(|l| l.starts_with("  ") || l.is_empty()), "{shown:#?}");
+    assert!(shown.iter().all(|l| l.chars().count() <= 98), "{shown:#?}");
+    let row = |text: &str| shown.iter().position(|l| l == text).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
+    row("  ■ Why");
+    row("    12 passed");
+    // The ground behind what the person said ends where everything does, in its empty rows too.
+    let ground = |row: usize, column| r.term.screen().cell(row as u16, column).unwrap().bgcolor();
+    for row in [row("  ▎ go"), row("  ▎ go") + 1] {
+        assert!(ground(row, 97) == ground(row, 3) && ground(row, 97) != ground(row, 98), "{row}");
+        assert_eq!(ground(row, 1), ground(row, 98));
+    }
+    // The mouse points at what is there, and the cursor is where one types.
+    use crossterm::event::{MouseButton::Left, MouseEventKind as Mouse};
+    let two = row("    – two") as u16;
+    for (kind, column) in [(Mouse::Down(Left), 6), (Mouse::Drag(Left), 8), (Mouse::Up(Left), 8)] {
+        let event = MouseEvent { kind, row: two, column, modifiers: KeyModifiers::NONE };
+        r.app.handle_terminal(Terminal::Mouse(event)).unwrap();
+    }
+    assert_eq!(r.app.marked.take().as_deref(), Some("two"));
+    r.enter("ab");
+    let typed = r.shown().iter().position(|l| l == "  › ab").unwrap() as u16;
+    assert_eq!(r.term.screen().cursor_position(), (typed, 6));
 }

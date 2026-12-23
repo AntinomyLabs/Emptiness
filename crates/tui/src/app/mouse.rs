@@ -30,7 +30,7 @@ impl<W: Write> App<W> {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
-        let (row, column) = (mouse.row as usize, mouse.column as usize);
+        let (row, column) = (mouse.row as usize, (mouse.column as usize).saturating_sub(self.screen.edge));
         if self.side.open && self.handle_side_mouse(mouse.kind, row, column) {
             return None;
         }

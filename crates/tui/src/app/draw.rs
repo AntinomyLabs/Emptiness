@@ -161,7 +161,8 @@ impl<W: Write> App<W> {
         let mut lines = vec![Line::new(), self.rule()];
         let above = lines.len();
         // Two rows stay for what is above.
-        let rows = |input: usize| self.height.saturating_sub(input + 6).clamp(1, MAX_LIST_ROWS);
+        let taken = 6 + usize::from(self.side.is_roomy);
+        let rows = |input: usize| self.height.saturating_sub(input + taken).clamp(1, MAX_LIST_ROWS);
         if let Some(picker) = &mut self.picker {
             let (list, (row, column)) = picker.view(self.width, rows(1));
             lines.extend(list);
@@ -186,6 +187,7 @@ impl<W: Write> App<W> {
         };
         let rows = rows(input.len());
         lines.extend(input);
+        lines.extend(self.side.is_roomy.then(Line::new));
         lines.extend(self.footer(rows));
         (lines, (above + row, column))
     }

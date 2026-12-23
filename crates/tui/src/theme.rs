@@ -41,16 +41,16 @@ impl Theme {
         Self {
             paper: (0x08, 0x09, 0x0a),
             ink: (0xeb, 0xec, 0xec),
-            mute: (0x8f, 0x92, 0x94),
-            dim: (0x6a, 0x6e, 0x71),
-            rule: (0x2e, 0x2f, 0x31),
+            mute: (0xb6, 0xba, 0xbd),
+            dim: (0x8d, 0x92, 0x96),
+            rule: (0x3c, 0x3e, 0x41),
             block: 32,
-            azure: ((0x9c, 0xb4, 0xe4), 110),
-            ochre: ((0xd4, 0xb6, 0x82), 180),
-            jade: ((0x88, 0xc7, 0xb0), 115),
-            lotus: ((0xc4, 0xac, 0xdb), 182),
-            added: ((0x7e, 0xc9, 0x8f), 114),
-            removed: ((0xe6, 0x7f, 0x7f), 174),
+            azure: ((0x86, 0xbb, 0xff), 111),
+            ochre: ((0xf0, 0xb5, 0x50), 215),
+            jade: ((0x5f, 0xdc, 0xa8), 79),
+            lotus: ((0xd0, 0xa6, 0xff), 183),
+            added: ((0x72, 0xda, 0x8a), 114),
+            removed: ((0xff, 0x82, 0x82), 210),
             added_ground: ((0x10, 0x28, 0x19), 22),
             removed_ground: ((0x33, 0x17, 0x1a), 52),
             caution: ((0xf0, 0xc0, 0x4c), 221),
@@ -63,14 +63,14 @@ impl Theme {
         Self {
             paper: (0xff, 0xff, 0xff),
             ink: (0x08, 0x09, 0x0a),
-            mute: (0x66, 0x69, 0x6b),
-            dim: (0x82, 0x86, 0x88),
+            mute: (0x4c, 0x50, 0x54),
+            dim: (0x69, 0x6e, 0x72),
             rule: (0xd4, 0xd5, 0xd6),
             block: 20,
-            azure: ((0x33, 0x56, 0xa8), 25),
-            ochre: ((0x8f, 0x5a, 0x0c), 94),
-            jade: ((0x00, 0x6f, 0x55), 29),
-            lotus: ((0x6d, 0x4d, 0x89), 96),
+            azure: ((0x1f, 0x50, 0xbe), 25),
+            ochre: ((0x92, 0x52, 0x00), 94),
+            jade: ((0x00, 0x6e, 0x4a), 29),
+            lotus: ((0x73, 0x3a, 0xa8), 97),
             added: ((0x1a, 0x7f, 0x37), 28),
             removed: ((0xc4, 0x2b, 0x32), 160),
             added_ground: ((0xdd, 0xf7, 0xe3), 194),
@@ -200,6 +200,26 @@ mod tests {
         assert_eq!(parse("\x1b[?62c"), None);
     }
 
+    /// By the measure of the web's guidelines, where 4.5 is enough for text.
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let part = |c: u8| match f32::from(c) / 255.0 {
+            c if c <= 0.04045 => c / 12.92,
+            c => ((c + 0.055) / 1.055).powf(2.4),
+        };
+        let light = |(r, g, b): Rgb| 0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b) + 0.05;
+        light(a).max(light(b)) / light(a).min(light(b))
+    }
+
+    #[test]
+    fn everything_is_easy_to_read() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let hues = [theme.azure, theme.ochre, theme.jade, theme.lotus, theme.added, theme.removed].map(|hue| hue.0);
+            let least = hues.map(|hue| contrast(hue, theme.paper)).into_iter().fold(f32::MAX, f32::min);
+            assert!(least > 5.0, "{least}");
+            assert!(contrast(theme.mute, theme.paper) > 7.0 && contrast(theme.dim, theme.paper) > 5.0);
+        }
+    }
+
     #[test]
     fn colours() {
         assert_eq!(Theme::dark().code(Ink::Full), "2;235;236;236");
@@ -209,6 +229,6 @@ mod tests {
         assert_eq!(basic.code(Ink::Shade(0)), "5;232");
         let points = [(255, 255, 255), (0, 0, 0), (95, 0, 215), (100, 140, 250)].map(|(r, g, b)| Ink::Point(r, g, b));
         assert_eq!(points.map(|p| basic.code(p)), ["5;231", "5;16", "5;56", "5;69"]);
-        assert_eq!((basic.code(Ink::Added), Theme::dark().code(Ink::Added)), ("5;114".into(), "2;126;201;143".into()));
+        assert_eq!((basic.code(Ink::Added), Theme::dark().code(Ink::Added)), ("5;114".into(), "2;114;218;138".into()));
     }
 }

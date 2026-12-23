@@ -19,10 +19,15 @@ use crate::window::{Released, Window};
 use crate::{markdown, motion};
 
 /// With so many columns there is room for both side by side. The talk gets two fifths, within these limits.
-const WIDE: usize = 100;
+const WIDE: usize = 100 - 2 * EDGE;
 const COLUMNS: (usize, usize) = (40, 72);
 /// Below the conversation it gets two fifths of the rows, and at least these unless that is more than half.
 const ROWS: usize = 9;
+/// In a terminal of so many columns the program keeps some at both edges empty.
+const ROOMY: usize = 72;
+const EDGE: usize = 2;
+/// And in one of so many rows, one below what is typed.
+const HIGH: usize = 28;
 const CLOSE: &str = " (ESC) CLOSE ";
 
 /// A question that is not answered yet, and the answer as far as it is written.
@@ -46,6 +51,8 @@ struct Area {
 
 pub(super) struct Side {
     pub(super) open: bool,
+    /// Whether there is room for an empty row below an input, here and in the conversation.
+    pub(super) is_roomy: bool,
     /// Whether the keys go here, and whether the button of the mouse went down here.
     pub(super) focused: bool,
     pressed: bool,
@@ -66,6 +73,7 @@ impl Default for Side {
     fn default() -> Self {
         Self {
             open: false,
+            is_roomy: false,
             focused: false,
             pressed: false,
             input: Input::default(),
@@ -158,12 +166,13 @@ impl Side {
         let (mut input, (row, column)) = self.input.view(width, most, placeholder);
         color_prompt(&mut input, if self.focused { Ink::Lotus } else { Ink::Dim });
         // The input is at the bottom however short the talk is.
-        let pinned = input.len() + 2;
+        let pinned = input.len() + 2 + usize::from(self.is_roomy);
         let empty = (self.area.height.saturating_sub(1)).saturating_sub(self.rows + live.len() + pinned);
         live.extend(std::iter::repeat_n(Line::new(), empty));
         let cursor = live.len() + 1 + row;
         live.push(Line::of("─".repeat(width), Ink::Rule));
         live.extend(input);
+        live.extend(self.is_roomy.then(Line::new));
         live.push(self.hint(waits).cut(width));
 
         self.window.set(&done, &live, pinned);
@@ -260,7 +269,11 @@ impl<W: Write> App<W> {
     /// Gives the conversation and the talk their places.
     pub(super) fn lay_out(&mut self) {
         let scrolls = self.screen.window.is_some();
-        (self.width, self.height) = self.side.place(self.size, scrolls, self.animated);
+        // What the terminal scrolls and marks itself has no room to give away.
+        self.screen.edge = if scrolls && self.size.0 >= ROOMY { EDGE } else { 0 };
+        let size = (self.size.0 - 2 * self.screen.edge, self.size.1);
+        self.side.is_roomy = self.screen.edge > 0 && size.1 >= HIGH;
+        (self.width, self.height) = self.side.place(size, scrolls, self.animated);
         // A terminal that is gone is noticed at the next drawing.
         let _ = self.screen.resize(self.width);
         if let Some(mut window) = self.screen.window.take() {

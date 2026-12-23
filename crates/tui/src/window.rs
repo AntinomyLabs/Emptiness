@@ -11,6 +11,7 @@ use crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, Pu
 use crossterm::queue;
 
 use crate::format::margin;
+use crate::input::INDENT;
 use crate::line::{Click, Ink, Line};
 use crate::thumbnail::Thumbnail;
 
@@ -153,7 +154,7 @@ impl Window {
                 continue;
             }
             let first = line.part(0, margin(&line.text()));
-            let mut rest = first.clone();
+            let mut rest = Line::of(" ".repeat(hang(&line.text())), Ink::Full);
             while let Some(broken) = old.peek().and_then(|(_, next)| next.broken()) {
                 let next = old.next().unwrap_or_default().1;
                 rest = next.part(0, broken.indent);
@@ -163,7 +164,8 @@ impl Window {
             if line.width() <= width || line.picture().is_some() || line.text().trim_start().contains("   ") {
                 self.lines.push(line);
             } else {
-                self.lines.extend(line.part(first.width(), usize::MAX).wrap(width, &first, &rest));
+                let text = line.part(first.width(), usize::MAX);
+                self.lines.extend(text.wrap(width.saturating_sub(INDENT), &first, &rest));
             }
         }
         let away = self.top.is_some();
@@ -375,18 +377,40 @@ impl Window {
                     above.push_str(line.part(broken.indent, to).text().trim_end());
                 }
                 _ => {
-                    let text = line.text();
+                    let text = without_mark(line.text());
                     let whole = from <= margin(&text);
                     if !text.trim().is_empty() {
                         least = least.min(margin(&text));
                     }
-                    texts.push((whole, line.part(if whole { 0 } else { from }, to).text().trim_end().to_string()));
+                    let part = line.part(if whole { 0 } else { from }, to).text();
+                    texts.push((whole, if whole { without_mark(part) } else { part }.trim_end().to_string()));
                 }
             }
         }
         let cut = |(whole, text): &(bool, String)| text.get(if *whole { least } else { 0 }..).unwrap_or("").to_string();
         texts.iter().map(cut).collect::<Vec<_>>().join("\n").trim_matches('\n').to_string()
     }
+}
+
+/// The mark before a heading or a command stands in the margin.
+fn without_mark(text: String) -> String {
+    match text.strip_prefix(['■', '▸', '▾', '↳', '○', '□']) {
+        Some(rest) if rest.starts_with(' ') => format!(" {rest}"),
+        _ => text,
+    }
+}
+
+/// How far in the words of a line begin, behind its mark, or that of an item in a list.
+fn hang(text: &str) -> usize {
+    let text = without_mark(text.into());
+    let item = text.trim_start_matches(' ');
+    let number = item.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mark = match item.len() - number.len() {
+        0 if item.starts_with("– ") => 2,
+        digits @ 1.. if number.starts_with(". ") => digits + 2,
+        _ => 0,
+    };
+    margin(&text) + mark
 }
 
 impl Released {
@@ -444,6 +468,20 @@ mod tests {
         }
         assert_eq!(mark(&mut w, (4, 5), (5, 20)), marked("main() {\n    run();"));
         assert_eq!(mark(&mut w, (3, 0), (3, 9)), Released::Nothing);
+    }
+
+    #[test]
+    fn a_mark_in_the_margin_is_not_copied_and_words_stay_behind_theirs() {
+        let mut w = Window::new(8, false);
+        let lines = ["■ Why", "", "  Because of the loop.", "  – one two three four", "  12. five six seven eight"];
+        w.set(&lines.map(|l| Line::of(l, Ink::Full)), &[], 0);
+        assert_eq!(mark(&mut w, (0, 0), (2, 29)), marked("Why\n\nBecause of the loop."));
+        assert_eq!(mark(&mut w, (0, 0), (0, 29)), marked("Why"));
+        w.resize(18, 12, 0, |_| None);
+        let shown = shown(&w);
+        assert_eq!(shown[2..4], ["  Because of the", "  loop."]);
+        assert_eq!(shown[4..6], ["  – one two", "    three four"]);
+        assert_eq!(shown[6..9], ["  12. five", "      six seven", "      eight"]);
     }
 
     #[test]

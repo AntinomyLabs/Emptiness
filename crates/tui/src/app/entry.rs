@@ -98,8 +98,7 @@ impl Entry {
 /// A message of the person, on a ground of its own: this is where someone looks for when scrolling back.
 fn said_lines(text: &str, number: usize, open: bool, click: Click, width: usize) -> Vec<Line> {
     let mut lines = vec![Line::new().and_right(Line::of(format!("({number:02})"), Ink::Dim), width.saturating_sub(1))];
-    let text_lines =
-        picture::shown(text).lines().flat_map(|l| indented(l, Ink::Full, width.saturating_sub(1))).collect();
+    let text_lines = picture::shown(text).lines().flat_map(|l| indented(l, Ink::Full, width)).collect();
     lines.extend(if open { text_lines } else { shorten(text_lines, SAID_ROWS, click, width) });
     lines.push(Line::new());
     let mut lines: Vec<Line> = lines.into_iter().map(|line| line.framed(Ink::Azure)).collect();
@@ -209,7 +208,7 @@ pub(super) fn command_head(command: &str, description: &str, mark: Line, right: 
 }
 
 /// Between what is said, which is brighter, and the rest.
-const PURPOSE: Ink = Ink::Shade(200);
+const PURPOSE: Ink = Ink::Shade(228);
 
 fn whole_command(command: &str, description: &str, mark: Line, right: Line, width: usize) -> Vec<Line> {
     let mut code = highlight::command(command, Ink::Mute).into_iter();

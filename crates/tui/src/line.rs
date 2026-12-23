@@ -8,8 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::thumbnail::Thumbnail;
 
-/// One colour at different strengths, and beside it four quiet hues of the same strength, as of ground stone: each says
-/// one thing wherever it is.
+/// One colour at different strengths, and beside it four hues of the same strength: each says one thing wherever it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
     #[default]
