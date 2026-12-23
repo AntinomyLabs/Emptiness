@@ -1,16 +1,18 @@
-//! A question on the side: it is asked with everything the model has before it, and leaves nothing there.
+//! A question on the side, and others after it: they are asked with everything the model has before it, and leave nothing
+//! there.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::Agent;
 use crate::auth::Accounts;
-use crate::provider::{Failure, Model, Remedy, Reply, Request};
+use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request};
 use crate::session::name_of;
-use crate::transcript::{from_person, handed_over, read};
+use crate::transcript::{Raw, from_person, handed_over, read, said};
 
 const ASIDE: &str = "[harness] a question on the side. Answer it from what you know, briefly, and run no command: none \
-                     would be run. What you were doing goes on afterwards, and nothing of this will be in your context.";
+                     would be run. Others may follow it. What you were doing goes on afterwards, and nothing of this will \
+                     be in your context.";
 
 /// Who to ask. It holds no part of the agent, which may be at work.
 #[derive(Clone)]
@@ -58,7 +60,21 @@ impl Agent {
 
 impl Aside {
     pub async fn ask(self, question: String) -> Answer {
-        let (text, remedy, cost) = match self.request(&format!("{ASIDE}\n\n{question}")).await {
+        self.go_on(Vec::new(), question, |_| {}).await
+    }
+
+    /// Asks after earlier questions and their answers. `on` gets the answer piece by piece while it is written.
+    pub async fn go_on(self, before: Vec<(String, String)>, question: String, mut on: impl FnMut(&str)) -> Answer {
+        let mut first = format!("{ASIDE}\n\n");
+        let mut ask = |text: &str| from_person(&(std::mem::take(&mut first) + text), &self.transcript);
+        let mut talk: Vec<Raw> = before.iter().flat_map(|(question, answer)| [ask(question), said(answer)]).collect();
+        talk.push(ask(&question));
+        let mut hear = |delta| {
+            if let Delta::Text(piece) = delta {
+                on(&piece);
+            }
+        };
+        let (text, remedy, cost) = match self.request(talk, &mut hear).await {
             Ok(reply) => {
                 let empty = reply.text.trim().is_empty();
                 let text = if empty { Err("There was no answer in words.".into()) } else { Ok(reply.text) };
@@ -70,19 +86,19 @@ impl Aside {
         Answer { question, text, remedy, cost }
     }
 
-    /// Sends the context and `text` after it.
-    pub(super) async fn request(&self, text: &str) -> Result<Reply, Failure> {
+    /// Sends the context and `talk` after it.
+    pub(super) async fn request(&self, talk: Vec<Raw>, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
         // The file is what was sent last, so the cache has nearly all of it.
         let mut items = read(&self.transcript);
         let own = items.split_off(self.foreign.min(items.len()));
         items = handed_over(items);
         items.extend(own);
-        items.push(from_person(text, &self.transcript));
+        items.extend(talk);
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
         let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
-        provider.send(&auth, request, &mut |_| {}).await
+        provider.send(&auth, request, on).await
     }
 }

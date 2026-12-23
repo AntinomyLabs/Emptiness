@@ -69,6 +69,18 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         id: String,
     },
+    /// The model was asked for a summary of its context and answered, which is no round of the work. If the summary is of
+    /// use, it is in the edit that follows.
+    Summary {
+        usage: Usage,
+        cost: f64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        served_by: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
+    },
     /// A request failed and is sent again after this many seconds.
     Retried {
         why: String,

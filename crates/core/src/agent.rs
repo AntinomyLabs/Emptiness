@@ -320,6 +320,7 @@ impl Agent {
     /// An agent for another session. It goes on with the same settings and with what commands have left running. What the
     /// person allowed in this session is over.
     pub fn for_session(&mut self, session: Session) -> io::Result<Self> {
+        self.keep_cost()?;
         let mut sandbox = self.sandbox.clone();
         (sandbox.network, sandbox.search) = self.open_at_first;
         sandbox.outside.clear();
@@ -329,6 +330,19 @@ impl Agent {
         new.searches = self.searches.clone();
         new.take_jobs(self);
         Ok(new)
+    }
+
+    /// Writes down what was asked on the side since the last round, before nobody goes on here. Nothing else is saved: a
+    /// round may be under way.
+    pub fn keep_cost(&mut self) -> io::Result<()> {
+        let spent = std::mem::take(&mut *self.spent_aside.lock().unwrap());
+        if spent == 0.0 {
+            return Ok(());
+        }
+        self.meta.cost += spent;
+        let mut saved = self.session.load();
+        saved.cost += spent;
+        self.session.save(&saved)
     }
 
     /// The last thing the model said in words.
@@ -381,6 +395,7 @@ impl Agent {
         self.adopt_edit(By::Person)?;
         if self.cache_gone() {
             self.take_later()?;
+            self.tidy_after_pause()?;
         }
         self.make_room().await?;
         self.begin_turn().await?;
@@ -709,7 +724,7 @@ impl Agent {
         m.told.context = u.context();
         m.usage.add(u);
         m.last = *u;
-        let cost = if reply.is_free() { 0.0 } else { self.model.cost(u) };
+        let cost = reply.cost(&self.model);
         m.cost += cost + std::mem::take(&mut *self.spent_aside.lock().unwrap());
         let round = m.round;
         let (model, served_by, id) = (reply.model.clone(), reply.served_by.clone(), reply.id.clone());

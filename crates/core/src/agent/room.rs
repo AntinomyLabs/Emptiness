@@ -45,6 +45,15 @@ impl Agent {
         }
     }
 
+    /// After a pause nothing is in the cache any more, so the next request pays for all of the context, whatever becomes of
+    /// it. That is the time to take old outputs out of a large one.
+    pub(super) fn tidy_after_pause(&mut self) -> io::Result<()> {
+        if self.meta.told.context >= self.limit() / 2 {
+            self.shorten(false)?;
+        }
+        Ok(())
+    }
+
     /// Shortens the context once it is as large as it may get. If little could go, not again before it has grown.
     pub(super) async fn make_room(&mut self) -> io::Result<()> {
         let (context, limit) = (self.meta.told.context, self.limit());

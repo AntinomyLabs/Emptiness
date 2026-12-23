@@ -4,7 +4,9 @@
 use std::io;
 
 use super::{Agent, By, Event, HARNESS, grouped};
+use crate::journal::Record;
 use crate::provider::Reply;
+use crate::transcript::from_person;
 
 /// How often a summary is asked for when the service has trouble.
 const TRIES: u32 = 3;
@@ -13,7 +15,7 @@ impl Agent {
     /// Asks for a summary and goes on with it. Says whether there was one.
     pub(super) async fn summarize(&mut self, recent: u64) -> io::Result<bool> {
         let Some(reply) = self.ask_for_summary(recent).await else { return Ok(false) };
-        *self.spent_aside.lock().unwrap() += self.model.cost(&reply.usage);
+        self.count_summary(&reply);
         let Some(summary) = between(&reply.text, "<summary>", "</summary>") else { return Ok(false) };
         let text = format!(
             "{HARNESS}your context had grown too large, so this summary, which you wrote, is in the place of what came \
@@ -30,6 +32,16 @@ impl Agent {
         self.note_limits();
         self.note_jobs();
         Ok(true)
+    }
+
+    /// What it took is part of the session like any round, and the rest of the budget is smaller by it.
+    fn count_summary(&mut self, reply: &Reply) {
+        let (usage, cost) = (reply.usage, reply.cost(&self.model));
+        self.meta.usage.add(&usage);
+        self.meta.cost += cost;
+        let (model, served_by, id) = (reply.model.clone(), reply.served_by.clone(), reply.id.clone());
+        self.log(Record::Summary { usage, cost, model, served_by, id });
+        self.emit(Event::Meter(self.meter()));
     }
 
     /// The model has everything before it that it was sent last, so the cache has it too.
@@ -53,8 +65,9 @@ impl Agent {
         for tried in 0..TRIES {
             self.emit(Event::Thinking);
             let aside = self.on_the_side();
+            let (ask, mut nobody_hears) = (vec![from_person(&ask, self.transcript.path())], |_| {});
             let failure = tokio::select! {
-                reply = aside.request(&ask) => match reply {
+                reply = aside.request(ask, &mut nobody_hears) => match reply {
                     Ok(reply) => return Some(reply),
                     Err(failure) => failure,
                 },

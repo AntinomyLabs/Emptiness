@@ -286,6 +286,11 @@ impl Reply {
         let billed = ["bio", "frontier_llm", "reasoning_extraction"];
         self.usage.output == 0 && matches!(&self.stop, Stop::Refusal(category) if !billed.contains(&&**category))
     }
+
+    /// In dollars, from this model.
+    pub fn cost(&self, model: &Model) -> f64 {
+        if self.is_free() { 0.0 } else { model.cost(&self.usage) }
+    }
 }
 
 /// What arrives while the reply is being written.

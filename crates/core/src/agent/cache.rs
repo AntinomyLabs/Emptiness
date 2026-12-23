@@ -130,6 +130,14 @@ impl Agent {
         Some(Miss { tokens, cost: write - read, why })
     }
 
+    /// Until when the cache surely has the context, counted as the provider does it: from the beginning of the last request,
+    /// not from the end of its reply. `None` if it does not say how long it keeps anything.
+    pub fn cached_until(&self) -> Option<SystemTime> {
+        let life = self.model.cache_life?;
+        let cache_entry = self.cache_entry.as_ref().filter(|_| !self.cache_gone());
+        Some(cache_entry.map_or(UNIX_EPOCH, |entry| entry.read_at + life))
+    }
+
     /// Whether the next request finds nothing in the cache, whatever it sends: then an edit costs nothing more.
     pub(super) fn cache_gone(&self) -> bool {
         let asked = format!("{} {}", self.model.id, self.first_effort());

@@ -47,8 +47,9 @@ fn main() {
             let said = said.rsplit("</environment>").next().unwrap_or_default();
             let last = messages.last().unwrap()["content"].as_array().unwrap();
             let asked = last.last().and_then(|b| b["text"].as_str()).unwrap_or_default();
-            if let Some((_, question)) = asked.split_once("on the side.") {
-                let question = question.lines().last().unwrap_or_default();
+            let on_the_side = |m: &serde_json::Value| m["content"].to_string().contains("a question on the side.");
+            if messages[messages.len().saturating_sub(9)..].iter().any(on_the_side) {
+                let question = asked.lines().last().unwrap_or_default();
                 return Answer::Reply(vec![say(&format!("**On the side:** {question}"))], Duration::from_millis(40));
             }
             let blocks = messages[start]["content"].as_array().unwrap();

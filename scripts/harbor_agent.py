@@ -120,14 +120,16 @@ class Emptiness(BaseInstalledAgent):
         journals = [path.read_text().splitlines() for path in self.logs_dir.glob("trace/*/journal.jsonl")]
         records = [json.loads(line) for journal in journals for line in journal if line.endswith("}")]
         rounds = [record for record in records if record["kind"] == "round"]
-        total = {key: sum(r["usage"][key] for r in rounds) for key in ("input", "cache_read", "cache_write", "output")}
+        # Every request that was answered: the rounds, and the summaries the harness asked for when the context was full.
+        requests = [record for record in records if record["kind"] in ("round", "summary")]
+        total = {key: sum(r["usage"][key] for r in requests) for key in ("input", "cache_read", "cache_write", "output")}
         context.n_input_tokens = total["input"] + total["cache_read"] + total["cache_write"]
         context.n_cache_tokens = total["cache_read"]
         context.n_output_tokens = total["output"]
-        # Not only the rounds: replies that broke off and keeping the cache during long commands are paid for as well.
+        # Not only these: replies that broke off and keeping the cache during long commands are paid for as well.
         metas = [json.loads(path.read_text()) for path in self.logs_dir.glob("sessions/*/.state/meta.json")]
-        context.cost_usd = max(sum(r["cost"] for r in rounds), sum(meta.get("cost", 0) for meta in metas))
-        context.metadata = {"rounds": len(rounds)}
+        context.cost_usd = max(sum(r["cost"] for r in requests), sum(meta.get("cost", 0) for meta in metas))
+        context.metadata = {"rounds": len(rounds), "summaries": len(requests) - len(rounds)}
         if steps := self.steps(records):
             agent = {
                 "name": self.name(),
@@ -136,7 +138,7 @@ class Emptiness(BaseInstalledAgent):
                 "tool_definitions": [definition(r["tool"]) for r in records if r.get("tool")] or None,
                 "extra": {
                     "server": self.server(),
-                    "served_by": sorted({r["served_by"] for r in rounds if r.get("served_by")}),
+                    "served_by": sorted({r["served_by"] for r in requests if r.get("served_by")}),
                     "arguments": self.arguments(),
                 },
             }
@@ -176,24 +178,11 @@ class Emptiness(BaseInstalledAgent):
                 case "update" | "answer":
                     said.append(record["text"])
                 case "round":
-                    step = {
-                        "model_name": record.get("model"),  # The one that answered, by the server's account.
-                        "reasoning_effort": self._resolved_flags.get("reasoning_effort"),
-                        "llm_call_count": 1,
-                        "message": "\n\n".join(said),
-                        "reasoning_content": "\n\n".join(thoughts) or None,
-                        "metrics": {
-                            "prompt_tokens": sum(
-                                record["usage"][key] for key in ("input", "cache_read", "cache_write")
-                            ),
-                            "cached_tokens": record["usage"]["cache_read"],
-                            "completion_tokens": record["usage"]["output"],
-                            "cost_usd": record["cost"],
-                        },
-                        "extra": {key: record[key] for key in ("id", "served_by") if record.get(key)} or None,
-                    }
-                    add(record, source="agent", **step)
+                    words = {"message": "\n\n".join(said), "reasoning_content": "\n\n".join(thoughts) or None}
+                    add(record, **self.request(record), **words)
                     reply, thoughts, said = steps[-1], [], []
+                case "summary":  # The work goes on from the reply before it.
+                    add(record, **self.request(record), message="Asked by the harness for a summary of the context.")
                 case "command":
                     calls = reply.setdefault("tool_calls", [])
                     call = f"{reply['step_id']}.{len(calls) + 1}"
@@ -209,11 +198,29 @@ class Emptiness(BaseInstalledAgent):
                         f"{record['edit'][f'messages_{when}']} messages, {record['edit'][f'tokens_{when}']} tokens"
                         for when in ("before", "after")
                     )
-                    message = f"The model edited its context: {before} -> {after}"
-                    add(record, source="system", message=message, extra=record)
+                    add(record, source="system", message=f"{edited(record)}: {before} -> {after}", extra=record)
+                    if summary := record["edit"].get("summary"):
+                        steps[-1]["message"] += f"\n\n{summary}"
                 case "edit_refused" | "missed" | "retried" | "stopped":
                     add(record, source="system", message=f"{record['kind']}: {record.get('why', '')}", extra=record)
         return steps
+
+    def request(self, record):
+        """What an answered request took, and who answered it."""
+        usage = record["usage"]
+        return {
+            "source": "agent",
+            "model_name": record.get("model"),  # The one that answered, by the server's account.
+            "reasoning_effort": self._resolved_flags.get("reasoning_effort"),
+            "llm_call_count": 1,
+            "metrics": {
+                "prompt_tokens": sum(usage[key] for key in ("input", "cache_read", "cache_write")),
+                "cached_tokens": usage["cache_read"],
+                "completion_tokens": usage["output"],
+                "cost_usd": record["cost"],
+            },
+            "extra": {key: record[key] for key in ("id", "served_by") if record.get(key)} or None,
+        }
 
     def with_pictures(self, command):
         """What a command printed, and the pictures the model looked at with it."""
@@ -232,6 +239,15 @@ class Emptiness(BaseInstalledAgent):
         file = self.logs_dir.joinpath("sessions", *Path(command.get("output") or "-").parts[-3:])
         text = file.read_text(errors="replace") if file.is_file() else "\n".join(command.get("last", []))
         return f"[{command['result']}, {command['seconds']:.1f}s]\n{shortened(text)}"
+
+
+def edited(record):
+    """Who changed the context, and how: what the harness does is not the model's doing."""
+    if record["edit"].get("summary"):
+        return "The harness put a summary that the model wrote in the place of older messages"
+    if record["edit"].get("forced"):
+        return "The harness took old outputs, commands and thoughts out of the context by rule"
+    return "The person edited the context" if record.get("by_person") else "The model edited its context"
 
 
 def definition(tool):

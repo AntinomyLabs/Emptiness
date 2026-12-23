@@ -386,6 +386,34 @@ async fn a_context_that_grows_is_asked_about_and_then_shortened() {
 }
 
 #[tokio::test]
+async fn a_large_context_is_shortened_when_nothing_of_it_is_in_the_cache_any_more() {
+    let script = |n: usize, _: &Value| match n {
+        0..=9 => now(vec![bash(&format!("t{n}"), "", &format!("echo round {n}; seq 1 500"))]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("after-pause", Box::new(script));
+    r.agent.turn("a wish").await.unwrap();
+    let context = r.agent.meter().context;
+    let edited = |r: &mut Rig| r.seen().iter().filter(|e| matches!(e, Event::Edited { .. })).count();
+    // It is large, but all of it can be read from the cache.
+    r.agent.settings.context_limit = Some(context * 3 / 2);
+    r.agent.turn("more").await.unwrap();
+    assert_eq!(edited(&mut r), 0);
+    // For another model it is all new. As long as it is small, it stays as it is.
+    r.agent.settings.context_limit = Some(context * 4);
+    r.agent.model = Model::find("claude-sonnet-5").unwrap();
+    r.agent.turn("more").await.unwrap();
+    assert_eq!(edited(&mut r), 0);
+    r.agent.settings.context_limit = Some(context * 3 / 2);
+    r.agent.model = Model::find("opus").unwrap();
+    r.agent.turn("the next wish").await.unwrap();
+    assert_eq!(edited(&mut r), 1);
+    let sent = r.sent(13)["messages"].to_string();
+    assert!(sent.contains("a wish") && sent.contains("the next wish"));
+    assert!(sent.contains("round 9\\n1\\n2\\n") && !sent.contains("round 0\\n1\\n2\\n"));
+}
+
+#[tokio::test]
 async fn another_session_goes_on_with_the_same_settings_and_not_with_what_was_allowed() {
     let mut r = rig("other-session", Box::new(|_, _| now(vec![say("Done.")])));
     r.agent.turn("hello").await.unwrap();
@@ -461,6 +489,32 @@ async fn before_the_window_is_full_the_model_writes_a_summary_and_goes_on_with_i
     assert!(!made.is_empty() && made.len() < 4, "it is not written in every round: {}", made.len());
     assert!(made[0].forced && made[0].tokens_before >= 9_000 && made[0].tokens_after <= 3_500, "{:?}", made[0]);
     assert!(edits.iter().all(|e| e.removed.iter().all(|r| !r.starts_with("message"))), "nothing the person said");
+
+    // It is written down like a round: what it took, and then what it changed.
+    let history = r.agent.history();
+    let asked = history.iter().position(|h| matches!(h, Record::Summary { .. })).unwrap();
+    assert!(matches!(&history[asked + 1], Record::Edited { edit, .. } if edit.summary.is_some()));
+    let (mut sent, mut paid) = (0, 0.0);
+    for record in &history {
+        if let Record::Round { usage, cost, .. } | Record::Summary { usage, cost, .. } = record {
+            (sent, paid) = (sent + usage.sent(), paid + cost);
+        }
+    }
+    let meter = r.agent.meter();
+    assert_eq!(meter.usage.sent(), sent);
+    assert!((meter.cost - paid).abs() < 1e-9, "{} {paid}", meter.cost);
+}
+
+#[tokio::test]
+async fn a_summary_is_paid_for_from_the_budget_at_once() {
+    let long = || vec![say("<summary>\nAll fine.\n</summary>")];
+    let mut r = until_full("summary-budget", move |_| Answer::Counted(long(), 900_000));
+    r.agent.settings.budget = Some(0.2);
+    let end = r.agent.turn("a wish").await.unwrap();
+    assert!(matches!(&end, End::Stopped { why, .. } if why.contains("budget")), "{end:?}");
+    let last = r.mock.requests.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(last.contains("that you write now"), "nothing is asked for after it");
+    assert!(r.agent.session.load().cost > 0.18);
 }
 
 #[tokio::test]
@@ -2095,9 +2149,10 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
         "aside",
         Box::new(|_, body| {
             let last = body["messages"].as_array().unwrap().last().unwrap().to_string();
-            match last.contains("which file was it?") {
-                true => now(vec![say("parse.rs")]),
-                false => now(vec![bash("t1", "wait", "sleep 1"), say("Working.")]),
+            match last {
+                last if last.contains("which file was it?") => now(vec![say("parse.rs")]),
+                last if last.contains("which line?") => now(vec![say("Line 7.")]),
+                _ => now(vec![bash("t1", "wait", "sleep 1"), say("Working.")]),
             }
         }),
     );
@@ -2106,11 +2161,21 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
     let cancel = r.agent.cancel.clone();
     let ask = async {
         tokio::time::sleep(Duration::from_millis(500)).await; // a command is running
-        let answer = aside.ask("which file was it?".into()).await;
+        let answer = aside.clone().ask("which file was it?".into()).await;
+        let (before, mut heard) = (vec![("which file was it?".into(), "parse.rs".into())], String::new());
+        let next = aside.go_on(before, "which line?".into(), |piece| heard.push_str(piece)).await;
         cancel.cancel();
+        assert_eq!((next.text, heard.as_str()), (Ok("Line 7.".into()), "Line 7."), "it is heard while it is written");
         answer
     };
     let (_, answer) = tokio::join!(r.agent.turn("fix the bug"), ask);
+    let all = r.sent(2)["messages"].as_array().unwrap().clone();
+    let talk: Vec<_> =
+        all[all.len() - 3..].iter().map(|m| (m["role"].as_str().unwrap(), m["content"].to_string())).collect();
+    assert_eq!([talk[0].0, talk[1].0, talk[2].0], ["user", "assistant", "user"]);
+    assert!(talk[0].1.contains("on the side. Answer") && talk[1].1.contains("parse.rs"), "{talk:?}");
+    assert!(talk[2].1.contains("which line?") && !talk[2].1.contains("[harness]"), "{talk:?}");
+    assert_eq!(r.sent(1)["messages"].as_array().unwrap().last(), Some(&all[all.len() - 3]), "the cache has it");
     assert_eq!((answer.text, answer.question.as_str()), (Ok("parse.rs".into()), "which file was it?"));
 
     let (first, aside) = (r.sent(0), r.sent(1));
@@ -2124,5 +2189,39 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
         .iter()
         .filter_map(|h| if let Record::Round { cost, .. } = h { Some(*cost) } else { None })
         .sum::<f64>();
-    assert!(answer.cost > 0.0 && (r.agent.meter().cost - rounds - answer.cost).abs() < 1e-9, "but it is paid for");
+    let aside = r.agent.meter().cost - rounds;
+    assert!(answer.cost > 0.0 && aside > answer.cost && aside < answer.cost * 3.0, "but it is paid for");
+}
+
+#[tokio::test]
+async fn what_was_asked_after_the_last_round_is_paid_for_in_the_session_too() {
+    let mut r = rig("aside-last", Box::new(|_, _| now(vec![say("Done.")])));
+    r.agent.turn("go").await.unwrap();
+    let before = r.agent.session.load();
+    let answer = r.agent.on_the_side().ask("where do things stand?".into()).await;
+    let whole = before.cost + answer.cost;
+    assert!(answer.cost > 0.0 && r.agent.session.load().cost == before.cost);
+    let next = r.agent.for_session(Session::create(&r.home, &r.dir).unwrap()).unwrap();
+    let costs = |agent: &Agent| [agent.session.load().cost, agent.meter().cost];
+    let is_whole = |costs: [f64; 2]| costs.iter().all(|cost| (cost - whole).abs() < 1e-9);
+    assert!(is_whole(costs(&r.agent)), "{:?} {whole}", costs(&r.agent));
+    r.agent.keep_cost().unwrap();
+    assert!(is_whole(costs(&r.agent)), "it is not counted twice");
+    assert_eq!((next.meter().cost, next.session.load().cost), (0.0, 0.0));
+}
+
+#[tokio::test]
+async fn the_cache_is_counted_from_the_beginning_of_the_request() {
+    let slow = Duration::from_millis(200);
+    let mut r = rig("cached-until", Box::new(move |_, _| Answer::Reply(vec![say("Word by word by word.")], slow)));
+    let life = r.agent.model.cache_life.unwrap();
+    let begun = std::time::SystemTime::now();
+    r.agent.turn("go").await.unwrap();
+    let took = begun.elapsed().unwrap();
+    let until = r.agent.cached_until().unwrap();
+    assert!(took > slow && until < begun + life + took / 2, "{took:?}");
+    r.agent.model = Model::find("claude-sonnet-5").unwrap();
+    assert_eq!(r.agent.cached_until(), Some(std::time::UNIX_EPOCH), "another model has nothing");
+    r.agent.model = Model::find("deepseek-flash").unwrap();
+    assert_eq!(r.agent.cached_until(), None);
 }

@@ -4,6 +4,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use emptiness_core::agent::from_harness;
+use emptiness_core::provider::Usage;
 use emptiness_core::{Answer, Edit, Finished, Miss, Record, Remedy, picture};
 
 use super::entry::{Entry, Unfolded};
@@ -240,15 +241,8 @@ impl<W: Write> App<W> {
                 Record::Command(done) => self.print_command(done.clone()),
                 Record::Edited { edit, by_person } => self.print_edit(edit, *by_person),
                 Record::EditRefused { why } => self.print_refused_edit(why),
-                Record::Round { round, usage, cost, .. } => {
-                    let cached = usage.hit_rate().unwrap_or_default();
-                    let text = format!(
-                        "  round {round}   {} context   {cached:.1}% cached   ${cost:.4}",
-                        short(usage.context())
-                    );
-                    self.end_stream();
-                    self.pending.push(Entry::Details(vec![Line::of(text, Ink::Dim).cut(self.width)]));
-                }
+                Record::Round { round, usage, cost, .. } => self.print_request(&format!("round {round}"), usage, *cost),
+                Record::Summary { usage, cost, .. } => self.print_request("summary", usage, *cost),
                 Record::Missed(miss) => self.print_miss(miss),
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
                 Record::Stopped { why, remedy } => self.print_stopped(why, *remedy),
@@ -265,6 +259,14 @@ impl<W: Write> App<W> {
             }
         }
         self.end_stream();
+    }
+
+    /// What an answered request took.
+    fn print_request(&mut self, name: &str, usage: &Usage, cost: f64) {
+        let cached = usage.hit_rate().unwrap_or_default();
+        let text = format!("  {name}   {} context   {cached:.1}% cached   ${cost:.4}", short(usage.context()));
+        self.end_stream();
+        self.pending.push(Entry::Details(vec![Line::of(text, Ink::Dim).cut(self.width)]));
     }
 
     /// Everything that was to be printed, as text with colours.
