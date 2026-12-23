@@ -1,8 +1,11 @@
 //! What commands leave running, and the part of localhost that is theirs.
 
+use super::commands::looks_blocked;
 use super::{Agent, Event};
-use crate::jobs::Job;
+use crate::bash::Output;
+use crate::jobs::{Job, Process};
 use crate::ports;
+use crate::programs::kills_others;
 use crate::sandbox::Mode;
 
 impl Agent {
@@ -79,6 +82,26 @@ impl Agent {
             "\n[still running: {named}. It goes on when you are done. Give bash its number as `wait` to wait for it, or as \
              `stop` to end it]"
         ))
+    }
+
+    /// A word for the model when a command in the sandbox was to end what an earlier one left running, and that goes on.
+    /// Often nothing else says so: the command hides what `kill` prints.
+    pub(super) fn spared(&mut self, command: &str, out: &Output) -> Option<String> {
+        // On Linux commands do end each other's processes, but by numbers of their own, and the model is told others.
+        let linux = cfg!(target_os = "linux");
+        let refused = if linux { out.text.contains("No such process") } else { looks_blocked(&out.text) };
+        let named = |p: &Process| command.split(|c: char| !c.is_ascii_digit()).any(|n| n.parse() == Ok(p.id));
+        let tried = out.failed() && refused && command.contains("kill")
+            || kills_others(command) && (!linux || self.jobs().iter().flat_map(Job::processes).any(named));
+        let running = if tried { self.running() } else { String::new() };
+        let why = if linux {
+            "Commands number their processes apart from this computer, whose numbers these are. "
+        } else {
+            ""
+        };
+        (!running.is_empty()).then(|| {
+            format!("\n[still running: {running}. {why}Only `stop` ends what an earlier command left running]")
+        })
     }
 
     pub(super) fn show_jobs(&mut self) {

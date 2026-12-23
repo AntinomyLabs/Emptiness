@@ -97,6 +97,21 @@ pub fn starts(command: &str, name: &str) -> bool {
     words(command).iter().any(|(word, first)| *first && word == name)
 }
 
+/// Whether a command is to end processes that it has not started itself. Its own are `%1` or `$!`, so what comes after the
+/// first `$!` can be about them.
+pub fn kills_others(command: &str) -> bool {
+    const BEFORE: [&str; 8] = ["if", "elif", "then", "else", "while", "until", "do", "!"];
+    let words = words(command.split("$!").next().unwrap_or_default());
+    words.iter().enumerate().any(|(at, (word, first))| {
+        let (before, after) = (&words[..at], &words[at + 1..]);
+        let kill = matches!(word.as_str(), "kill" | "pkill" | "killall");
+        let starts = *first || before.last().is_some_and(|(word, _)| BEFORE.contains(&word.as_str()));
+        let whom = after.iter().map(|(word, _)| word).find(|word| !word.starts_with('-'));
+        let by_xargs = before.iter().any(|(word, _)| word == "xargs");
+        kill && (by_xargs || starts && whom.is_some_and(|whom| !whom.starts_with('%')))
+    })
+}
+
 fn can_go(program: &Path, writable: &[PathBuf]) -> bool {
     let name = program.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let runs_anything = RUNNERS.contains(&name.as_str()) || name.starts_with("python");
@@ -187,6 +202,31 @@ mod tests {
         }
         for no in ["grep search a", "./search a", "cat <<'E'\nsearch a\nE", "echo 'search a'", "git log --search a"] {
             assert!(!starts(no, "search"), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_is_to_end_others() {
+        for yes in [
+            "kill 4711 2>/dev/null || true\npython3 a.py > log 2>&1 &\necho $! > pid",
+            "kill \"$(cat pid)\"; sleep 1",
+            "[ -f pid ] && kill -9 $(cat pid)",
+            "if [ -f pid ]; then kill $old; fi",
+            "while kill -0 4711; do sleep 1; done",
+            "pkill -f 'a.py' ; true",
+            "lsof -ti:8000 | xargs -r kill -9",
+        ] {
+            assert!(kills_others(yes), "{yes}");
+        }
+        for no in [
+            "python3 a.py & sleep 1; curl localhost:8000; kill $!",
+            "python3 a.py &\npid=$!\ncurl localhost:8000\nkill -9 $pid",
+            "python3 a.py & curl localhost:8000; kill %1",
+            "grep -rn kill src",
+            "git commit -m 'kill the server'",
+            "cat > a.sh <<'E'\nkill 4711\nE",
+        ] {
+            assert!(!kills_others(no), "{no}");
         }
     }
 

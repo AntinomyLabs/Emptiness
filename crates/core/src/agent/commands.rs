@@ -120,8 +120,12 @@ impl Agent {
                 let sandboxed = self.sandbox.lacks(Access::Full) && !outside;
                 if input.access == Some(Access::Full) && access.is_none() && out.failed() {
                     out.text += ONLY_PROGRAMS;
-                } else if sandboxed && out.failed() {
-                    out.text += &self.why_blocked(&input.command, &out.text);
+                } else if sandboxed {
+                    let (blocked, spared) = (looks_blocked(&out.text), self.spared(&input.command, &out));
+                    if out.failed() && !(blocked && spared.is_some()) {
+                        out.text += &self.why_blocked(&input.command, &out.text);
+                    }
+                    out.text += &spared.unwrap_or_default();
                 } else if outside && out.text.contains("command not found") {
                     out.text += BY_PATH;
                 }
@@ -254,22 +258,7 @@ impl Agent {
     }
 
     /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.
-    fn why_blocked(&mut self, command: &str, output: &str) -> String {
-        let blocked = looks_blocked(output);
-        // On Linux commands number their processes apart from the computer's, whose numbers the model is told.
-        let unknown = cfg!(target_os = "linux") && output.contains("No such process");
-        if (blocked || unknown) && command.contains("kill") {
-            let running = self.running();
-            if !running.is_empty() && blocked {
-                return format!("\n[only `stop` ends what an earlier command left running: {running}]");
-            }
-            if !running.is_empty() {
-                return format!(
-                    "\n[commands number their processes apart from this computer, whose numbers these are: `stop` ends \
-                     what an earlier command left running: {running}]"
-                );
-            }
-        }
+    fn why_blocked(&self, command: &str, output: &str) -> String {
         let sandbox = &self.sandbox;
         let closed = |port: &u16| *port >= 1024 && !sandbox.network && !sandbox.ports.contains(port);
         let refused = output.contains("onnect") && ports::numbers(&format!("{command} {output}")).any(|p| closed(&p));
@@ -287,7 +276,7 @@ impl Agent {
             );
         }
         let hint = "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
-        if blocked { hint.into() } else { String::new() }
+        if looks_blocked(output) { hint.into() } else { String::new() }
     }
 
     /// Where changes to files are nothing the person has to see: temporary files, and the context, whose edits are
@@ -418,7 +407,7 @@ fn matches_command_lines(command: &str) -> bool {
 }
 
 /// Whether a failed command reads as if the sandbox was the reason. Only a hint for the model.
-fn looks_blocked(output: &str) -> bool {
+pub(super) fn looks_blocked(output: &str) -> bool {
     let signs = [
         "peration not permitted",
         "EPERM",

@@ -1680,6 +1680,35 @@ async fn a_job_can_be_ended_by_a_later_call() {
 }
 
 #[tokio::test]
+async fn the_model_hears_that_kill_ended_nothing() {
+    let script = |n, body: &Value| {
+        let text = body["messages"].to_string();
+        let job = || text.split("still running: ").nth(1).unwrap().split(' ').next().unwrap().parse::<i32>().unwrap();
+        now(vec![match n {
+            0 => bash("t0", "", "sleep 36 > /dev/null 2>&1 &"),
+            // Nothing shows that it failed.
+            1 => bash("t1", "", &format!("kill {} 2> /dev/null; echo ended", job())),
+            2 => bash("t2", "", "sleep 37 > /dev/null 2>&1 & kill $!; echo own"),
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("job-kill", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let running = r.agent.running();
+    let ids: Vec<i32> = r.agent.jobs().iter().map(|job| job.number()).collect();
+    r.agent.stop_jobs(&ids).await;
+    let (others, own) = (results(&r.sent(2)), results(&r.sent(3)));
+    assert!(own[0].contains("own\n[exit 0, ") && !own[0].contains("still running"), "{own:?}");
+    assert!(others[0].contains("ended\n[exit 0, "), "{others:?}");
+    if Sandbox::supported() {
+        assert!(!running.is_empty() && others[0].contains(&format!("[still running: {running}. ")), "{others:?}");
+        assert!(others[0].contains("Only `stop` ends what an earlier command left running"), "{others:?}");
+    } else {
+        assert!(running.is_empty() && !others[0].contains("still running"), "{others:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_server_can_be_started_again_at_its_port() {
     // Neither a usual port for servers nor one that the system gives out.
     let port = 20_000 + std::process::id() % 10_000;
