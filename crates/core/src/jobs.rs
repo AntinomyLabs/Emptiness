@@ -14,6 +14,7 @@ use tokio::time::sleep;
 const ENDING: Duration = Duration::from_millis(100);
 /// How long a job has to clean up before it is killed.
 const CLEANING_UP: Duration = Duration::from_secs(3);
+const SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "fish"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Process {
@@ -85,6 +86,17 @@ impl Job {
     /// Those that no other process of the job started.
     pub fn heads(&self) -> impl Iterator<Item = &Process> {
         self.processes.iter().filter(|p| self.processes.iter().all(|other| other.id != p.parent))
+    }
+
+    /// The heads, for the model. Of `cd app && server &` that is a shell which only waits, so what it started is named too:
+    /// otherwise the model does not find its server in it.
+    pub fn named(&self) -> String {
+        let name = |head: &Process| {
+            let started = self.processes.iter().filter(|p| p.parent == head.id && SHELLS.contains(&&*head.name));
+            let started: Vec<String> = started.map(Process::to_string).collect();
+            if started.is_empty() { head.to_string() } else { format!("{head} ({})", started.join(", ")) }
+        };
+        self.heads().map(name).collect::<Vec<_>>().join(", ")
     }
 
     /// Ends one of the processes, and everything it started: it is asked to, and killed if that takes too long.
@@ -186,9 +198,20 @@ mod tests {
         let sh = job.heads().find(|p| p.name != "sleep").unwrap().id;
         job.stop(sh).await;
         assert_eq!(job.processes().len(), 1, "{job:?}");
+        assert_eq!(job.named(), job.processes()[0].to_string());
         assert!(job.is_running());
         job.stop(job.processes()[0].id).await;
         assert!(!job.is_running() && !job.look());
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_only_waits_is_named_with_what_it_runs() {
+        let mut job = left_by("cd / && sleep 35 &").await.unwrap();
+        let [shell, sleep] = job.processes() else { panic!("{job:?}") };
+        let (shell, sleep) = if shell.name == "sleep" { (sleep, shell) } else { (shell, sleep) };
+        assert_eq!(job.named(), format!("{} bash ({} sleep)", shell.id, sleep.id));
+        job.stop(job.number()).await;
+        assert!(!job.look());
     }
 
     #[tokio::test]

@@ -17,7 +17,8 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
     }
     host.agent.work_alone();
     let mut note = "nobody can answer you in this run, and it has one turn: decide for yourself, and finish the work. \
-                    A command that is still running when you are done ends with it, unless you started it detached."
+                    What a finished command has left running, such as a server, goes on when you are done. Only a \
+                    command that is not over by then is ended."
         .to_string();
     if let Some(limit) = host.agent.time_limit() {
         let minutes = agent::minutes(limit);

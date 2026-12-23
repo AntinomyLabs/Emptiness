@@ -37,7 +37,7 @@ impl Agent {
 
     /// The running jobs by the numbers that end them, for the model. Empty when there are none.
     pub fn running(&mut self) -> String {
-        self.jobs().iter().flat_map(Job::heads).map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+        self.jobs().iter().map(Job::named).collect::<Vec<_>>().join(", ")
     }
 
     /// The person ends something that commands left running. Returns what became of each.
@@ -70,14 +70,14 @@ impl Agent {
     /// Remembers what a command has left running. Returns a word about it for the model.
     pub(super) async fn remember_job(&mut self, command: &str, session: i32) -> Option<String> {
         let job = Job::left_by(command, session).await?;
-        let heads: Vec<String> = job.heads().map(|p| p.to_string()).collect();
+        let named = job.named();
         self.meta.jobs.push(job);
         self.show_jobs();
         // The program may be killed before the round is over. The job goes on.
         let _ = self.session.save(&self.meta);
-        let heads = heads.join(", ");
         Some(format!(
-            "\n[still running: {heads}. Give bash its number as `wait` to wait for it, or as `stop` to end it]"
+            "\n[still running: {named}. It goes on when you are done. Give bash its number as `wait` to wait for it, or as \
+             `stop` to end it]"
         ))
     }
 
