@@ -14,7 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -116,7 +116,14 @@ impl Undo {
         self.large.clear();
         self.closed.clear();
         (self.before, self.unkept) = (None, None);
-        self.keep(context).ok()
+        let kept = self.keep(context);
+        // Without git nothing can be kept in this turn, and `/undo` should say so also when it ran no command.
+        if let Err(e) = &kept
+            && e.kind() == io::ErrorKind::NotFound
+        {
+            self.fail(e);
+        }
+        kept.ok()
     }
 
     /// Puts something into the repository, and returns the name it has there.
@@ -667,8 +674,18 @@ fn made(path: &Path) -> Option<SystemTime> {
     known.then(|| UNIX_EPOCH + Duration::new(stat.stx_btime.tv_sec.max(0) as u64, stat.stx_btime.tv_nsec))
 }
 
+/// Starts git. If it is not there, the system only says that there is no such file.
+fn started(command: &mut Command) -> io::Result<Child> {
+    command.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound if command.get_current_dir().is_none_or(Path::is_dir) => {
+            io::Error::new(e.kind(), "git was not found, and /undo needs it")
+        }
+        _ => e,
+    })
+}
+
 fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = started(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let mut stdin = child.stdin.take().expect("it was asked for");
     let out = std::thread::scope(|s| {
         // Its answer is read while it is written to: either could fill up.
@@ -683,7 +700,7 @@ fn output(command: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
 
 /// What a command prints, unless that takes too long.
 fn in_time(command: &mut Command) -> io::Result<Vec<u8>> {
-    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut child = started(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()))?;
     let mut stdout = child.stdout.take().expect("it was asked for");
     let (to, read) = channel();
     std::thread::spawn(move || {
@@ -853,6 +870,18 @@ mod tests {
         assert_eq!(fs::read(&log).unwrap().len(), 1, "it is looked at once");
         assert_eq!(Place::names(&p.undo.restore(&turn, false).unwrap().files), ["a", "c", "d"]);
         assert_eq!(["a", "b", "d"].map(|file| p.read(file).unwrap()), ["1", "3\n", "1"]);
+    }
+
+    #[test]
+    fn whoever_has_no_git_hears_that_it_is_needed() {
+        let mut p = Place::new("no-git");
+        p.undo.git = p.cwd.join("not-there");
+        let why = "The files could not be kept: git was not found, and /undo needs it.";
+        for command in [None, Some("echo 1 > a")] {
+            assert_eq!(p.undo.begin(b"what was said"), None);
+            command.iter().for_each(|command| p.undo.cover(command));
+            assert_eq!(p.undo.finish(), [Record::Unkept { why: why.into() }], "{command:?}");
+        }
     }
 
     #[test]
