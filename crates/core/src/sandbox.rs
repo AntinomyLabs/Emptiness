@@ -14,7 +14,8 @@ mod macos;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -329,17 +330,17 @@ struct Repository {
 impl Repository {
     fn at(folder: &Path, writable: &[PathBuf]) -> Self {
         let entry = folder.join(".git");
-        let dir = match fs::read_to_string(&entry) {
-            Ok(text) => text.strip_prefix("gitdir:").and_then(|d| fs::canonicalize(folder.join(d.trim())).ok()),
-            Err(_) => fs::canonicalize(&entry).ok(),
+        let dir = match said_in(&entry) {
+            Some(text) => text.strip_prefix("gitdir:").and_then(|d| fs::canonicalize(folder.join(d.trim())).ok()),
+            None => fs::canonicalize(&entry).ok(),
         };
         let shared = |dir: &PathBuf| {
-            let path = fs::read_to_string(dir.join("commondir")).ok();
+            let path = said_in(&dir.join("commondir"));
             path.and_then(|p| fs::canonicalize(dir.join(p.trim())).ok()).unwrap_or_else(|| dir.clone())
         };
         let common = dir.as_ref().map(shared).filter(|c| c.join("HEAD").is_file() && c.join("objects").is_dir());
         let belongs = dir.as_ref().is_some_and(|dir| {
-            let back = fs::read_to_string(dir.join("gitdir")).ok();
+            let back = said_in(&dir.join("gitdir"));
             folder.ancestors().any(|a| dir.starts_with(a.join(".git")))
                 || back.is_some_and(|b| real(&dir.join(b.trim())) == real(&entry))
         });
@@ -349,11 +350,19 @@ impl Repository {
         // that protects nothing, and the model could not remove one it has made.
         let worktrees = common.iter().filter_map(|c| fs::read_dir(c.join("worktrees")).ok()).flatten().flatten();
         let others = worktrees.map(|e| e.path()).filter(|other| {
-            let place = fs::read_to_string(other.join("gitdir")).map(|path| real(&other.join(path.trim())));
-            !dirs.contains(other) && !place.is_ok_and(|place| writable.iter().any(|dir| place.starts_with(dir)))
+            let place = said_in(&other.join("gitdir")).map(|path| real(&other.join(path.trim())));
+            !dirs.contains(other) && !place.is_some_and(|place| writable.iter().any(|dir| place.starts_with(dir)))
         });
         Self { others: others.collect(), entry, dirs, common, belongs }
     }
+}
+
+/// What one of git's small files says. A command may have put a pipe or a device in its place, which would never end.
+fn said_in(path: &Path) -> Option<String> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    let mut text = String::new();
+    file.metadata().ok()?.is_file().then(|| file.take(1 << 16).read_to_string(&mut text).ok())??;
+    Some(text)
 }
 
 /// The repositories directly in a folder.

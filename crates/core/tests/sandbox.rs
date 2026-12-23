@@ -272,6 +272,19 @@ async fn git_takes_no_settings_or_hooks_from_the_sandbox() {
     p.check(true, &["touch .gitignore"]).await;
 }
 
+/// Every command would wait for it, and the whole program with them.
+#[tokio::test]
+async fn a_pipe_among_the_files_of_git_holds_nothing_up() {
+    let p = place("pipe", Mode::Workspace);
+    let made = p.run("mkdir -p .git/worktrees/w && mkfifo .git/worktrees/w/gitdir", None).await;
+    assert!(made.0, "{}", made.1);
+    let (sandbox, session) = (p.sandbox.clone(), p.dir.join("home/sessions/one"));
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(sandbox.command("true", None, &session).is_ok()));
+    assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+    p.check(true, &["git status"]).await;
+}
+
 #[tokio::test]
 async fn a_linked_worktree_can_commit_and_is_protected_like_its_repository() {
     let p = place("worktree", Mode::Workspace);
