@@ -30,9 +30,9 @@ pub(super) struct Picker {
 }
 
 impl Picker {
-    /// Goes to an item.
-    pub(super) fn point(&mut self, item: usize) {
-        self.menu.jump(item);
+    /// Goes to an item, if there is one.
+    pub(super) fn point(&mut self, item: usize) -> bool {
+        self.menu.jump(item)
     }
 
     /// Its lines, and where the cursor belongs: at what is typed, or else at the choice.
@@ -100,8 +100,11 @@ impl<W: Write> App<W> {
                 let picker = self.picker.take()?;
                 let value = picker.menu.chosen().map(|i| i.value.clone()).filter(|v| !v.is_empty())?;
                 match picker.then {
+                    // A turn can have begun by itself since the list came up.
+                    OnPick::RunCommand(command) if self.has_to_wait(command) => {}
                     OnPick::RunCommand(command) => return Some(Action::Command(command, value)),
                     OnPick::Insert => {
+                        self.input.take(); // still there with the up key
                         self.input.set(&value);
                         self.dismissed = Some(value);
                     }

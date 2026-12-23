@@ -44,18 +44,18 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
         commands::show_opening(&mut ui, host);
     }
     commands::look_for_models(&mut ui, host);
+    let mut message = Some(options.message).filter(|m| !m.trim().is_empty());
     if options.choose {
+        // It is meant for the session that is chosen, so it waits in the input.
+        message.take().iter().for_each(|text| ui.app.set_draft(text));
         commands::run(&mut ui, host, "/resume", "").await?;
     }
-    let mut message = Some(options.message).filter(|m| !m.trim().is_empty());
     loop {
+        ui.aside = host.agent.on_the_side();
         let action = match message.take_if(|_| !ui.leaving) {
             _ if ui.leaving => Action::Quit,
             Some(text) => Action::Send(text),
-            None => {
-                let aside = host.agent.on_the_side();
-                ui.next_action(aside, host.agent.next_end()).await?
-            }
+            None => ui.next_action(host.agent.next_end()).await?,
         };
         match action {
             Action::Quit if commands::leave_jobs(&mut ui, host).await? => break,
@@ -102,7 +102,6 @@ fn waiting(host: &Host) -> Option<String> {
 
 async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<()> {
     ui.app.begin_command(command);
-    ui.aside = Some(host.agent.on_the_side());
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.run_for_person(command)).await??;
     if end == End::Interrupted {
@@ -116,7 +115,6 @@ async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<
 /// Says whether the model has come to an end by itself.
 async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<bool> {
     ui.app.begin_turn(text);
-    ui.aside = Some(host.agent.on_the_side());
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.turn(text)).await??;
     if end == End::Interrupted {

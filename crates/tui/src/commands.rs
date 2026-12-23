@@ -80,7 +80,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/sandbox" => change_sandbox(ui, host, rest),
         "/yolo" => {
             let on = host.agent.sandbox.mode == Mode::Yolo;
-            change_sandbox(ui, host, if on { "workspace" } else { "yolo" });
+            change_sandbox(ui, host, if on { ui.before_yolo.name() } else { "yolo" });
         }
         "/login" => match find_provider(host, rest) {
             Some(provider) => sign_in(ui, host, &*provider).await?,
@@ -203,16 +203,39 @@ async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()
         });
         return Ok(());
     }
-    let cancel = host.agent.cancel.clone();
-    match ui.drive(&mut host.feed, &cancel, pick_model(name, &host.accounts)).await? {
-        Ok(model) => use_model(ui, host, model),
-        Err(why) => ui.app.notice("model", &why),
+    let picked = match Model::find(name) {
+        Some(model) => Some(Ok(model)),
+        None => ask_for_model(ui, host, name).await?,
+    };
+    match picked {
+        Some(Ok(model)) => use_model(ui, host, model),
+        Some(Err(why)) => ui.app.notice("model", &why),
+        None => return Ok(()),
     }
     let provider = host.accounts.provider(&host.agent.model);
     if host.accounts.source(&*provider).is_none() {
         sign_in(ui, host, &*provider).await?;
     }
     Ok(())
+}
+
+/// Looks for a model that is not known yet. `None` when the person did not want to wait.
+async fn ask_for_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<Option<Result<Model, String>>> {
+    let cancel = host.agent.cancel.clone();
+    cancel.reset();
+    ui.app.begin_wait("ASKING FOR MODELS");
+    let asked = async {
+        tokio::select! {
+            picked = pick_model(name, &host.accounts) => Some(picked),
+            _ = cancel.cancelled() => None,
+        }
+    };
+    let picked = ui.drive(&mut host.feed, &cancel, asked).await?;
+    if !matches!(picked, Some(Ok(_))) {
+        ui.app.restore_queued(); // it was meant for the new model, so no other gets it
+    }
+    ui.app.end_turn(if picked.is_some() { End::Done } else { End::Interrupted });
+    Ok(picked)
 }
 
 fn use_model(ui: &mut Ui, host: &mut Host, model: Model) {
@@ -272,7 +295,9 @@ fn price_of_new_effort(model: &Model, context: u64) -> Option<String> {
 
 async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<()> {
     let cancel = host.agent.cancel.clone();
+    ui.app.begin_wait("SIGNING IN");
     let outcome = ui.drive(&mut host.feed, &cancel, host.accounts.sign_in(provider, &host.person)).await?;
+    ui.app.end_turn(End::Done);
     if let Some(Ok(said) | Err(said)) = &outcome {
         ui.app.notice("sign-in", said);
     }
@@ -344,7 +369,6 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
 /// Has the model write a summary, which takes the place of most of the context.
 async fn compact(ui: &mut Ui, host: &mut Host, focus: &str) -> io::Result<()> {
     ui.app.begin_summary();
-    ui.aside = Some(host.agent.on_the_side());
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.compact(focus)).await??;
     if end == End::Interrupted {
@@ -573,7 +597,12 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
         ["search", "off"] => host.agent.sandbox.search = Search::Ask,
         ["programs", "in"] => host.agent.sandbox.outside.clear(),
         [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
-            Ok(mode) => host.agent.sandbox.mode = mode,
+            Ok(mode) => {
+                let before = std::mem::replace(&mut host.agent.sandbox.mode, mode);
+                if before != Mode::Yolo {
+                    ui.before_yolo = before;
+                }
+            }
             Err(why) => return ui.app.notice("sandbox", &why),
         },
         _ => {

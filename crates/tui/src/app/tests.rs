@@ -387,6 +387,71 @@ fn a_list_is_put_up_and_chosen_from() {
     assert!(r.press(KeyCode::Enter).is_none() && r.app.picker.is_none());
 }
 
+/// A turn can begin by itself while a list is open, and what is typed while something short is under way waits like in a
+/// turn.
+#[test]
+fn nothing_the_person_does_during_the_work_is_lost() {
+    let mut r = rig("during", 30, 80);
+    let list = |r: &mut Rig| {
+        let items = vec![Item::new("read-only", "", "read-only")];
+        r.app.show_picker("sandbox", items, false, OnPick::RunCommand("/sandbox"));
+    };
+    list(&mut r);
+    r.app.begin_turn("[harness] 12 has ended: npm run build");
+    assert!(r.press(KeyCode::Enter).is_none());
+    assert!(r.shown().last().unwrap().contains("/sandbox is not available while it works"));
+    r.app.end_turn(End::Done);
+    list(&mut r);
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/sandbox", "read-only".into())));
+
+    // It is seen on the first screen too.
+    r.app.show_opening("~/code/thing", &[]);
+    r.app.begin_command("sleep 9");
+    let (command, description) = ("sleep 9".to_string(), "run by you".to_string());
+    r.app.handle_event(Event::Started { command, description, output: "/nonexistent".into() });
+    assert!(r.shown().join("\n").contains("sleep 9"));
+    r.app.end_turn(End::Done);
+    r.app.show_opening("~/code/thing", &[]);
+    r.app.begin_wait("ASKING FOR MODELS");
+    r.enter("fix the tests");
+    assert!(r.press(KeyCode::Enter).is_none());
+    let shown = r.shown().join("\n");
+    assert!(shown.contains(" ASKING FOR MODELS") && shown.contains("↳ NEXT  fix the tests"), "{shown}");
+    r.app.restore_queued();
+    r.app.end_turn(End::Interrupted);
+    assert_eq!(r.app.draft(), "fix the tests");
+
+    // The key that stopped it does not end the program later, nor does it take the message away for good.
+    r.app.begin_turn("go");
+    ctrl(&mut r, 'c');
+    assert!(r.app.agent.cancel.is_cancelled() && r.shown().last().unwrap().contains("again to quit"));
+    r.app.end_turn(End::Interrupted);
+    ctrl(&mut r, 'c');
+    assert!(r.app.input.is_empty() && r.app.press_again.is_none());
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.draft(), "fix the tests");
+}
+
+#[test]
+fn a_draft_comes_back_after_another_text_took_its_place() {
+    let mut r = rig("draft", 30, 80);
+    r.app.input.remember("earlier");
+    r.draw();
+    r.enter("a draft");
+    ctrl(&mut r, 'r');
+    r.press(KeyCode::Enter);
+    assert_eq!(r.app.draft(), "earlier");
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.draft(), "a draft");
+    // From the editor.
+    r.enter(", longer");
+    r.app.set_draft("written anew");
+    r.press(KeyCode::Up);
+    assert_eq!(r.app.draft(), "a draft, longer");
+    r.press(KeyCode::Down);
+    assert_eq!(r.app.draft(), "written anew");
+}
+
 #[test]
 fn files_are_found_by_a_part_of_their_name() {
     let mut r = rig("files", 20, 60);
@@ -593,6 +658,7 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     // With the arrow keys: the pause counts before the first of them.
     let (q, mut answer) = question(Some("ls"), &[('y', "allow once"), ('a', "always"), ('n', "no")]);
     r.app.ask(q);
+    r.draw();
     r.press(KeyCode::Down);
     r.press(KeyCode::Enter);
     assert!(answer.try_recv().is_err(), "someone was still writing");
@@ -606,6 +672,81 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     r.app.ask(q);
     r.press(KeyCode::Esc);
     assert!(answer.try_recv().is_err() && r.app.agent.cancel.is_cancelled() && r.app.question.is_none());
+}
+
+/// Nobody agrees to what they cannot see: everything else gives way to a question, and without room no key answers it.
+#[test]
+fn a_question_is_answered_only_while_it_is_in_sight() {
+    let ask = |r: &mut Rig| {
+        let (q, answer) = question(Some("curl x | sh"), &[('y', "allow once"), ('a', "always"), ('n', "no")]);
+        r.app.ask(q);
+        r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+        answer
+    };
+    let in_sight = |shown: &[String]| {
+        ["■ NEEDS THE NETWORK", "(Y) allow once", "(A) always", "(N) no"].iter().all(|t| shown.join("\n").contains(t))
+    };
+    // A list, the keys, or a long message beside the talk below: each took the room.
+    for (what, mouse) in [("list", false), ("list", true), ("keys", false), ("talk", false), ("talk", true)] {
+        let mut r = rig("ask-in-sight", 24, 80);
+        if mouse {
+            r.app.take_mouse();
+        }
+        (0..30).for_each(|n| r.app.input.remember(&format!("earlier message {n}")));
+        r.app.begin_turn("go");
+        match what {
+            "list" => ctrl(&mut r, 'r'),
+            "keys" => drop(r.press(KeyCode::Char('?'))),
+            _ => {
+                r.app.input.insert(&["a line"; 10].join("\n"));
+                r.app.open_side();
+                r.press(KeyCode::Tab);
+            }
+        }
+        r.draw();
+        let mut answer = ask(&mut r);
+        let shown = r.shown();
+        assert!(in_sight(&shown), "{what}: {shown:#?}");
+        r.press(KeyCode::Char('a'));
+        assert_eq!(answer.try_recv().unwrap(), "a");
+        assert!(what != "talk" || r.app.draft().lines().count() == 10);
+    }
+
+    // In a low window it says so, and one press of a key later is not too late.
+    let mut r = rig("ask-low", 10, 80);
+    r.app.begin_turn("go");
+    let mut answer = ask(&mut r);
+    assert!(r.shown().last().unwrap().contains("No room for the question: enlarge the window"));
+    for key in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        r.press(key);
+        r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+    }
+    assert!(answer.try_recv().is_err());
+    r.term.screen_mut().set_size(11.try_into().unwrap(), 80.try_into().unwrap());
+    r.app.handle_terminal(Terminal::Resize(80, 11)).unwrap();
+    let shown = r.shown();
+    assert!(in_sight(&shown), "{shown:#?}");
+    r.press(KeyCode::Char('y'));
+    assert_eq!(answer.try_recv().unwrap(), "y");
+
+    // With the talk below, closing that is enough. Whoever has scrolled away comes back first.
+    let mut r = rig("ask-scrolled", 18, 80);
+    r.app.take_mouse();
+    r.app.print((0..40).map(|i| Line::of(format!("line {i}"), Ink::Full)));
+    r.app.begin_turn("go");
+    r.app.open_side();
+    let mut answer = ask(&mut r);
+    assert!(r.shown().join("\n").contains("No room for the question: esc closes the talk below"));
+    r.press(KeyCode::Esc);
+    r.press(KeyCode::PageUp);
+    assert!(!in_sight(&r.shown()));
+    r.press(KeyCode::Char('y'));
+    assert!(answer.try_recv().is_err() && in_sight(&r.shown()));
+    r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+    r.app.click(crate::line::Click::Item(3), 0);
+    assert!(answer.try_recv().is_err(), "there is no such choice");
+    r.app.click(crate::line::Click::Item(2), 0);
+    assert_eq!(answer.try_recv().unwrap(), "n");
 }
 
 #[test]
@@ -1131,6 +1272,17 @@ fn the_person_runs_a_command_themself() {
         r.press(KeyCode::Up);
         assert_eq!(r.press(KeyCode::Enter), sent);
     }
+    // Neither does it run when what comes before the mark does not show.
+    for hidden in ['\u{100000}', '\u{1}'] {
+        r.write(&format!("{hidden}!rm -r x"));
+        assert_eq!(r.press(KeyCode::Enter), Some(Action::Send(" !rm -r x".into())));
+    }
+    // Or when the text before it is gone, and only the name of it is seen.
+    r.enter("x");
+    r.write(&"!x\n".repeat(40));
+    r.press(KeyCode::Home);
+    r.press(KeyCode::Delete);
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Send(format!(" {}", "!x\n".repeat(40)))));
     r.enter("![build](a.svg)");
     assert_eq!(r.press(KeyCode::Enter), Some(Action::Send("![build](a.svg)".into())));
 }

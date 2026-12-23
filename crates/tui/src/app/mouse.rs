@@ -58,7 +58,7 @@ impl<W: Write> App<W> {
         None
     }
 
-    fn click(&mut self, click: Click, column: usize) -> Option<Action> {
+    pub(super) fn click(&mut self, click: Click, column: usize) -> Option<Action> {
         match click {
             Click::Entry(number) => self.turn_over(number),
             Click::Thinking => {
@@ -71,11 +71,13 @@ impl<W: Write> App<W> {
             Click::Item(item) => {
                 let enter = KeyCode::Enter.into();
                 if let Some(mut asked) = self.question.take() {
-                    asked.point(item);
-                    self.handle_question_key(asked, enter);
+                    if asked.point(item) {
+                        self.handle_question_key(asked, enter);
+                    } else {
+                        self.question = Some(asked);
+                    }
                 } else if let Some(picker) = &mut self.picker {
-                    picker.point(item);
-                    return self.handle_picker_key(enter);
+                    return if picker.point(item) { self.handle_picker_key(enter) } else { None };
                 } else if self.suggesting != Suggest::Nothing && self.suggestions.jump(item) {
                     return self.handle_suggestion_key(enter).flatten();
                 }

@@ -77,8 +77,20 @@ impl<W: Write> App<W> {
             self.printed.push(entry);
         }
         self.update_suggestions();
-        let (bottom, (mut row, mut column)) = self.bottom();
+        let (mut bottom, (mut row, mut column)) = self.bottom();
         let room = self.height.saturating_sub(bottom.len() + 1);
+        if let Some(asked) = &mut self.question {
+            asked.in_sight = asked.fits(room);
+            if !asked.in_sight {
+                let way = match (self.height < self.size.1, self.side.focused) {
+                    (true, true) => "esc closes the talk below",
+                    (true, false) => "tab, then esc closes the talk below",
+                    _ => "enlarge the window, or press esc",
+                };
+                bottom.pop();
+                bottom.push(indent().with(format!("No room for the question: {way}"), Ink::Caution).cut(self.width));
+            }
+        }
         let mut lines = self.top(room);
         row += lines.len();
         if let Some(asked) = self.question.as_ref().filter(|a| !a.is_secret()) {
@@ -182,7 +194,9 @@ impl<W: Write> App<W> {
                     (None, Some(guess)) => Line::of(guess, Ink::Dim).cut(room).text() + take_it,
                     (None, None) => "Describe a task   / commands   @ files   ! run   ? keys".into(),
                 };
-                let (mut input, at) = self.input.view(self.width, ROWS, &placeholder);
+                // A question needs the room.
+                let most = if self.question.is_some() { 1 } else { ROWS };
+                let (mut input, at) = self.input.view(self.width, most, &placeholder);
                 if self.side.focused {
                     color_prompt(&mut input, Ink::Dim);
                 }

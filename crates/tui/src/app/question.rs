@@ -28,6 +28,8 @@ pub(super) struct OpenQuestion {
     navigated: bool,
     /// What was typed so far, when the answer is a secret.
     typed: String,
+    /// Whether there was room for all of it when it was drawn. Nobody agrees to what they cannot see.
+    pub(super) in_sight: bool,
 }
 
 impl OpenQuestion {
@@ -36,9 +38,14 @@ impl OpenQuestion {
         self.question.choices.is_empty()
     }
 
-    /// Goes to a choice.
-    pub(super) fn point(&mut self, choice: usize) {
-        self.menu.jump(choice);
+    /// Whether its title and every choice fit into `room` rows.
+    pub(super) fn fits(&self, room: usize) -> bool {
+        self.is_secret() || self.question.choices.len() + 3 <= room
+    }
+
+    /// Goes to a choice, if there is one.
+    pub(super) fn point(&mut self, choice: usize) -> bool {
+        self.menu.jump(choice)
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -87,8 +94,9 @@ impl OpenQuestion {
 }
 
 impl<W: Write> App<W> {
-    /// Puts a question. What it is about is printed whole, above the keys that answer it.
+    /// Puts a question. What it is about is printed whole, above the keys that answer it. A list would hide it.
     pub fn ask(&mut self, question: Question) {
+        (self.picker, self.show_keys) = (None, false);
         let mut lines = heading(&question, self.width);
         if let Some(command) = &question.command {
             let (first, rest) = (Line::of("  $ ", Ink::Dim), Line::of("    ", Ink::Dim));
@@ -109,6 +117,7 @@ impl<W: Write> App<W> {
             last_key: Instant::now(),
             navigated: false,
             typed: String::new(),
+            in_sight: false,
         });
     }
 
@@ -127,6 +136,8 @@ impl<W: Write> App<W> {
             KeyCode::Char(c) if secret && !ctrl => asked.typed.push(c),
             KeyCode::Backspace if secret => drop(asked.typed.pop()),
             KeyCode::Enter if secret => return drop(asked.question.answer.send(asked.typed)),
+            // Whoever has scrolled away comes back to it first.
+            _ if !asked.in_sight || self.screen.window.as_ref().is_some_and(|w| w.is_away()) => self.show_end(),
             KeyCode::Up | KeyCode::Down => {
                 asked.menu.go(if key.code == KeyCode::Up { -1 } else { 1 });
                 asked.navigated |= quiet;

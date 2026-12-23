@@ -48,7 +48,13 @@ impl Input {
         let mut whole = String::with_capacity(self.text.len());
         for c in self.text.chars() {
             match self.fold_of(c) {
-                Some((_, content)) => whole.push_str(content),
+                Some((_, content)) => {
+                    // Whatever stood before it is gone, and it still is no command.
+                    if whole.is_empty() && content.starts_with('!') {
+                        whole.push(' ');
+                    }
+                    whole.push_str(content);
+                }
                 None => whole.push(c),
             }
         }
@@ -70,7 +76,7 @@ impl Input {
     /// Inserts what was pasted. A long text would hide everything else, so it is folded.
     pub fn paste(&mut self, text: &str) {
         // Only who types it means to run a command. With a space before it, it is a text that begins so.
-        if self.cursor == 0 && text.starts_with('!') {
+        if self.cursor == 0 && text.chars().find(|c| stays(*c)) == Some('!') {
             self.insert(" ");
         }
         let (lines, characters) = (text.trim_end().lines().count(), text.chars().count());
@@ -113,6 +119,7 @@ impl Input {
     /// Another text in place of this one. The pictures in it are folded again.
     pub fn set(&mut self, text: &str) {
         (self.text, self.cursor) = (String::new(), 0);
+        self.folds.clear();
         for (text, picture) in picture::split(text) {
             self.text.push_str(text);
             self.cursor = self.text.len();
@@ -171,9 +178,12 @@ impl Input {
         let _ = opened.and_then(|mut f| f.write_all(line.as_bytes()));
     }
 
-    /// Takes the text out and remembers it.
+    /// Takes the text out and remembers it, and what was being written before it.
     pub fn take(&mut self) -> String {
         let text = self.whole();
+        if let Some((_, draft)) = self.browsing.take() {
+            self.remember(&draft);
+        }
         self.clear();
         self.remember(&text);
         text
@@ -191,7 +201,7 @@ impl Input {
             .replace('\r', "\n")
             .replace('\t', "    ")
             .chars()
-            .filter(|c| *c == '\n' || !(c.is_control() || *c as u32 >= FOLD))
+            .filter(|c| stays(*c))
             .collect();
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
@@ -270,12 +280,25 @@ impl Input {
         self.remove(self.cursor, self.line_end());
     }
 
+    /// An entry of the history that was changed is another one, and gets its place after that.
+    fn keep_change(&mut self) {
+        let whole = self.whole();
+        if let Some((at, _)) = &mut self.browsing
+            && !whole.trim().is_empty()
+            && self.history.get(*at) != Some(&whole)
+        {
+            *at += 1;
+            self.history.insert(*at, whole);
+        }
+    }
+
     /// One row up, or from the first row to the entry before in the history.
     pub fn up(&mut self) {
         let (row, column) = self.position();
         if row > 0 {
             return self.go(row - 1, column);
         }
+        self.keep_change();
         let at = self.browsing.as_ref().map_or(self.history.len(), |b| b.0);
         if at > 0 {
             let draft = self.browsing.take().map_or_else(|| self.whole(), |b| b.1);
@@ -289,6 +312,7 @@ impl Input {
         if row + 1 < self.rows().len() {
             return self.go(row + 1, column);
         }
+        self.keep_change();
         if let Some((at, draft)) = self.browsing.take() {
             match self.history.get(at + 1).cloned() {
                 Some(next) => {
@@ -372,6 +396,11 @@ impl Input {
     }
 }
 
+/// Whether a character may be in the text. The others do not show.
+fn stays(c: char) -> bool {
+    c == '\n' || !(c.is_control() || c as u32 >= FOLD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +454,19 @@ mod tests {
         i.down();
         i.down();
         assert_eq!(i.text(), "draft");
+
+        // An entry that was changed is not lost either, and what was sent stays beside it.
+        i.up();
+        i.insert(", changed");
+        i.up();
+        assert_eq!(i.text(), "second");
+        i.down();
+        assert_eq!(i.text(), "second, changed");
+        i.down();
+        assert_eq!(i.text(), "draft");
+        i.up();
+        assert_eq!(i.take(), "second, changed");
+        assert_eq!(i.history(), ["first", "second", "second, changed", "draft", "second, changed"]);
     }
 
     #[test]

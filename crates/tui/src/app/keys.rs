@@ -241,10 +241,18 @@ impl<W: Write> App<W> {
         }
     }
 
+    /// Whether a command cannot run because there is work under way. Says so.
+    pub(super) fn has_to_wait(&mut self, name: &str) -> bool {
+        let waits = self.work.is_some() && !matches!(name, "/quit" | "/btw");
+        if waits {
+            self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
+        }
+        waits
+    }
+
     /// Runs a command, unless there is work under way.
     pub(super) fn start_command(&mut self, name: &'static str, rest: &str) -> Option<Action> {
-        if self.work.is_some() && !matches!(name, "/quit" | "/btw") {
-            self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
+        if self.has_to_wait(name) {
             return None;
         }
         if name == "/btw" && self.side.open && self.side.is_waiting() && !rest.trim().is_empty() {

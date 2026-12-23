@@ -240,8 +240,9 @@ impl<W: Write> App<W> {
         self.input.whole()
     }
 
-    /// Puts something in the input to be continued.
+    /// Puts something in the input to be continued. What was there comes back with the up key.
     pub fn set_draft(&mut self, text: &str) {
+        self.input.take();
         self.input.set(text);
         self.dirty = true;
     }
@@ -289,6 +290,7 @@ impl<W: Write> App<W> {
     pub fn begin_command(&mut self, command: &str) {
         self.input.keep(&format!("!{command}"));
         self.begin_message();
+        self.start_block(Block::Nothing); // the first screen would hide it
         let mut work = Work::new(self.agent.meter.cost);
         work.quiet = true;
         self.work = Some(work); // the model rests still
@@ -300,6 +302,15 @@ impl<W: Write> App<W> {
         let mut work = Work::new(self.agent.meter.cost);
         work.quiet = true;
         (self.work, self.rests) = (Some(work), None);
+    }
+
+    /// Something is under way that is no turn. What is typed meanwhile waits as it does then.
+    pub fn begin_wait(&mut self, what: &'static str) {
+        let mut work = Work::new(self.agent.meter.cost);
+        work.quiet = true;
+        work.set_label(what);
+        self.start_block(Block::Nothing); // the first screen would hide it
+        (self.work, self.dirty) = (Some(work), true);
     }
 
     /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.
@@ -318,7 +329,8 @@ impl<W: Write> App<W> {
         self.end_stream();
         self.end_thought(Block::Other);
         let work = self.work.take();
-        self.hint = None; // it may say what cannot be done during the work
+        // The hint may say what cannot be done during the work, or that the key which stopped it quits next.
+        (self.hint, self.press_again) = (None, None);
         self.notify(if end == End::Done { "Emptiness is done" } else { "Emptiness has stopped" });
         match end {
             End::Done => work.iter().for_each(|work| self.print_effort(work)),

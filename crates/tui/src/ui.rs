@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crossterm::event::{self, EventStream};
 use crossterm::{execute, terminal};
-use emptiness_core::{Agent, Answer, Aside, Cancel};
+use emptiness_core::{Agent, Answer, Aside, Cancel, Mode};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -65,8 +65,10 @@ pub struct Ui {
     pub app: App<Stdout>,
     /// The person asked to leave while something was under way.
     pub leaving: bool,
-    /// Whom to ask something on the side while the agent is at work.
-    pub aside: Option<Aside>,
+    /// Whom to ask something on the side, also while the agent is at work.
+    pub aside: Aside,
+    /// What held the commands before `/yolo`.
+    pub before_yolo: Mode,
     /// Whether to say where things stand when nobody is there for a while.
     pub recaps: bool,
     asking: Option<Asking>,
@@ -92,7 +94,8 @@ impl Ui {
         Ok(Self {
             app,
             leaving: false,
-            aside: None,
+            aside: agent.on_the_side(),
+            before_yolo: Mode::Workspace,
             recaps: recap::is_on(),
             asking: None,
             beside: FuturesUnordered::new(),
@@ -101,9 +104,9 @@ impl Ui {
         })
     }
 
-    /// Waits until the person wants something, or there is `news` for the model. If nobody is there for a while, `aside`
-    /// says where things stand.
-    pub async fn next_action(&mut self, aside: Aside, news: impl Future<Output = String>) -> io::Result<Action> {
+    /// Waits until the person wants something, or there is `news` for the model. If nobody is there for a while, it says
+    /// where things stand.
+    pub async fn next_action(&mut self, news: impl Future<Output = String>) -> io::Result<Action> {
         let mut news = std::pin::pin!(news);
         loop {
             let due = self.draw()?;
@@ -121,7 +124,7 @@ impl Ui {
                 _ = sleep_until(recap) => {
                     // The computer may have slept until now.
                     if self.app.recap_due().is_some() {
-                        recap::ask(self, aside.clone(), false);
+                        recap::ask(self, self.aside.clone(), false);
                     }
                 }
                 _ = sleep_until(due) => {}
@@ -129,7 +132,8 @@ impl Ui {
         }
     }
 
-    /// Keeps the screen and the keys going until `work` is done.
+    /// Keeps the screen and the keys going until `work` is done. The app has to know that something is under way: then it
+    /// lets no action through that would be lost here.
     pub async fn drive<T>(&mut self, feed: &mut Feed, cancel: &Cancel, work: impl Future<Output = T>) -> io::Result<T> {
         let mut work = std::pin::pin!(work);
         let done = loop {
@@ -143,10 +147,7 @@ impl Ui {
                     };
                     match self.handle(event)? {
                         Some(Action::Quit) => self.leave(cancel),
-                        Some(Action::Command("/btw", question)) => {
-                            let aside = self.aside.clone();
-                            aside.into_iter().for_each(|aside| self.ask_beside(aside, &question));
-                        }
+                        Some(Action::Command("/btw", question)) => self.ask_beside(self.aside.clone(), &question),
                         _ => {}
                     }
                 }
