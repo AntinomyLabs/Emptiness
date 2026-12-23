@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
-use emptiness_core::Person;
 use emptiness_core::provider::Provider;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
@@ -16,7 +14,7 @@ use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::search::Searches;
 use emptiness_core::session::{Meta, Told};
 use emptiness_core::transcript::{self, SAID};
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Record, Sandbox, Search, Session, picture};
+use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Record, Sandbox, Search, Session, picture};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
