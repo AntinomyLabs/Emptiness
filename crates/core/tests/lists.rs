@@ -77,7 +77,7 @@ async fn deepseek_has_its_list_beside_the_other_format() {
         {"id": "deepseek-without-thoughts"}
     ]});
     let (url, heads) = serve(200, &answer);
-    let found = listed(&DeepSeek::at(&format!("{url}/anthropic"))).await;
+    let found = listed(&DeepSeek::at(&format!("{url}/anthropic/v1/"))).await;
     let facts = |m: &Listed| (m.id.clone(), m.sees, m.system_notes, m.default_effort.clone());
     let new = ("deepseek-v5".into(), Some(false), Some(true), Some("high".into()));
     assert_eq!((found.len(), facts(&found[0])), (2, new));
@@ -118,8 +118,9 @@ async fn the_gateway_lists_the_newest_first_with_prices() {
         model("a/talks-only", "a", 3, json!([])),
         model("anthropic/claude", "anthropic", 4, json!(["tool-use"])),
     ]});
-    let (url, _) = serve(200, &answer);
-    let found = listed(&Vercel::at(&url)).await;
+    let (url, heads) = serve(200, &answer);
+    let found = listed(&Vercel::at(&format!("{url}/v1"))).await;
+    assert!(heads.lock().unwrap().starts_with("get /v1/models "), "the address may have the beginning of the path");
     assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a/new", "a/old"]);
     let Prices { input, output, cache_read, cache_write } = found[0].prices.unwrap();
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;

@@ -18,6 +18,7 @@ use tokio::sync::mpsc::unbounded_channel;
 struct Other {
     renewed: Cell<u32>,
     variable: bool,
+    elsewhere: bool,
 }
 
 fn token(n: u32, lasts: u64) -> OAuth {
@@ -52,6 +53,9 @@ impl Provider for Other {
     }
     fn ambient(&self) -> Option<Auth> {
         self.variable.then(|| Auth { key: Key::Ambient, source: "OTHER_API_KEY".into() })
+    }
+    fn elsewhere(&self) -> bool {
+        self.elsewhere
     }
     fn renew<'a>(&'a self, old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
         Box::pin(async {
@@ -122,6 +126,11 @@ async fn a_sign_in_is_stored_renewed_once_and_forgotten() {
 
     accounts.sign_out(&provider).await.unwrap();
     assert!(accounts.auth(&provider).await.is_err());
+
+    let there = Other { variable: true, elsewhere: true, ..Other::default() };
+    let said = sign_in(&accounts, &there, Some("open")).await.unwrap().unwrap();
+    assert!(said.contains("OTHER_API_KEY is used before it"), "{said}");
+    assert_eq!(accounts.auth(&there).await.unwrap().key, Key::Ambient, "that one is for the server named there");
 }
 
 #[tokio::test]

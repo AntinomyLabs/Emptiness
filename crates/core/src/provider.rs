@@ -15,6 +15,7 @@ mod responses;
 pub mod server;
 pub mod vercel;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -46,6 +47,12 @@ pub trait Provider {
 
     /// A sign-in that is there without this program's doing, such as an environment variable.
     fn ambient(&self) -> Option<Auth>;
+
+    /// Whether the environment names another server in the place of the provider's own. A key that is there too is for
+    /// that server, and a stored one is not.
+    fn elsewhere(&self) -> bool {
+        false
+    }
 
     /// A new access token for one that runs out. Called with the file of sign-ins locked.
     fn renew<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
@@ -84,6 +91,17 @@ pub enum SignIn {
     Elsewhere(String),
     Failed(String),
     Cancelled,
+}
+
+/// What a variable holds, if anything.
+fn from_env(variable: &str) -> Option<String> {
+    std::env::var(variable).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// Whether a variable names a server that is not the provider's own, at `host` or in one of its regions.
+fn names_another(variable: &str, host: &str) -> bool {
+    let own = |url: String| Some(reqwest::Url::parse(url.trim()).ok()?.host_str()?.ends_with(host));
+    from_env(variable).is_some_and(|url| own(url) != Some(true))
 }
 
 async fn ask_for_key(person: &Person, title: &str, text: &str) -> SignIn {
@@ -193,6 +211,14 @@ impl Model {
         let read = Usage { cache_read: tokens, ..Usage::default() };
         let write = Usage { cache_write: tokens, ..Usage::default() };
         (self.cost(&read), self.cost(&write))
+    }
+
+    /// What a reply has cost so far, also when it broke off or was stopped there. Not every service says at its beginning
+    /// what was sent: then it is `sending`.
+    pub fn cost_so_far(&self, spent: Option<Usage>, sending: Usage) -> f64 {
+        spent.map_or(0.0, |spent| {
+            self.cost(&if spent.sent() > 0 { spent } else { Usage { output: spent.output, ..sending } })
+        })
     }
 
     /// In dollars, at the prices of this moment.
@@ -322,22 +348,15 @@ pub struct Failure {
     pub text: String,
     pub retry: bool,
     pub retry_after: Option<Duration>,
-    /// What came before it broke off, which is paid for all the same. What the model wrote is estimated.
-    pub spent: Usage,
+    /// The service had begun with the reply, so it may be paid for all the same.
+    pub begun: bool,
     /// There is no sign-in, or it is not good any more.
     pub signed_out: bool,
 }
 
 impl Failure {
     pub fn fatal(text: impl Into<String>) -> Self {
-        Self {
-            status: 0,
-            text: text.into(),
-            retry: false,
-            retry_after: None,
-            spent: Usage::default(),
-            signed_out: false,
-        }
+        Self { status: 0, text: plain(&text.into()), retry: false, retry_after: None, begun: false, signed_out: false }
     }
 
     pub fn signed_out(text: impl Into<String>) -> Self {
@@ -380,6 +399,11 @@ impl Failure {
     }
 }
 
+/// Without the characters that could control the terminal: much of it is the word of a server.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
 /// The conversation and how to answer it. The messages are in the format of the Claude Messages API, which is also the
 /// one the model edits; a provider that speaks another turns them into its own.
 #[derive(Clone, Copy)]
@@ -395,6 +419,9 @@ pub struct Request<'a> {
     pub session: &'a str,
     /// What Claude thought is wanted too, in summary, and not only what it says between commands.
     pub thoughts: bool,
+    /// Gets what the reply has cost so far, from its first word on. So it is known too when the reply never ends, or
+    /// nobody waits for it any more. Until the end, what the model wrote is estimated.
+    pub spent: &'a Cell<Option<Usage>>,
 }
 
 #[cfg(test)]

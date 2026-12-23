@@ -8,14 +8,18 @@ use serde_json::{Value, json};
 
 use super::deepseek::{self, DEEPSEEK};
 use super::list::{PATIENCE, words};
-use super::messages::Connection;
-use super::{BoxFuture, Delta, Failure, Listed, Model, Prices, Provider, Reply, Request, SignIn, ask_for_key};
+use super::messages::{Connection, address};
+use super::{
+    BoxFuture, Delta, Failure, Listed, Model, Prices, Provider, Reply, Request, SignIn, ask_for_key, from_env,
+    names_another,
+};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
 
 const ID: &str = "vercel";
 const VARIABLE: &str = "AI_GATEWAY_API_KEY";
 const URL: &str = "https://ai-gateway.vercel.sh";
+const OTHER_URL: &str = "AI_GATEWAY_BASE_URL";
 
 /// DeepSeek models by their dates: the name that DeepSeek itself has for them means another one after every release. The
 /// prices are those in the gateway's list; what is paid in the end depends on who serves the request.
@@ -48,14 +52,13 @@ pub struct Vercel {
 impl Default for Vercel {
     /// `AI_GATEWAY_BASE_URL` can name another server.
     fn default() -> Self {
-        let other = std::env::var("AI_GATEWAY_BASE_URL").ok();
-        Self::at(&other.filter(|url| !url.is_empty()).unwrap_or(URL.into()))
+        Self::at(&from_env(OTHER_URL).unwrap_or(URL.into()))
     }
 }
 
 impl Vercel {
     pub fn at(url: &str) -> Self {
-        Self { base_url: url.into(), connection: Connection::default() }
+        Self { base_url: address(url).into(), connection: Connection::default() }
     }
 }
 
@@ -81,6 +84,10 @@ impl Provider for Vercel {
     fn ambient(&self) -> Option<Auth> {
         let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
+    }
+
+    fn elsewhere(&self) -> bool {
+        names_another(OTHER_URL, "ai-gateway.vercel.sh")
     }
 
     /// Claude models are left out: what they need to find a conversation in the cache is not sent here.
@@ -112,7 +119,7 @@ impl Provider for Vercel {
             if !request.session.is_empty() {
                 call = call.header("x-session-affinity", request.session);
             }
-            self.connection.send(call, request.model.thinking, on).await
+            self.connection.send(call, &request, on).await
         })
     }
 }

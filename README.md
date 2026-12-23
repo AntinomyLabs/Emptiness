@@ -148,8 +148,8 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_CONTEXT` | How large the context may get, in tokens (512000), see below |
 | `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
 | `PARALLEL_API_KEY` | A key for the web search, see below |
-| `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of DeepSeek's or the gateway; it has to speak the Claude Messages format |
-| `OPENAI_BASE_URL` | Another server in the place of OpenAI's; it has to speak the Responses format |
+| `ANTHROPIC_BASE_URL`, `DEEPSEEK_BASE_URL`, `AI_GATEWAY_BASE_URL` | Another server in the place of Anthropic's, DeepSeek's or the gateway; it has to speak the Claude Messages format. A key in the environment is then used before a stored one |
+| `OPENAI_BASE_URL` | The same for OpenAI; the server has to speak the Responses format |
 
 </details>
 

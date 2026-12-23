@@ -12,6 +12,7 @@ use super::list::PATIENCE;
 use super::messages::{Body, Connection, Pictures, cache_points, count, parse, takes_note};
 use super::{
     BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, Usage, ask_for_key,
+    from_env, names_another,
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
@@ -159,6 +160,12 @@ impl Provider for Claude {
         Some(Auth { key: Key::Ambient, source })
     }
 
+    /// The Console account is not for another server, only a key is.
+    fn elsewhere(&self) -> bool {
+        let has_key = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|key| from_env(key).is_some());
+        has_key && self.base_url.is_none() && names_another("ANTHROPIC_BASE_URL", "api.anthropic.com")
+    }
+
     fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
         Box::pin(async move {
             let list = self.client(auth)?.get::<Value>("/v1/models?limit=1000").timeout(PATIENCE).await?;
@@ -195,7 +202,7 @@ impl Provider for Claude {
         Box::pin(async move {
             let body = body(&request, request.model.max_tokens);
             let call = self.client(auth)?.post("/v1/messages").json_body(&body).header("anthropic-beta", BETAS);
-            self.connection.send(call, request.model.thinking, on).await
+            self.connection.send(call, &request, on).await
         })
     }
 

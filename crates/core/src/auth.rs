@@ -1,7 +1,8 @@
 //! Sign-ins: where they are kept, which one a request gets, and renewing those that run out.
 //!
 //! A provider only knows how to obtain and renew a credential; it is stored here, and the interface does the asking. A
-//! stored sign-in comes before one from the environment, because someone chose it here.
+//! stored sign-in comes before one from the environment, because someone chose it here. Only where the environment names
+//! another server too, its key comes first: the stored one is not for that server.
 
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Write};
@@ -219,6 +220,11 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The key in the environment, if that names another server too.
+fn for_elsewhere(provider: &dyn Provider) -> Option<Auth> {
+    provider.ambient().filter(|_| provider.elsewhere())
+}
+
 /// The providers, and the sign-ins to them.
 #[derive(Clone)]
 pub struct Accounts {
@@ -267,6 +273,9 @@ impl Accounts {
 
     /// Where the sign-in comes from that a request would use now.
     pub fn source(&self, provider: &dyn Provider) -> Option<String> {
+        if let Some(there) = for_elsewhere(provider) {
+            return Some(there.source);
+        }
         match self.store.read(provider.id()) {
             Ok(Some(Credential::ApiKey { .. })) => Some("stored API key".into()),
             Ok(Some(Credential::Oauth(_))) => Some("stored sign-in".into()),
@@ -277,6 +286,9 @@ impl Accounts {
 
     /// What to send a request with. A token about to run out is renewed first.
     pub async fn auth(&self, provider: &dyn Provider) -> Result<Auth, Failure> {
+        if let Some(there) = for_elsewhere(provider) {
+            return Ok(there);
+        }
         let broken = |e: io::Error| Failure::fatal(e.to_string());
         let stored = match self.store.read(provider.id()).map_err(broken)? {
             Some(Credential::Oauth(token)) if token.runs_out() => self.renew(provider).await?,
@@ -315,7 +327,10 @@ impl Accounts {
         match provider.sign_in(person).await {
             SignIn::Done(credential) => {
                 let kept = self.store.write(provider.id(), Some(&credential)).await;
-                let said = format!("Signed in to {}. The key is in {}.", provider.name(), self.store.place());
+                let mut said = format!("Signed in to {}. The key is in {}.", provider.name(), self.store.place());
+                if let Some(there) = for_elsewhere(provider) {
+                    said += &format!("\n{} is used before it, as the environment names another server.", there.source);
+                }
                 Some(kept.map(|()| said).map_err(|e| e.to_string()))
             }
             SignIn::Elsewhere(how) => Some(Ok(how)),

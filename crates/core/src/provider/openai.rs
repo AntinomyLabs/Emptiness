@@ -9,10 +9,10 @@ use anthropic::{Client, ClientBuilder};
 use serde_json::Value;
 
 use super::list::PATIENCE;
-use super::messages::Connection;
+use super::messages::{Connection, address};
 use super::{
     BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key,
-    responses,
+    from_env, names_another, responses,
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
@@ -20,6 +20,7 @@ use crate::auth::{Auth, Key, Secret};
 const ID: &str = "openai";
 const VARIABLE: &str = "OPENAI_API_KEY";
 const URL: &str = "https://api.openai.com";
+const OTHER_URL: &str = "OPENAI_BASE_URL";
 
 /// What the models have in common.
 const OPENAI: Model = Model {
@@ -60,18 +61,15 @@ pub struct OpenAi {
 }
 
 impl Default for OpenAi {
-    /// `OPENAI_BASE_URL` can name another server, for which the key in the environment is then meant.
+    /// `OPENAI_BASE_URL` can name another server.
     fn default() -> Self {
-        let other = std::env::var("OPENAI_BASE_URL").ok();
-        Self::at(&other.filter(|url| !url.is_empty()).unwrap_or(URL.into()))
+        Self::at(&from_env(OTHER_URL).unwrap_or(URL.into()))
     }
 }
 
 impl OpenAi {
     pub fn at(url: &str) -> Self {
-        // The path is added to the address, which is usually given with the beginning of it.
-        let base_url = url.trim_end_matches('/').trim_end_matches("/v1").into();
-        Self { base_url, connection: Connection::default(), unverified: AtomicBool::new(false) }
+        Self { base_url: address(url).into(), connection: Connection::default(), unverified: AtomicBool::new(false) }
     }
 
     fn client(&self, auth: &Auth) -> Result<Client, Failure> {
@@ -101,6 +99,10 @@ impl Provider for OpenAi {
     fn ambient(&self) -> Option<Auth> {
         let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
+    }
+
+    fn elsewhere(&self) -> bool {
+        names_another(OTHER_URL, "api.openai.com")
     }
 
     /// The list has everything the service ever made, and nothing but names.
@@ -136,7 +138,7 @@ impl Provider for OpenAi {
                 let summaries = !self.unverified.load(Ordering::Relaxed);
                 let body = responses::body(&request, summaries);
                 let call = self.client(auth)?.post("/v1/responses").json_body(&body);
-                match self.connection.send_as(call, request.model.thinking, responses::translate, on).await {
+                match self.connection.send_as(call, &request, responses::translate, on).await {
                     Err(failure) if summaries && refuses_summaries(&failure) => {
                         self.unverified.store(true, Ordering::Relaxed);
                     }

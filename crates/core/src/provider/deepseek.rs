@@ -6,8 +6,11 @@ use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
 use super::list::{PATIENCE, words};
-use super::messages::{Body, Connection, Pictures, parse, takes_note};
-use super::{BoxFuture, Delta, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key};
+use super::messages::{Body, Connection, Pictures, address, parse, takes_note};
+use super::{
+    BoxFuture, Delta, Failure, Listed, Model, Provider, Reply, Request, SignIn, Thinking, ask_for_key, from_env,
+    names_another,
+};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
 use crate::bash;
@@ -16,6 +19,8 @@ use crate::transcript::{Raw, effort_in, role};
 const ID: &str = "deepseek";
 const VARIABLE: &str = "DEEPSEEK_API_KEY";
 const URL: &str = "https://api.deepseek.com/anthropic";
+const OTHER_URL: &str = "DEEPSEEK_BASE_URL";
+const HOST: &str = "api.deepseek.com";
 
 /// What the models have in common.
 pub(super) const DEEPSEEK: Model = Model {
@@ -64,14 +69,14 @@ pub struct DeepSeek {
 impl Default for DeepSeek {
     /// `DEEPSEEK_BASE_URL` can name another server. For the official one it often holds the address of another format.
     fn default() -> Self {
-        let other = std::env::var("DEEPSEEK_BASE_URL").ok();
-        Self::at(&other.filter(|u| !u.is_empty() && !u.contains("api.deepseek.com")).unwrap_or(URL.into()))
+        let other = from_env(OTHER_URL).filter(|_| names_another(OTHER_URL, HOST));
+        Self::at(&other.unwrap_or(URL.into()))
     }
 }
 
 impl DeepSeek {
     pub fn at(url: &str) -> Self {
-        Self { base_url: url.into(), connection: Connection::default() }
+        Self { base_url: address(url).into(), connection: Connection::default() }
     }
 }
 
@@ -105,6 +110,10 @@ impl Provider for DeepSeek {
     fn ambient(&self) -> Option<Auth> {
         let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
+    }
+
+    fn elsewhere(&self) -> bool {
+        names_another(OTHER_URL, HOST)
     }
 
     fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
@@ -155,7 +164,7 @@ impl Provider for DeepSeek {
                 json!({"type": "enabled"}),
                 true,
             ));
-            self.connection.send(call, request.model.thinking, on).await
+            self.connection.send(call, &request, on).await
         })
     }
 }

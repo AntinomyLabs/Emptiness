@@ -10,6 +10,7 @@ mod room;
 mod summary;
 mod turns;
 
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io;
@@ -43,12 +44,14 @@ const ALONE: &str = include_str!("prompt.md").trim_ascii_end();
 /// What only concerns one that works for somebody who is there.
 const PERSON: &str = include_str!("person.md").trim_ascii_end();
 const PROMPT: &str = concat!(include_str!("prompt.md"), "\n", include_str!("person.md")).trim_ascii_end();
-/// How often a request is tried when the service answers with an error: for about four minutes.
+/// How often a request is tried when the service answers with an error: for about four minutes, unless it asks for more.
 const ATTEMPTS: u32 = 12;
-/// How often it is tried when replies break off halfway. Each of them is paid for.
+/// How often it is tried when replies break off halfway, or nothing comes for ten minutes. Each may be paid for.
 const LOST: u32 = 5;
-/// How often it is tried when no answer comes: for about a quarter of an hour.
+/// How often it is tried when the service cannot be reached: for about a quarter of an hour.
 const REACHES: u32 = 30;
+/// The longest wait that a service can ask for. If it wants more, as when a limit for the day is reached, the turn ends.
+const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How many replies in a row may be empty or cut off before the turn ends. Each of them is paid for.
 const IDLE: u32 = 3;
 /// The least a reply may be long, in tokens. With less there is no use in asking.
@@ -735,7 +738,6 @@ impl Agent {
                 Some(Err(failure)) => failure,
                 None => return Ok(Err(End::Interrupted)),
             };
-            self.meta.cost += self.model.cost(&failure.spent);
             if failure.rejects_thinking() && !stripped {
                 stripped = true;
                 self.transcript.strip_thinking(0);
@@ -759,12 +761,12 @@ impl Agent {
                 }
             }
             let (tried, most) = match failure.status {
+                _ if failure.begun => (&mut lost, LOST),
                 0 => (&mut unreached, REACHES),
-                _ if failure.spent != Usage::default() => (&mut lost, LOST),
                 _ => (&mut failed, ATTEMPTS),
             };
             *tried += 1;
-            if !failure.retry || *tried == most || failure.context_full() {
+            if !failure.retry || *tried == most || failure.context_full() || long_wait(&failure).is_some() {
                 return Ok(Err(explain(&failure)));
             }
             let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (*tried - 1).min(5)));
@@ -788,17 +790,25 @@ impl Agent {
     fn affordable(&self) -> u64 {
         let price = self.model.cost(&Usage { output: 1, ..Usage::default() });
         let Some(budget) = self.settings.budget.filter(|_| price > 0.0) else { return u64::MAX };
-        let context = self.meta.told.context;
-        let context = if context > 0 { context } else { self.transcript.tokens() as u64 };
-        let (read, write) = self.model.cache_cost(context);
-        let sending = if self.edited || self.cache_gone() { write } else { read };
+        let sending = self.model.cost(&self.sending());
         ((budget - self.meta.cost - sending) / price) as u64 // nothing when it is less than that
     }
 
-    /// Sends the context once. `None` when the person stopped it; what they could read until then is kept.
+    /// The context as it was counted last, and whether the next request finds it in the cache.
+    fn sending(&self) -> Usage {
+        match self.meta.told.context {
+            0 => Usage { cache_write: self.transcript.tokens() as u64, ..Usage::default() },
+            context if self.edited || self.cache_gone() => Usage { cache_write: context, ..Usage::default() },
+            context => Usage { cache_read: context, ..Usage::default() },
+        }
+    }
+
+    /// Sends the context once. `None` when the person stopped it; what they could read until then is kept. A reply that did
+    /// not come to its end is paid for here.
     async fn send(&mut self) -> Option<Result<Reply, Failure>> {
         let (sent, read_at, started) = (self.transcript.items().len(), SystemTime::now(), Instant::now());
         let (mut heard, mut thought_for) = (String::new(), Duration::ZERO);
+        let (spent, sending) = (Cell::new(None), self.sending());
         // Where nobody watches, the record is all that shows later why the model did something.
         let thoughts = self.alone;
         let mut on = |delta: Delta| {
@@ -823,6 +833,7 @@ impl Agent {
             ends: &self.ends,
             session: self.session.name(),
             thoughts,
+            spent: &spent,
         };
         let reply = async {
             let provider = self.accounts.provider(&self.model);
@@ -833,6 +844,9 @@ impl Agent {
             outcome = reply => Some(outcome),
             _ = self.cancel.cancelled() => None,
         };
+        if !matches!(outcome, Some(Ok(_))) {
+            self.meta.cost += self.model.cost_so_far(spent.get(), sending);
+        }
         match &outcome {
             Some(Ok(reply)) => {
                 let tokens = reply.usage.cache_read + reply.usage.cache_write;
@@ -884,7 +898,15 @@ fn explain(failure: &Failure) -> End {
         return End::context_full();
     }
     let status = if failure.status > 200 { format!("HTTP {}: ", failure.status) } else { String::new() };
-    End::Stopped { why: status + &failure.text, remedy: failure.remedy() }
+    let wait = long_wait(failure).map(|wait| format!("\n{wait}")).unwrap_or_default();
+    End::Stopped { why: status + &failure.text + &wait, remedy: failure.remedy() }
+}
+
+/// When the work can go on, if the service asks for a longer wait than makes sense here.
+fn long_wait(failure: &Failure) -> Option<String> {
+    let minutes = failure.retry_after.filter(|wait| *wait > LONGEST_WAIT)?.as_secs().div_ceil(60);
+    let time = if minutes < 120 { format!("{minutes} minutes") } else { format!("{} hours", minutes.div_ceil(60)) };
+    Some(format!("It can go on in {time}, says the service."))
 }
 
 /// What the harness says where the person would, such as that a command is over. `None` when it is the person's.

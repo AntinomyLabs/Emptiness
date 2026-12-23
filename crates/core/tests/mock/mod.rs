@@ -19,6 +19,8 @@ pub enum Answer {
     /// Content blocks, after a context of so many tokens.
     Counted(Vec<Value>, u64),
     Error(u16, &'static str),
+    /// Too many requests, and the seconds to wait.
+    Later(u64),
     /// Drops the connection without an answer.
     Away,
     /// Starts to stream these words and drops the connection.
@@ -210,6 +212,10 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
                 body.len()
             );
         }
+        Answer::Later(seconds) => {
+            let head = format!("HTTP/1.1 429 X\r\nretry-after: {seconds}\r\ncontent-length: 2");
+            return write!(s, "{head}\r\nconnection: close\r\n\r\n{{}}");
+        }
         Answer::Reply(blocks, pause) => {
             let end = whole(&blocks);
             (blocks, pause, end)
@@ -247,8 +253,9 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
 /// are fields of the response.
 fn respond(mut s: TcpStream, answer: Answer) -> std::io::Result<()> {
     let (blocks, end) = match answer {
-        Answer::Reply(blocks, _) | Answer::Counted(blocks, _) => (blocks, json!({"status": "completed"})),
-        Answer::Ends(blocks, end) => (blocks, end),
+        Answer::Reply(blocks, _) | Answer::Counted(blocks, _) => (blocks, Some(json!({"status": "completed"}))),
+        Answer::Ends(blocks, end) => (blocks, Some(end)),
+        Answer::Cut(text) => (vec![think(text)], None),
         Answer::Error(status, body) => {
             let head =
                 format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}", body.len());
@@ -288,7 +295,7 @@ fn respond(mut s: TcpStream, answer: Answer) -> std::io::Result<()> {
         }
         event(&mut s, at(json!({"type": "response.output_item.done", "item": item})))?;
     }
-    let mut response = end;
+    let Some(mut response) = end else { return Ok(()) };
     let details = json!({"cached_tokens": 90, "cache_write_tokens": 7});
     response["usage"] = json!({"input_tokens": 100, "input_tokens_details": details, "output_tokens": 50});
     let kind = format!("response.{}", response["status"].as_str().unwrap());

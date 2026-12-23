@@ -75,6 +75,7 @@ impl Agent {
             ends: &cache_entry.ends,
             session: self.session.name(),
             thoughts: self.alone,
+            spent: &Default::default(),
         };
         let provider = self.accounts.provider(&self.model);
         let outcome = match self.accounts.auth(&*provider).await {

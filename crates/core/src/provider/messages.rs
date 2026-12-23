@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use super::{Call, Delta, Failure, Reply, Stop, Thinking, Usage};
+use super::{Call, Delta, Failure, Reply, Request, Stop, Thinking, Usage, plain};
 use crate::auth::{Auth, Key};
 use crate::bash;
 use crate::picture::{self, Picture};
@@ -55,22 +55,22 @@ impl Connection {
     pub async fn send(
         &self,
         call: anthropic::Call<Value>,
-        thinking: Thinking,
+        request: &Request<'_>,
         on: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
-        self.send_as(call, thinking, as_it_is, on).await
+        self.send_as(call, request, as_it_is, on).await
     }
 
     /// The same, for a service whose reply comes in a format of its own.
     pub async fn send_as(
         &self,
         call: anthropic::Call<Value>,
-        thinking: Thinking,
+        request: &Request<'_>,
         translate: Translate,
         on: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
         match call.raw().await {
-            Ok(reply) => read(reply.into_events(), thinking, translate, on).await,
+            Ok(reply) => read(reply.into_events(), request, translate, on).await,
             Err(e) => {
                 let failure = Failure::from(e);
                 if failure.status == 401 {
@@ -131,12 +131,12 @@ impl From<CallError> for Failure {
         match &e {
             CallError::Api(api) => Self {
                 status: api.status().as_u16(),
-                text: api.message().map_or_else(|| api.to_string(), str::to_string),
                 retry: api.is_retryable() && !used_up(&parse_text(api.raw_body())["error"]),
                 retry_after: api.retry_after(),
-                spent: Usage::default(),
-                signed_out: false,
+                ..Self::fatal(api.message().map_or_else(|| api.to_string(), str::to_string))
             },
+            // It was reached, and may be at work.
+            CallError::Timeout(late) if !late.is_connect() => Self { begun: true, ..Self::unreached(e.to_string()) },
             CallError::Timeout(_) | CallError::Connection(_) => Self::unreached(e.to_string()),
             CallError::Request(RequestError::MissingCredentials { .. }) => {
                 Self::signed_out("the sign-in is no longer there")
@@ -151,16 +151,20 @@ impl From<StreamError> for Failure {
         match &e {
             StreamError::Event(event) => Self {
                 status: if event.is_client_error() { 400 } else { 200 },
-                text: event.message().map_or_else(|| event.to_string(), str::to_string),
                 retry: event.is_retryable(),
                 retry_after: event.retry_after(),
-                spent: Usage::default(),
-                signed_out: false,
+                ..Self::fatal(event.message().map_or_else(|| event.to_string(), str::to_string))
             },
-            StreamError::Timeout(_) | StreamError::Connection(_) | StreamError::Decode(_) => Self::lost(e.to_string()),
+            StreamError::Timeout(_) => Self { begun: true, ..Self::lost(e.to_string()) },
+            StreamError::Connection(_) | StreamError::Decode(_) => Self::lost(e.to_string()),
             _ => Self::fatal(e.to_string()),
         }
     }
+}
+
+/// The address of a server, to which the path is added: it is often given with the beginning of that.
+pub fn address(url: &str) -> &str {
+    url.trim().trim_end_matches('/').trim_end_matches("/v1")
 }
 
 pub fn parse(item: &RawValue) -> Value {
@@ -302,20 +306,21 @@ const SILENCE: Duration = Duration::from_secs(20 * 60);
 
 async fn read(
     events: ServerSentEvents,
-    thinking: Thinking,
+    request: &Request<'_>,
     translate: Translate,
     on: &mut dyn FnMut(Delta),
 ) -> Result<Reply, Failure> {
-    let mut reply = Assembly::new(thinking);
-    match follow(events, &mut reply, translate, on).await {
+    let mut reply = Assembly::new(request.model.thinking);
+    match follow(events, &mut reply, request, translate, on).await {
         Ok(()) => Ok(reply.finish()),
-        Err(failure) => Err(Failure { spent: reply.spent(), ..failure }),
+        Err(failure) => Err(Failure { begun: failure.begun || reply.spent().is_some(), ..failure }),
     }
 }
 
 async fn follow(
     mut events: ServerSentEvents,
     reply: &mut Assembly,
+    request: &Request<'_>,
     translate: Translate,
     on: &mut dyn FnMut(Delta),
 ) -> Result<(), Failure> {
@@ -328,12 +333,15 @@ async fn follow(
         // Something between that only keeps the connection open, which it could do forever.
         if v.is_null() || event.event() == "ping" || v["type"] == "ping" || v["type"] == "keepalive" {
             if heard.elapsed() > SILENCE {
-                return Err(Failure::lost("nothing of the reply has come for a long time"));
+                let why = "nothing of the reply has come for a long time";
+                return Err(Failure { begun: true, ..Failure::lost(why) });
             }
             continue;
         }
         heard = Instant::now();
-        translate(&v, &mut |v| reply.event(v, on))?;
+        let outcome = translate(&v, &mut |v| reply.event(v, on));
+        request.spent.set(reply.spent());
+        outcome?;
         if reply.finished {
             return Ok(());
         }
@@ -377,13 +385,19 @@ impl Assembly {
         }
     }
 
-    /// What a reply has cost that ends here. The server counts what was written only at the end, so until then it is
-    /// three characters a token of what came; thoughts that stay hidden are not among them.
-    fn spent(&self) -> Usage {
+    /// What a reply has cost that ends here, if the model has begun with it. The server counts what was written only at
+    /// the end, so until then it is three characters a token of what came; thoughts that stay hidden are not among them.
+    fn spent(&self) -> Option<Usage> {
+        if self.blocks.is_empty() && self.usage.sent() == 0 {
+            return None;
+        }
+        if self.finished {
+            return Some(self.usage);
+        }
         let said =
             |block: &Value| ["text", "thinking"].iter().filter_map(|key| block[key].as_str()).map(str::len).sum();
         let written: usize = self.blocks.iter().map(said).chain(self.parts.iter().map(|p| p.input.len())).sum();
-        Usage { output: self.usage.output.max(written as u64 / 3), ..self.usage }
+        Some(Usage { output: self.usage.output.max(written as u64 / 3), ..self.usage })
     }
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(Delta)) {
@@ -453,10 +467,14 @@ impl Assembly {
             }
             "message_delta" => {
                 count(&mut self.usage, &v["usage"]);
-                self.stop = v["delta"]["stop_reason"].as_str().unwrap_or_default().to_string();
-                self.refusal = v["delta"]["stop_details"]["category"].as_str().unwrap_or("unspecified").to_string();
-                let routing = &v["provider_metadata"]["gateway"]["routing"];
-                self.served_by = routing["finalProvider"].as_str().unwrap_or_default().to_string();
+                // There can be several, and not each of them says everything.
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.stop = reason.to_string();
+                    self.refusal = plain(v["delta"]["stop_details"]["category"].as_str().unwrap_or("unspecified"));
+                }
+                if let Some(name) = v["provider_metadata"]["gateway"]["routing"]["finalProvider"].as_str() {
+                    self.served_by = name.to_string();
+                }
             }
             "message_stop" => self.finished = true,
             _ => {}
@@ -599,6 +617,31 @@ mod tests {
         let (reply, _) = assemble(Thinking::Plain, &[begin.clone(), end]);
         assert_eq!((&*reply.id, &*reply.model, &*reply.served_by), ("gen_1", "m-1", "answered"));
         assert_eq!(assemble(Thinking::Plain, &[begin]).0.served_by, "");
+    }
+
+    #[test]
+    fn why_a_reply_ended_is_not_forgotten_when_only_counters_follow() {
+        let end = |delta: Value| json!({"type": "message_delta", "delta": delta, "usage": {"output_tokens": 5}});
+        let refusal = json!({"stop_reason": "refusal", "stop_details": {"category": "cyber"}});
+        let half = start(json!({"type": "text", "text": "Half"}));
+        let (reply, _) = assemble(Thinking::Plain, &[half, end(refusal), end(json!({}))]);
+        assert_eq!((reply.stop, reply.message.is_none()), (Stop::Refusal("cyber".into()), true));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_was_taken_and_not_answered_is_not_one_that_got_nowhere() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failure = async |address| {
+            let client = ClientBuilder::new().base_url(format!("http://{address}")).api_key("k").max_retries(0);
+            let call = client.build().unwrap().get::<Value>("/").timeout(Duration::from_millis(200));
+            Failure::from(call.await.unwrap_err())
+        };
+        let address = silent.local_addr().unwrap();
+        let late = failure(address).await;
+        drop(silent);
+        let refused = failure(address).await;
+        assert_eq!([late.begun, refused.begun], [true, false]);
+        assert!(late.retry && refused.retry);
     }
 
     #[test]

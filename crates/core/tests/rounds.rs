@@ -524,11 +524,13 @@ async fn a_summary_may_be_stopped() {
         while !requests.lock().unwrap().iter().any(|v| v["messages"].to_string().contains("that you write now")) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await; // until the first words are there
         cancel.cancel();
     };
     let (end, ()) = tokio::join!(r.agent.turn("a wish"), stop);
     assert_eq!(end.unwrap(), End::Interrupted);
     assert!(edits(&mut r).iter().all(|e| e.tokens_before < 9_000), "the context stays as it is");
+    assert!(r.agent.meter().cost > cost_of_rounds(&r.agent) + 1e-9, "what came of it is paid for");
 }
 
 #[tokio::test]
@@ -698,6 +700,20 @@ async fn replies_that_break_off_are_paid_for_and_not_asked_for_forever() {
     (r.agent.settings.retry_after, r.agent.settings.budget) = (Duration::from_millis(1), Some(0.0201 + cost / 5.0));
     let end = r.agent.turn("go").await.unwrap();
     assert!(matches!(&end, End::Stopped { why, .. } if why.contains("budget")), "{end:?}");
+
+    // OpenAI says only at the end what was sent, and an error before the first word costs nothing.
+    for (name, model, script, tried) in [
+        ("cut-off-early", "gpt", Box::new(|_, _: &Value| Answer::Cut("")) as Script, 5),
+        ("not-begun", "deepseek", Box::new(|_, _: &Value| Answer::GivesUp("Too busy.")) as Script, 12),
+    ] {
+        let mut r = rig(name, script);
+        (r.agent.model, r.agent.settings.retry_after) = (Model::find(model).unwrap(), Duration::from_millis(1));
+        r.agent.turn("go").await.unwrap();
+        assert_eq!(r.mock.requests.lock().unwrap().len(), tried, "{name}");
+        let sent = r.agent.model.cache_cost(r.agent.transcript().tokens() as u64).1;
+        let wanted = if tried == 5 { 5.0 * sent } else { 0.0 };
+        assert!((r.agent.meter().cost - wanted).abs() < sent / 2.0, "{name}: {}", r.agent.meter().cost);
+    }
 }
 
 /// A command cannot read the sign-ins. This program can, and must not write them where a command can.
@@ -871,9 +887,13 @@ async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
 
 #[tokio::test]
 async fn an_error_that_cannot_pass_ends_the_turn_and_says_why() {
-    let mut r = rig("error", Box::new(|_, _| Answer::Error(400, "Your credit balance is too low")));
+    let mut r = rig("error", Box::new(|_, _| Answer::Error(400, "Your credit \u{1b}\u{7}balance is too low")));
     let End::Stopped { why, .. } = r.agent.turn("hi").await.unwrap() else { panic!() };
-    assert_eq!(why, "HTTP 400: Your credit balance is too low");
+    assert_eq!(why, "HTTP 400: Your credit balance is too low", "without what controls a terminal");
+
+    let mut r = rig("later", Box::new(|_, _| Answer::Later(86_400)));
+    let End::Stopped { why, .. } = r.agent.turn("hi").await.unwrap() else { panic!() };
+    assert!(why.starts_with("HTTP 429") && why.ends_with("It can go on in 24 hours, says the service."), "{why}");
 }
 
 #[tokio::test]
@@ -886,6 +906,7 @@ async fn interrupting_a_reply_keeps_what_was_read() {
         cancel.cancel();
     });
     assert_eq!(r.agent.turn("question").await.unwrap(), End::Interrupted);
+    assert!(r.agent.session.load().cost > 0.0, "it is paid for as far as it came");
     r.agent.turn("go on").await.unwrap();
     let m = r.sent(1)["messages"].clone();
     assert_eq!(m[1]["content"][0]["text"], "The answer is");
@@ -2276,14 +2297,31 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
     let text = |v: &Value| v["messages"][0]["content"][0]["text"].clone();
     assert_eq!(text(&first), text(&aside), "it is asked with everything that was said");
     assert!(!r.agent.transcript().items().iter().any(|m| m.get().contains("which file")));
-    let rounds = r
-        .agent
-        .history()
-        .iter()
-        .filter_map(|h| if let Record::Round { cost, .. } = h { Some(*cost) } else { None })
-        .sum::<f64>();
-    let aside = r.agent.meter().cost - rounds;
+    let aside = r.agent.meter().cost - cost_of_rounds(&r.agent);
     assert!(answer.cost > 0.0 && aside > answer.cost && aside < answer.cost * 3.0, "but it is paid for");
+}
+
+fn cost_of_rounds(agent: &Agent) -> f64 {
+    let cost = |h: &Record| if let Record::Round { cost, .. } = h { *cost } else { 0.0 };
+    agent.history().iter().map(cost).sum()
+}
+
+#[tokio::test]
+async fn a_question_on_the_side_is_paid_for_without_an_answer_too() {
+    let script = |n, _: &Value| match n {
+        0 => now(vec![say("Done.")]),
+        1 => Answer::Cut("It stands at"),
+        _ => Answer::Hang("It stands at"),
+    };
+    let mut r = rig("aside-lost", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let before = r.agent.meter().cost;
+    let answer = r.agent.on_the_side().ask("where do things stand?".into()).await;
+    let after = r.agent.meter().cost;
+    assert!(answer.text.is_err() && answer.cost > 0.0 && (after - before - answer.cost).abs() < 1e-9);
+    let ask = r.agent.on_the_side().ask("and now?".into());
+    assert!(tokio::time::timeout(Duration::from_millis(400), ask).await.is_err());
+    assert!(r.agent.meter().cost > after, "nor when nobody waits for it any more");
 }
 
 #[tokio::test]

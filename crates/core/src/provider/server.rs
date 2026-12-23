@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::deepseek::{self, DEEPSEEK};
 use super::list::forever;
-use super::messages::Connection;
+use super::messages::{Connection, address};
 use super::{BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, ask_for_key};
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
@@ -59,8 +59,7 @@ fn read(set: impl Fn(&str) -> Option<String>) -> Result<Option<Named>, String> {
         return Err("EMPTINESS_SERVER_MAX_TOKENS has to be less than EMPTINESS_SERVER_WINDOW".into());
     }
     let max_tokens = u32::try_from(longest).map_err(|_| "EMPTINESS_SERVER_MAX_TOKENS is too large")?;
-    // The path is added to the address, which is often given with the beginning of it.
-    let url = url.trim_end_matches('/').trim_end_matches("/v1").to_string();
+    let url = address(&url).to_string();
     Ok(Some(Named { url, model: Model { id: forever(&model), window, max_tokens, ..UNKNOWN } }))
 }
 
@@ -97,6 +96,11 @@ impl Provider for Server {
         Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
     }
 
+    /// It is always the environment that names it.
+    fn elsewhere(&self) -> bool {
+        true
+    }
+
     /// There is only the one that was named.
     fn list<'a>(&'a self, _auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
         Box::pin(async { Ok(Vec::new()) })
@@ -123,7 +127,7 @@ impl Provider for Server {
                 call = call.header("x-api-key", key.reveal());
                 call = call.header("authorization", format!("Bearer {}", key.reveal()));
             }
-            self.connection.send(call, request.model.thinking, on).await
+            self.connection.send(call, &request, on).await
         })
     }
 }

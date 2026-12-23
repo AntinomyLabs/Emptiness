@@ -1,9 +1,10 @@
 //! The last step before the window is full, or when the person wants it: the model writes down what it needs to go on, and
 //! that takes the place of everything before the last rounds, except what the person said.
 
+use std::cell::Cell;
 use std::io;
 
-use super::{Agent, By, End, Event, HARNESS, grouped};
+use super::{Agent, By, End, Event, HARNESS, grouped, long_wait};
 use crate::journal::Record;
 use crate::provider::Reply;
 use crate::transcript::from_person;
@@ -103,16 +104,18 @@ impl Agent {
             self.emit(Event::Summarizing);
             let aside = self.on_the_side();
             let (ask, mut nobody_hears) = (vec![from_person(&ask, self.transcript.path())], |_| {});
+            let spent = Cell::new(None);
             let failure = tokio::select! {
-                reply = aside.request(ask, &mut nobody_hears) => match reply {
+                reply = aside.request(ask, &spent, &mut nobody_hears) => match reply {
                     Ok(reply) => return Ok(reply),
-                    Err(failure) => failure,
+                    Err(failure) => Some(failure),
                 },
-                _ = self.cancel.cancelled() => return Err("it was stopped".into()),
+                _ = self.cancel.cancelled() => None,
             };
-            self.meta.cost += self.model.cost(&failure.spent);
+            self.meta.cost += aside.cost(&spent);
+            let Some(failure) = failure else { return Err("it was stopped".into()) };
             tried += 1;
-            if !failure.retry || tried == TRIES {
+            if !failure.retry || tried == TRIES || long_wait(&failure).is_some() {
                 return Err(failure.text);
             }
             let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (tried - 1)));

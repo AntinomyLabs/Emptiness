@@ -1,12 +1,13 @@
 //! A question on the side, and others after it: they are asked with everything the model has before it, and leave nothing
 //! there.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::Agent;
 use crate::auth::Accounts;
-use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request};
+use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Usage};
 use crate::session::name_of;
 use crate::transcript::{Raw, from_person, handed_over, read, said};
 
@@ -25,6 +26,8 @@ pub struct Aside {
     transcript: PathBuf,
     /// How many messages at its beginning may be another provider's, with what only that one can read.
     foreign: usize,
+    /// What a question sends, for a service that does not say it at once.
+    sending: Usage,
     /// What such questions cost, until the agent adds it to the rest.
     pub(super) spent: Arc<Mutex<f64>>,
 }
@@ -53,8 +56,21 @@ impl Agent {
             ends: self.ends.clone(),
             transcript: self.transcript.path().to_path_buf(),
             foreign: if anew { self.transcript.items().len() } else { 0 },
+            sending: self.sending(),
             spent: self.spent_aside.clone(),
         }
+    }
+}
+
+/// Notes what a question has cost, also when nobody waits for the answer any more.
+struct Bill<'a> {
+    aside: &'a Aside,
+    spent: Cell<Option<Usage>>,
+}
+
+impl Drop for Bill<'_> {
+    fn drop(&mut self) {
+        *self.aside.spent.lock().unwrap() += self.aside.cost(&self.spent);
     }
 }
 
@@ -74,20 +90,26 @@ impl Aside {
                 on(&piece);
             }
         };
-        let (text, remedy, cost) = match self.request(talk, &mut hear).await {
-            Ok(reply) => {
-                let empty = reply.text.trim().is_empty();
-                let text = if empty { Err("There was no answer in words.".into()) } else { Ok(reply.text) };
-                (text, None, self.model.cost(&reply.usage))
-            }
-            Err(failure) => (Err(failure.text.clone()), failure.remedy(), 0.0),
+        let bill = Bill { aside: &self, spent: Cell::new(None) };
+        let (text, remedy) = match self.request(talk, &bill.spent, &mut hear).await {
+            Ok(reply) if reply.text.trim().is_empty() => (Err("There was no answer in words.".into()), None),
+            Ok(reply) => (Ok(reply.text), None),
+            Err(failure) => (Err(failure.text.clone()), failure.remedy()),
         };
-        *self.spent.lock().unwrap() += cost;
-        Answer { question, text, remedy, cost }
+        Answer { question, text, remedy, cost: self.cost(&bill.spent) }
+    }
+
+    pub(super) fn cost(&self, spent: &Cell<Option<Usage>>) -> f64 {
+        self.model.cost_so_far(spent.get(), self.sending)
     }
 
     /// Sends the context and `talk` after it.
-    pub(super) async fn request(&self, talk: Vec<Raw>, on: &mut dyn FnMut(Delta)) -> Result<Reply, Failure> {
+    pub(super) async fn request(
+        &self,
+        talk: Vec<Raw>,
+        spent: &Cell<Option<Usage>>,
+        on: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Failure> {
         // The file is what was sent last, so the cache has nearly all of it.
         let mut items = read(&self.transcript);
         let own = items.split_off(self.foreign.min(items.len()));
@@ -96,7 +118,7 @@ impl Aside {
         items.extend(talk);
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
-        let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false };
+        let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false, spent };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
         provider.send(&auth, request, on).await
