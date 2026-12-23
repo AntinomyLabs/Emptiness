@@ -273,7 +273,7 @@ impl<W: Write> App<W> {
         self.begin_message();
         let mut work = Work::new(self.agent.meter.cost);
         work.quiet = true;
-        (self.work, self.rests) = (Some(work), None);
+        self.work = Some(work); // the model rests still
     }
 
     /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.

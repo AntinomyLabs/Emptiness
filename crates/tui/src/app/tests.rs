@@ -785,7 +785,14 @@ fn a_recap_comes_once_when_nobody_is_there() {
     assert!(r.app.recap_due().is_none(), "they are writing");
     r.app.input.clear();
     ago(&mut r, 241);
-    assert!(is_due(&r));
+    for event in [Terminal::FocusLost, Terminal::FocusGained, Terminal::FocusLost, Terminal::Resize(60, 40)] {
+        r.app.handle_terminal(event).unwrap();
+    }
+    assert!(is_due(&r), "they have only looked");
+    r.app.begin_command("ls");
+    r.app.end_turn(End::Done);
+    assert!(r.app.recap_due().is_some(), "a command of their own changes nothing");
+    ago(&mut r, 241);
     // Nothing is in the cache any more, whatever a clock says that stood still while the computer slept.
     r.app.agent.cached_until = Some(SystemTime::now() - Duration::from_secs(600));
     assert!(r.app.recap_due().is_none());

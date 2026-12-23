@@ -39,7 +39,11 @@ pub const KEYS: [(&str, &str); 17] = [
 
 impl<W: Write> App<W> {
     pub fn handle_terminal(&mut self, event: Terminal) -> io::Result<Option<Action>> {
-        (self.dirty, self.last_input) = (true, Instant::now());
+        self.dirty = true;
+        // Whoever only looks in between two other windows is still away.
+        if !matches!(event, Terminal::FocusGained | Terminal::FocusLost | Terminal::Resize(..)) {
+            self.last_input = Instant::now();
+        }
         match event {
             Terminal::FocusGained => self.focused = true,
             Terminal::FocusLost => self.focused = false,
