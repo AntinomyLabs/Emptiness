@@ -5,27 +5,40 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::bash;
 
-use super::entry::{Unfolded, command_head};
+use super::entry::{OUTPUT_ROWS, command_head, gist};
 use crate::format::{indent, indented, seconds};
-use crate::highlight;
-use crate::line::{Ink, Line};
+use crate::line::{Click, Ink, Line};
+use crate::tail::Tail;
+use crate::{highlight, motion};
 
-/// How many rows are shown of the output of a command, of one that is being written, and of a thought.
-const OUTPUT_ROWS: usize = 3;
+/// How many rows are shown of a command that is being written, and of a thought.
 const WRITING_ROWS: usize = 8;
 const THOUGHT_ROWS: usize = 12;
 /// No more of a thought than this is laid out to show its end, in bytes.
 const THOUGHT_TAIL: usize = 4000;
+/// How often the output of a command is looked at.
+const LOOK: Duration = Duration::from_millis(200);
 
 pub(super) struct Work {
-    label: &'static str,
-    since: Instant,
+    /// `None` while it only thinks.
+    label: Option<&'static str>,
+    pub(super) since: Instant,
     /// When the request was sent whose thoughts these are.
     asked: Instant,
     thought: String,
+    /// The person opened or closed the thought under way, and with it those that follow in this turn. When it is over it
+    /// is folded like the others.
+    pub(super) open: Option<bool>,
+    /// Another word for thinking each time.
+    seed: usize,
     /// The command as far as it is written: its input, as JSON.
     pub(super) writing: String,
     pub(super) running: Option<Running>,
+    /// How many commands have run, and what the session had cost before.
+    pub(super) commands: usize,
+    pub(super) cost: f64,
+    /// Nothing is said about how long it took: the person ran a command themself.
+    pub(super) quiet: bool,
 }
 
 pub(super) struct Running {
@@ -33,22 +46,41 @@ pub(super) struct Running {
     pub(super) description: String,
     pub(super) output: PathBuf,
     pub(super) since: Instant,
+    /// The end of what it has printed, and when that was looked at.
+    seen: Option<(Instant, Tail)>,
+}
+
+impl Running {
+    pub(super) fn new(command: String, description: String, output: PathBuf) -> Self {
+        Self { command, description, output, since: Instant::now(), seen: None }
+    }
 }
 
 impl Work {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(cost: f64) -> Self {
         let now = Instant::now();
-        let (thought, writing) = (String::new(), String::new());
-        Self { label: "THINKING", since: now, asked: now, thought, writing, running: None }
+        Self {
+            label: None,
+            since: now,
+            asked: now,
+            thought: String::new(),
+            open: None,
+            seed: motion::seed(),
+            writing: String::new(),
+            running: None,
+            commands: 0,
+            cost,
+            quiet: false,
+        }
     }
 
     pub(super) fn set_label(&mut self, label: &'static str) {
-        self.label = label;
+        self.label = Some(label);
     }
 
     /// A new request. What is left of the last one belongs to a reply that failed.
-    pub(super) fn start_over(&mut self, label: &'static str) {
-        (self.label, self.asked) = (label, Instant::now());
+    pub(super) fn start_over(&mut self, label: Option<&'static str>) {
+        (self.label, self.asked, self.seed) = (label, Instant::now(), motion::seed());
         self.thought.clear();
         self.writing.clear();
     }
@@ -63,36 +95,61 @@ impl Work {
         (!thought.trim().is_empty()).then(|| (thought, self.asked.elapsed()))
     }
 
-    pub(super) fn lines(&self, unfolded: Unfolded, width: usize) -> Vec<Line> {
+    /// Looks at what the command has printed, if it is time to.
+    pub(super) fn look(&mut self) {
+        if let Some(run) = &mut self.running
+            && run.seen.as_ref().is_none_or(|seen| seen.0.elapsed() >= LOOK)
+        {
+            run.seen = Some((Instant::now(), Tail::of(&run.output, OUTPUT_ROWS)));
+        }
+    }
+
+    /// Its rows. `open` shows thoughts, and `moves` lets the circle turn.
+    pub(super) fn lines(&self, open: bool, moves: bool, width: usize) -> Vec<Line> {
         let stop = |since: Instant| Line::of(seconds(since.elapsed()), Ink::Mute).with("   (ESC) STOP", Ink::Dim);
+        // In step, whatever is under way.
+        let time = self.since.elapsed();
         if let Some(run) = &self.running {
-            let mut lines = command_head(&run.command, &run.description, stop(run.since), width);
-            let output = bash::last_lines(&run.output, OUTPUT_ROWS);
-            lines.extend(output.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
+            let mark = if moves { motion::circle(time).with(" ", Ink::Full) } else { Line::of("↳ ", Ink::Ochre) };
+            let mut lines = command_head(&run.command, &run.description, mark, stop(run.since), width);
+            let printed = run.seen.iter().flat_map(|seen| &seen.1.lines);
+            lines.extend(printed.map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
             return lines;
         }
-        // Full and empty in turn.
-        let square = if self.since.elapsed().as_secs().is_multiple_of(2) { "■" } else { "□" };
-        let mut head = Line::of(format!("{square} {}", self.label), Ink::Full);
-        let mut lines = Vec::new();
+        let word = self.label.unwrap_or_else(|| motion::word(self.seed, self.asked.elapsed()));
+        let head = if moves {
+            let mut head = motion::circle(time).with(" ", Ink::Full);
+            head.append(motion::lit(word, time));
+            head
+        } else {
+            // Full and empty in turn.
+            let square = if time.as_secs().is_multiple_of(2) { "■ " } else { "□ " };
+            Line::of(square, Ink::Ochre).with(word, Ink::Full)
+        };
+        let mut lines = vec![head.and_right(stop(self.since), width)];
         if !self.writing.is_empty() {
             let code = highlight::command(&bash::unfinished(&self.writing), Ink::Mute);
-            let end = code.into_iter().rev().take(WRITING_ROWS).map(|line| {
+            let first = code.len().saturating_sub(WRITING_ROWS);
+            lines.extend(code.into_iter().skip(first).map(|line| {
                 let mut whole = indent();
                 whole.append(line);
                 whole.cut(width)
-            });
-            lines.extend(end);
-            lines.reverse();
-        } else if !self.thought.is_empty() && unfolded.thoughts {
-            let start = self.thought.floor_char_boundary(self.thought.len().saturating_sub(THOUGHT_TAIL));
-            let text = self.thought[start..].lines().filter(|l| !l.trim().is_empty());
-            lines.extend(text.flat_map(|l| indented(l, Ink::Dim, width)));
-            lines.drain(..lines.len().saturating_sub(THOUGHT_ROWS));
-        } else if !self.thought.is_empty() {
-            head = head.with("   (CTRL+T) SHOW", Ink::Dim);
+            }));
+        } else if !self.thought.trim().is_empty() {
+            if self.open.unwrap_or(open) {
+                let start = self.thought.floor_char_boundary(self.thought.len().saturating_sub(THOUGHT_TAIL));
+                let text = self.thought[start..].lines().filter(|l| !l.trim().is_empty());
+                let text: Vec<Line> = text.flat_map(|l| indented(l, Ink::Mute, width)).collect();
+                let first = text.len().saturating_sub(THOUGHT_ROWS);
+                lines.extend(text.into_iter().skip(first));
+            } else if let Some(last) = self.thought.trim_end().rsplit('\n').next() {
+                // How its last line begins: that stands still while the rest is written.
+                let mut line = Line::of("  ", Ink::Full);
+                line.append(gist(last));
+                lines.push(line.cut(width));
+            }
+            lines.iter_mut().for_each(|line| line.click = Some(Click::Thinking));
         }
-        lines.insert(0, head.and_right(stop(self.since), width));
         lines
     }
 }

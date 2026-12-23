@@ -4,6 +4,7 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use unicode_width::UnicodeWidthChar;
 
+use crate::highlight::{self, Language};
 use crate::line::{Ink, Line, Picture, Style};
 
 const CODE: Ink = Ink::Shade(190);
@@ -139,7 +140,8 @@ struct Render {
     levels: Vec<Level>,
     lists: Vec<Option<u64>>,
     text: Line,
-    code: Option<String>,
+    /// A block of code, and the language it is in.
+    code: Option<(Language, String)>,
     table: Option<Table>,
     /// The target of the link being read, and where its text starts.
     link: Option<(String, usize)>,
@@ -171,6 +173,12 @@ pub fn render(source: &str, width: usize, ink: Ink, gap: bool) -> Vec<Line> {
 impl Render {
     fn style(&self) -> Style {
         *self.styles.last().unwrap()
+    }
+
+    /// The style of here in another colour. What is quiet as a whole stays without.
+    fn in_ink(&self, ink: Ink) -> Style {
+        let style = self.style();
+        if self.styles[0].ink == Ink::Full && style.ink != Ink::Mute { Style { ink, ..style } } else { style }
     }
 
     fn restyle(&mut self, change: impl FnOnce(&mut Style)) {
@@ -205,7 +213,7 @@ impl Render {
     }
 
     fn flush(&mut self) {
-        if !self.text.0.is_empty() {
+        if !self.text.spans.is_empty() {
             let text = std::mem::take(&mut self.text);
             let (first, rest) = self.prefixes();
             self.out.extend(text.wrap(self.width, &first, &rest));
@@ -218,12 +226,11 @@ impl Render {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
             Event::Text(t) => match &mut self.code {
-                Some(code) => code.push_str(&t),
+                Some((_, code)) => code.push_str(&t),
                 None => self.text.push(&t, self.style()),
             },
             Event::Code(t) => {
-                let style = Style { block: true, ..self.style() };
-                self.text.push(&t, style);
+                self.text.push(&t, self.in_ink(Ink::Jade));
             }
             Event::SoftBreak => {
                 // Chinese and Japanese do not put a space where a line of the source ends.
@@ -256,19 +263,21 @@ impl Render {
             Tag::Paragraph | Tag::HtmlBlock => self.open(),
             Tag::Heading { level, .. } => {
                 self.open();
-                self.restyle(|s| s.bold = true);
+                let ink = self.in_ink(Ink::Ochre).ink;
+                self.restyle(|s| (s.bold, s.ink) = (true, ink));
                 if level <= HeadingLevel::H2 {
                     self.text.push("■ ", self.style());
                 }
             }
             Tag::BlockQuote(_) => {
                 self.open();
-                self.levels.push(Level { marker: None, rest: Line::of("│ ", Ink::Dim) });
+                self.levels.push(Level { marker: None, rest: Line::of("│ ", Ink::Ochre) });
                 self.restyle(|s| s.ink = Ink::Mute);
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.open();
-                self.code = Some(String::new());
+                let name = if let CodeBlockKind::Fenced(name) = &kind { name } else { "" };
+                self.code = Some((Language::named(name), String::new()));
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
@@ -289,7 +298,7 @@ impl Render {
                     _ => "– ".to_string(),
                 };
                 let rest = Line::of(" ".repeat(marker.chars().count()), Ink::Full);
-                self.levels.push(Level { marker: Some(Line::of(marker, Ink::Mute)), rest });
+                self.levels.push(Level { marker: Some(Line::of(marker, self.in_ink(Ink::Azure).ink)), rest });
             }
             Tag::Table(align) => {
                 self.open();
@@ -299,14 +308,21 @@ impl Render {
                 if let Some(t) = &mut self.table {
                     t.rows.push(Vec::new());
                 }
-                self.restyle(|s| s.bold |= matches!(tag, Tag::TableHead));
+                let head = matches!(tag, Tag::TableHead);
+                let ink = if head { self.in_ink(Ink::Ochre).ink } else { self.style().ink };
+                self.restyle(|s| (s.bold, s.ink) = (s.bold || head, ink));
             }
             Tag::Emphasis => self.restyle(|s| s.italic = true),
-            Tag::Strong => self.restyle(|s| s.bold = true),
+            Tag::Strong => {
+                // In a heading the weight is there already.
+                let ink = if self.style().bold { self.style().ink } else { self.in_ink(Ink::Lotus).ink };
+                self.restyle(|s| (s.bold, s.ink) = (true, ink));
+            }
             Tag::Strikethrough => self.restyle(|s| s.strike = true),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                 self.link = Some((dest_url.to_string(), self.text.text().len()));
-                self.restyle(|s| s.underline = true);
+                let ink = self.in_ink(Ink::Azure).ink;
+                self.restyle(|s| (s.underline, s.ink) = (true, ink));
             }
             _ => {}
         }
@@ -326,12 +342,13 @@ impl Render {
                 self.gap = true;
             }
             TagEnd::CodeBlock => {
-                let code = self.code.take().unwrap_or_default();
+                let Some((language, code)) = self.code.take() else { return };
                 let (mut first, mut rest) = self.prefixes();
                 first.push("  ", Style::default());
                 rest.push("  ", Style::default());
                 for (i, line) in code.lines().enumerate() {
-                    self.out.extend(Line::of(line, CODE).wrap(self.width, if i == 0 { &first } else { &rest }, &rest));
+                    let line = highlight::code(line, language, CODE.into());
+                    self.out.extend(line.wrap(self.width, if i == 0 { &first } else { &rest }, &rest));
                 }
                 self.gap = true;
             }

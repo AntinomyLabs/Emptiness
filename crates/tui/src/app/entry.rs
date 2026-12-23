@@ -1,4 +1,4 @@
-//! What has been printed since the person's last message, kept so that it can be printed again folded or unfolded.
+//! What has been printed, kept so that it can be printed again folded or unfolded.
 
 use std::path::Path;
 use std::time::Duration;
@@ -6,13 +6,17 @@ use std::time::Duration;
 use emptiness_core::{Access, Finished, picture};
 
 use crate::diff::Diff;
-use crate::format::{indented, seconds, tenths, tilde};
+use crate::format::{indented, tenths, tilde};
 use crate::highlight;
-use crate::line::{Ink, Line, Picture, Style};
+use crate::line::{Click, Ink, Line, Picture, Style};
 use crate::settings;
+use crate::tail::Tail;
 
-/// How many rows of changes are shown under a command that is folded.
+/// How many rows are shown under a command that is folded: of what it printed, and of what it changed.
+pub(super) const OUTPUT_ROWS: usize = 5;
 const CHANGED_ROWS: usize = 12;
+/// The same for one that is open. The file of the output has everything.
+const OPEN_ROWS: usize = 500;
 /// The same for a message of the person, who knows what they pasted.
 const SAID_ROWS: usize = 20;
 
@@ -24,16 +28,13 @@ pub struct Unfolded {
 }
 
 impl Unfolded {
-    /// As the person left it.
+    /// Commands as the person left them. Thoughts are folded at first: they are long, and each can be opened by itself.
     pub fn saved() -> Self {
-        let shown = |name| settings::get(name).as_deref() == Some("shown");
-        Self { thoughts: shown("thoughts"), commands: shown("commands") }
+        Self { thoughts: false, commands: settings::get("commands").as_deref() == Some("shown") }
     }
 
     pub fn save(self) {
-        for (name, shown) in [("thoughts", self.thoughts), ("commands", self.commands)] {
-            settings::set(name, if shown { "shown" } else { "folded" });
-        }
+        settings::set("commands", if self.commands { "shown" } else { "folded" });
     }
 }
 
@@ -41,74 +42,135 @@ pub(super) enum Entry {
     /// The person said something new. What was printed before stays as it is from here on.
     Turn,
     Lines(Vec<Line>),
-    /// What the person said.
-    Said(String),
+    /// One of those below, which the app keeps under this number: it can be opened and closed by itself.
+    Kept(u32),
+    /// What the person said, and which of their messages it is.
+    Said(String, usize),
     /// Lines that are only seen when commands are shown whole.
     Details(Vec<Line>),
-    /// Seen only unfolded.
     Thought {
         text: String,
         took: Duration,
-        between_commands: bool,
+        /// Whether an empty line comes before it.
+        apart: bool,
     },
-    /// Stands for the thoughts before an answer while they are folded.
-    FoldedThoughts(Duration),
-    Command(Finished, Vec<Diff>),
+    Command(Box<Finished>, Vec<Diff>, Tail),
+    /// Lines, and more of them for when it is open.
+    More(Vec<Line>, Vec<Line>),
 }
 
 impl Entry {
-    pub(super) fn lines(&self, unfolded: Unfolded, width: usize) -> Vec<Line> {
+    /// Whether it can be opened and closed.
+    pub(super) fn folds(&self) -> bool {
+        match self {
+            Self::More(_, more) => !more.is_empty(),
+            _ => matches!(self, Self::Said(..) | Self::Thought { .. } | Self::Command(..)),
+        }
+    }
+
+    /// Whether it is open where nothing was clicked.
+    pub(super) fn is_open(&self, unfolded: Unfolded) -> bool {
+        if matches!(self, Self::Thought { .. }) { unfolded.thoughts } else { unfolded.commands }
+    }
+
+    /// Its rows. A click on some of them opens or closes the entry with this number.
+    pub(super) fn lines(&self, open: bool, number: u32, width: usize) -> Vec<Line> {
+        let click = Click::Entry(number);
         match self {
             Self::Lines(lines) => lines.clone(),
-            Self::Said(text) => {
-                let lines = picture::shown(text).lines().flat_map(|l| indented(l, Ink::Full, width)).collect();
-                let mut lines = if unfolded.commands { lines } else { shorten(lines, SAID_ROWS, width) };
-                lines.extend(picture::named_in(text).iter().flat_map(|path| image_lines(path, width)));
+            Self::Details(lines) if open => lines.clone(),
+            Self::Turn | Self::Kept(_) | Self::Details(_) => Vec::new(),
+            Self::Said(text, number) => said_lines(text, *number, open, click, width),
+            Self::Thought { text, took, apart } => {
+                let mut lines: Vec<Line> = apart.then(Line::new).into_iter().collect();
+                lines.extend(thought_lines(text, *took, open, click, width));
                 lines
             }
-            Self::Thought { text, took, between_commands } if unfolded.thoughts => {
-                let mut lines = vec![Line::new(), thought_head(*took)];
-                let text = text.trim().lines();
-                lines.extend(text.flat_map(|l| indented(l, Ink::Dim, width)));
-                lines.extend(between_commands.then(Line::new));
-                lines
+            Self::Command(done, diffs, tail) => command_lines(done, diffs, tail, open, click, width),
+            Self::More(lines, more) => {
+                let lines = lines.iter().map(|line| line.clone().on_click(click));
+                lines.chain(more.iter().filter(|_| open).cloned()).collect()
             }
-            Self::FoldedThoughts(took) if !unfolded.thoughts => {
-                vec![Line::new(), thought_head(*took).and_right(Line::of("(CTRL+T) SHOW", Ink::Dim), width)]
-            }
-            Self::Details(lines) if unfolded.commands => lines.clone(),
-            Self::Turn | Self::Details(_) | Self::Thought { .. } | Self::FoldedThoughts(_) => Vec::new(),
-            Self::Command(done, diffs) => command_lines(done, diffs, unfolded.commands, width),
         }
     }
 }
 
-/// The time is not known in a session that was taken up again.
-fn thought_head(took: Duration) -> Line {
-    let time = if took.as_secs() == 0 { String::new() } else { format!("  {}", seconds(took)) };
-    Line::of("○ THOUGHT", Ink::Mute).with(time, Ink::Dim)
+/// A message of the person, on a ground of its own: this is where someone looks for when scrolling back.
+fn said_lines(text: &str, number: usize, open: bool, click: Click, width: usize) -> Vec<Line> {
+    let mut lines = vec![Line::new().and_right(Line::of(format!("({number:02})"), Ink::Dim), width.saturating_sub(1))];
+    let text_lines =
+        picture::shown(text).lines().flat_map(|l| indented(l, Ink::Full, width.saturating_sub(1))).collect();
+    lines.extend(if open { text_lines } else { shorten(text_lines, SAID_ROWS, click, width) });
+    lines.push(Line::new());
+    let mut lines: Vec<Line> = lines.into_iter().map(|line| line.framed(Ink::Azure)).collect();
+    lines.extend(picture::named_in(text).iter().flat_map(|path| image_lines(path, width)));
+    lines
 }
 
-fn command_lines(done: &Finished, diffs: &[Diff], whole: bool, width: usize) -> Vec<Line> {
-    let mut right = Line::new();
-    if !done.result.is_empty() {
-        let style = if done.ok { Ink::Dim.into() } else { Style { bold: true, ..Style::default() } };
-        let took = tenths(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
-        right = Line::of(done.result.to_uppercase(), style).with(format!("  {took}"), Ink::Dim);
+/// The beginning of a thought in one row, or all of it.
+fn thought_lines(text: &str, took: Duration, open: bool, click: Click, width: usize) -> Vec<Line> {
+    let head = if open {
+        Line::of("▾ THOUGHT", Ink::Lotus)
+    } else {
+        let mut line = Line::of("▸ ", Ink::Lotus);
+        line.append(gist(text.trim().lines().next().unwrap_or_default()));
+        line
+    };
+    let mut lines = vec![head.and_right(worth_saying(took).unwrap_or_default(), width).on_click(click)];
+    if open {
+        lines.extend(text.trim().lines().flat_map(|l| indented(l, Ink::Mute, width)));
     }
+    lines
+}
+
+/// How long something took, unless that was no time at all or is not known.
+fn worth_saying(took: Duration) -> Option<Line> {
+    (took >= Duration::from_millis(50)).then(|| Line::of(tenths(took), Ink::Dim))
+}
+
+/// A line of a thought as it stands for the whole of it.
+pub(super) fn gist(line: &str) -> Line {
+    let line = line.trim().trim_matches(['*', '#', ' ']);
+    Line::of(line, Ink::Mute)
+}
+
+fn command_lines(done: &Finished, diffs: &[Diff], tail: &Tail, open: bool, click: Click, width: usize) -> Vec<Line> {
+    // What was allowed, how it ended if not well, and how long it took.
+    let mut right = Vec::new();
     if let Some(access) = done.access {
-        let mut allowed = Line::of(if access == Access::Full { "FULL ACCESS  " } else { "NETWORK  " }, Ink::Caution);
-        allowed.append(right);
-        right = allowed;
+        right.push(Line::of(if access == Access::Full { "FULL ACCESS" } else { "NETWORK" }, Ink::Caution));
     }
-    let head = if whole { whole_command } else { command_head };
-    let mut lines = head(&done.command, &done.description, right, width);
+    if !done.result.is_empty() && done.result != "exit 0" {
+        let failed = Style { ink: Ink::Removed, bold: true, ..Style::default() };
+        right.push(Line::of(done.result.to_uppercase(), if done.ok { Ink::Dim.into() } else { failed }));
+    }
+    right.extend(worth_saying(Duration::try_from_secs_f64(done.seconds).unwrap_or_default()));
+    let right = right.into_iter().reduce(|mut all, next| {
+        all.push("  ", Ink::Dim.into());
+        all.append(next);
+        all
+    });
+    let right = right.unwrap_or_default();
+    let mark = Line::of("↳ ", if done.ok { Ink::Jade } else { Ink::Removed });
+    let head = if open { whole_command } else { command_head };
+    let mut lines = head(&done.command, &done.description, mark, right, width);
+    lines.iter_mut().for_each(|line| line.click = Some(click));
     lines.extend(done.stopped.iter().map(|l| Line::of(format!("  {l}"), Ink::Dim).cut(width)));
-    lines.extend(done.last.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
+    let whole = open.then(|| done.output.as_deref().map(|file| Tail::of(file, OPEN_ROWS))).flatten();
+    lines.extend(output_lines(whole.as_ref().filter(|t| !t.lines.is_empty()).unwrap_or(tail), click, width));
     lines.extend(done.pictures.iter().flat_map(|path| image_lines(path, width)));
     let changes = diffs.iter().flat_map(|d| d.lines(width)).collect();
-    lines.extend(if whole { changes } else { shorten(changes, CHANGED_ROWS, width) });
+    lines.extend(if open { changes } else { shorten(changes, CHANGED_ROWS, click, width) });
     lines
+}
+
+fn output_lines(tail: &Tail, click: Click, width: usize) -> Vec<Line> {
+    let earlier = (tail.earlier > 0).then(|| {
+        let lines = if tail.earlier == 1 { "LINE" } else { "LINES" };
+        let count = format!("{}{}", tail.earlier, if tail.cut { "+" } else { "" });
+        Line::of(format!("  ⋯ {count} EARLIER {lines}   (CTRL+O)"), Ink::Dim).cut(width).on_click(click)
+    });
+    earlier.into_iter().chain(tail.lines.iter().map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width))).collect()
 }
 
 /// Where an image is, and below that the image itself.
@@ -118,18 +180,18 @@ fn image_lines(path: &Path, width: usize) -> [Line; 2] {
 }
 
 /// The first `rows` of the lines, and how many there are after them.
-fn shorten(mut lines: Vec<Line>, rows: usize, width: usize) -> Vec<Line> {
+fn shorten(mut lines: Vec<Line>, rows: usize, click: Click, width: usize) -> Vec<Line> {
     if lines.len() > rows + 1 {
-        let more = format!("  +{} LINES", lines.len() - rows);
+        let more = format!("  ⋯ {} MORE LINES   (CTRL+O)", lines.len() - rows);
         lines.truncate(rows);
-        lines.push(Line::of(more, Ink::Dim).and_right(Line::of("(CTRL+O) SHOW", Ink::Dim), width));
+        lines.push(Line::of(more, Ink::Dim).cut(width).on_click(click));
     }
     lines
 }
 
-/// What a command is for, then the beginning of the command itself: it runs without asking, so it is always there to
-/// see.
-pub(super) fn command_head(command: &str, description: &str, right: Line, width: usize) -> Vec<Line> {
+/// What a command is for, behind `mark`, then the beginning of the command itself: it runs without asking, so it is
+/// always there to see.
+pub(super) fn command_head(command: &str, description: &str, mark: Line, right: Line, width: usize) -> Vec<Line> {
     let first = command.trim().lines().next().unwrap_or_default();
     let more = command.trim().lines().count().saturating_sub(1);
     let count = if more > 0 { format!("  +{more} LINES") } else { String::new() };
@@ -138,22 +200,24 @@ pub(super) fn command_head(command: &str, description: &str, right: Line, width:
         line.append(highlight::command(first, ink).pop().unwrap_or_default());
         line.cut(room.saturating_sub(count.len())).with(&count, Ink::Dim)
     };
-    let mark = Line::of("↳ ", Ink::Dim);
     if description.trim().is_empty() {
         let room = width.saturating_sub(right.width() + 2);
         return vec![code(mark, Ink::Mute, room).and_right(right, width)];
     }
-    let purpose = mark.with(description.trim(), Ink::Mute).and_right(right, width);
+    let purpose = mark.with(description.trim(), PURPOSE).and_right(right, width);
     vec![purpose, code(Line::of("  ", Ink::Full), Ink::Dim, width)]
 }
 
-fn whole_command(command: &str, description: &str, right: Line, width: usize) -> Vec<Line> {
+/// Between what is said, which is brighter, and the rest.
+const PURPOSE: Ink = Ink::Shade(200);
+
+fn whole_command(command: &str, description: &str, mark: Line, right: Line, width: usize) -> Vec<Line> {
     let mut code = highlight::command(command, Ink::Mute).into_iter();
-    let mut head = Line::of("↳ ", Ink::Dim);
+    let mut head = mark;
     if description.trim().is_empty() {
         head.append(code.next().unwrap_or_default());
     } else {
-        head = head.with(description.trim(), Ink::Mute);
+        head = head.with(description.trim(), PURPOSE);
     }
     let indent = Line::of("  ", Ink::Full);
     std::iter::once(head.and_right(right, width)).chain(code.flat_map(|l| l.wrap(width, &indent, &indent))).collect()

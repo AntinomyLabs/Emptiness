@@ -2,7 +2,7 @@
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::line::{Ink, Line, Style};
+use crate::line::{Click, Ink, Line, Style};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Item {
@@ -126,7 +126,7 @@ impl Menu {
             }
             let line = line.cut(width);
             let rest = if chosen { width - line.width() } else { 0 };
-            line.with(" ".repeat(rest), style(Ink::Full))
+            line.with(" ".repeat(rest), style(Ink::Full)).on_click(Click::Item(i))
         });
         shown.collect()
     }

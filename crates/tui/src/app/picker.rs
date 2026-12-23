@@ -30,10 +30,15 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    /// Goes to an item.
+    pub(super) fn point(&mut self, item: usize) {
+        self.menu.jump(item);
+    }
+
     /// Its lines, and where the cursor belongs: at what is typed, or else at the choice.
     pub(super) fn view(&mut self, width: usize, rows: usize) -> (Vec<Line>, (usize, usize)) {
         let bold = Style { bold: true, ..Style::default() };
-        let mut lines = vec![Line::of(format!("■ {}", self.title), bold).cut(width)];
+        let mut lines = vec![Line::of("■ ", Ink::Azure).with(&self.title, bold).cut(width)];
         let mut typing = None;
         if let Some((typed, _)) = &self.search {
             let text = if typed.is_empty() { "Type to search" } else { typed };
@@ -57,7 +62,7 @@ impl<W: Write> App<W> {
     pub fn show_picker(&mut self, title: &str, items: Vec<Item>, search: bool, then: OnPick) {
         let search = search.then(|| (String::new(), items.clone()));
         self.picker = Some(Picker { title: title.to_uppercase(), menu: Menu::new(items), then, search });
-        self.dirty = true;
+        (self.dirty, self.side.focused) = (true, false);
     }
 
     /// Puts other items in the list with this title and leaves the choice where it is. `false` if it is closed.

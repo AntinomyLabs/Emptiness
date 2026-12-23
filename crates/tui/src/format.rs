@@ -37,8 +37,19 @@ pub fn advice(remedy: Remedy) -> &'static str {
     }
 }
 
+/// A line further in than others. If it begins with spaces, as in a list, it goes on below them.
 pub fn indented(text: &str, ink: Ink, width: usize) -> Vec<Line> {
-    Line::of(text, ink).wrap(width, &indent(), &indent())
+    let further = Line::of(" ".repeat(margin(text).min(MOST_MARGIN)), ink);
+    let mut rest = indent();
+    rest.append(further);
+    Line::of(text, ink).wrap(width, &indent(), &rest)
+}
+
+const MOST_MARGIN: usize = 12;
+
+/// How many spaces a text begins with.
+pub fn margin(text: &str) -> usize {
+    text.len() - text.trim_start_matches(' ').len()
 }
 
 pub fn short(n: u64) -> String {

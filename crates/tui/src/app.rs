@@ -8,18 +8,22 @@ mod mouse;
 mod picker;
 mod print;
 mod question;
+mod side;
 mod standing;
 mod suggest;
 #[cfg(test)]
 mod tests;
 mod work;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use emptiness_core::agent::from_harness;
-use emptiness_core::{Agent, Answer, End, Event};
+use emptiness_core::{Agent, End, Event};
 
 use crate::files::Files;
 use crate::format::{indented, seconds};
@@ -28,9 +32,11 @@ use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 use crate::menu::Menu;
 use crate::screen::Screen;
+use crate::thumbnail::Thumbnail;
 use entry::Entry;
 use picker::Picker;
 use question::OpenQuestion;
+use side::Side;
 use standing::{Standing, reach};
 use suggest::Suggest;
 use work::{Running, Work};
@@ -39,8 +45,12 @@ pub use entry::Unfolded;
 pub use keys::KEYS;
 pub use picker::OnPick;
 
+/// How long nobody has to have touched anything before a recap. A cache of five minutes is still there then.
+const AWAY: Duration = Duration::from_secs(240);
+/// The request for it has to be there before the cache is gone.
+const ON_ITS_WAY: Duration = Duration::from_secs(5);
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 19;
+const MAX_LIST_ROWS: usize = 20;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -62,12 +72,39 @@ enum PressAgain {
     Clear,
 }
 
-/// What was printed last. Commands stand close together; everything else has an empty line before it.
+/// What was printed last. A command stands close to the thought before it, and to a command that printed nothing.
+/// Everything else has an empty line before it.
 #[derive(PartialEq, Clone, Copy)]
 enum Block {
     Nothing,
     Command,
     Other,
+}
+
+/// A recap that was asked for: by the person or not, in which session, which has its pictures there, and after which of its
+/// turns.
+pub struct LookBack {
+    wanted: bool,
+    images: PathBuf,
+    turn: usize,
+}
+
+/// Something that was printed and can be opened or closed by itself.
+struct Fold {
+    entry: Rc<Entry>,
+    /// `None` while it is like the others.
+    open: Option<bool>,
+    /// Its images, in their order, for as long as the window has them.
+    images: RefCell<Vec<Weak<Thumbnail>>>,
+}
+
+/// A text of the model that is being written.
+struct Writing {
+    stream: Stream,
+    /// Only an update between commands.
+    update: bool,
+    /// What has arrived and is not shown yet. It comes in pieces of any size and is shown at an even pace.
+    coming: String,
 }
 
 /// The first screen. The circle moves for as long as someone may be looking at it.
@@ -78,6 +115,8 @@ struct Opening {
 
 pub struct App<W: Write> {
     pub screen: Screen<W>,
+    /// The terminal, and what the conversation has of it.
+    size: (usize, usize),
     width: usize,
     height: usize,
     /// What is finished and not printed yet.
@@ -88,8 +127,9 @@ pub struct App<W: Write> {
     pub unfolded: Unfolded,
     /// What was marked with the mouse and is to be copied.
     pub marked: Option<String>,
-    /// How long the model thought since the last answer.
-    thought_for: Option<Duration>,
+    /// What can be opened by a click, by the number it was given.
+    folds: BTreeMap<u32, Fold>,
+    last_fold: u32,
     last_block: Block,
     opening: Option<Opening>,
     animated: bool,
@@ -105,17 +145,18 @@ pub struct App<W: Write> {
     /// Whether the keys are explained under the input.
     show_keys: bool,
     input: Input,
-    /// Questions on the side: those still open, and the answers that wait for a text to be complete.
-    pub asked: Vec<String>,
-    answers: Vec<Answer>,
-    /// The text being written, and whether it is only an update between commands.
-    stream: Option<(Stream, bool)>,
+    side: Side,
+    stream: Option<Writing>,
     work: Option<Work>,
     agent: Standing,
     /// Where the meter is drawn while it moves to its new place.
     drawn_context: f64,
     turns: usize,
+    /// Since when the last turn is over, until someone was told where things stand.
+    rests: Option<Instant>,
     hint: Option<String>,
+    /// When the hint goes away by itself, if it does.
+    hint_ends: Option<Instant>,
     press_again: Option<PressAgain>,
     dirty: bool,
     last_draw: Instant,
@@ -126,6 +167,7 @@ impl<W: Write> App<W> {
         let agent = Standing::of(agent);
         Self {
             screen,
+            size,
             width: size.0,
             height: size.1,
             pending: Vec::new(),
@@ -133,7 +175,8 @@ impl<W: Write> App<W> {
             printed_rows: 0,
             unfolded: Unfolded::default(),
             marked: None,
-            thought_for: None,
+            folds: BTreeMap::new(),
+            last_fold: 0,
             last_block: Block::Nothing,
             opening: None,
             animated: std::env::var("EMPTINESS_MOTION").as_deref() != Ok("off"),
@@ -147,14 +190,15 @@ impl<W: Write> App<W> {
             files: Files::default(),
             show_keys: false,
             input: Input::default(),
-            asked: Vec::new(),
-            answers: Vec::new(),
+            side: Side::default(),
             stream: None,
             work: None,
             drawn_context: agent.meter.context as f64,
             agent,
             turns: 0,
+            rests: None,
             hint: None,
+            hint_ends: None,
             press_again: None,
             dirty: true,
             last_draw: Instant::now() - Duration::from_secs(1),
@@ -163,7 +207,11 @@ impl<W: Write> App<W> {
 
     /// The agent was replaced or changed.
     pub fn sync(&mut self, agent: &Agent) {
-        (self.agent, self.dirty) = (Standing::of(agent), true);
+        let before = std::mem::replace(&mut self.agent, Standing::of(agent));
+        if before.images != self.agent.images {
+            self.side.forget(); // another session
+        }
+        self.dirty = true;
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.
@@ -179,6 +227,13 @@ impl<W: Write> App<W> {
     pub fn set_draft(&mut self, text: &str) {
         self.input.set(text);
         self.dirty = true;
+    }
+
+    /// Back to where something is about to happen, if the person has scrolled away.
+    pub fn show_end(&mut self) {
+        if let Some(window) = &mut self.screen.window {
+            window.follow();
+        }
     }
 
     /// Calls someone who is looking at another window.
@@ -198,7 +253,7 @@ impl<W: Write> App<W> {
             text.push(Line::new());
             text.extend(indented(note, Ink::Mute, self.width));
         }
-        (self.turns, self.dirty) = (0, true);
+        (self.turns, self.dirty, self.rests) = (0, true, None);
         self.begin_message();
         (self.opening, self.last_input) = (Some(Opening { since: Instant::now(), text }), Instant::now());
     }
@@ -209,26 +264,16 @@ impl<W: Write> App<W> {
         }
         self.begin_message();
         self.print_user_message(text);
-        self.work = Some(Work::new());
+        (self.work, self.rests) = (Some(Work::new(self.agent.meter.cost)), None);
     }
 
     /// The person runs a command themself.
     pub fn begin_command(&mut self, command: &str) {
         self.input.keep(&format!("!{command}"));
         self.begin_message();
-        self.work = Some(Work::new());
-    }
-
-    /// The answer to a question on the side. It does not break into a text that is being written.
-    pub fn answer_aside(&mut self, answer: Answer) {
-        if let Some(i) = self.asked.iter().position(|q| *q == answer.question) {
-            self.asked.remove(i);
-        }
-        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + answer.cost, true);
-        match self.stream {
-            Some(_) => self.answers.push(answer),
-            None => self.print_aside(&answer),
-        }
+        let mut work = Work::new(self.agent.meter.cost);
+        work.quiet = true;
+        (self.work, self.rests) = (Some(work), None);
     }
 
     /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.
@@ -246,15 +291,39 @@ impl<W: Write> App<W> {
     pub fn end_turn(&mut self, end: End) {
         self.end_stream();
         self.end_thought(Block::Other);
-        self.work = None;
+        let work = self.work.take();
         self.hint = None; // it may say what cannot be done during the work
         self.notify(if end == End::Done { "Emptiness is done" } else { "Emptiness has stopped" });
         match end {
-            End::Done => {}
+            End::Done => work.iter().for_each(|work| self.print_effort(work)),
             End::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
             End::Stopped { why, remedy } => self.print_stopped(&why, remedy),
         }
         self.dirty = true;
+    }
+
+    /// The model has said what it had to, and waits for the person.
+    pub fn rest(&mut self) {
+        self.rests = Some(Instant::now());
+    }
+
+    /// When to say where things stand: once after each turn, when nobody has touched anything for a while. Only as long as
+    /// the provider still has the context in its cache, so that it costs next to nothing.
+    pub fn recap_due(&self) -> Option<Instant> {
+        let due = self.rests?.max(self.last_input) + AWAY;
+        // By the clock on the wall: the other one stands still while the computer sleeps, and the cache does not.
+        let then = SystemTime::now() + due.saturating_duration_since(Instant::now()) + ON_ITS_WAY;
+        let free = self.input.is_empty() && self.picker.is_none() && !self.side.is_waiting();
+        (free && self.agent.cached_until.is_none_or(|end| then < end)).then_some(due)
+    }
+
+    /// It is being asked for, so not again for this turn.
+    pub fn recap_begins(&mut self, wanted: bool) -> LookBack {
+        self.rests = None;
+        if wanted {
+            (self.hint, self.dirty) = (Some("Looking back…".into()), true);
+        }
+        LookBack { wanted, images: self.agent.images.clone(), turn: self.turns }
     }
 
     /// Messages that were waiting when the person stopped the turn go back where they were written.
@@ -279,7 +348,7 @@ impl<W: Write> App<W> {
         match event {
             Event::Thinking => {
                 if let Some(work) = &mut self.work {
-                    work.start_over("THINKING");
+                    work.start_over(None);
                 }
             }
             Event::Writing(piece) => {
@@ -305,7 +374,7 @@ impl<W: Write> App<W> {
                 self.end_stream();
                 if let Some(w) = &mut self.work {
                     w.writing.clear();
-                    w.running = Some(Running { command, description, output, since: Instant::now() });
+                    w.running = Some(Running::new(command, description, output));
                 }
             }
             Event::Finished(done) => {
@@ -334,11 +403,11 @@ impl<W: Write> App<W> {
     /// The reply so far counts for nothing, and another one is to come.
     fn begin_again(&mut self, text: String, why: &str) {
         let note = if self.stream.is_some() { "  the reply starts over" } else { "" };
-        let mut lines = vec![Line::of(text, Ink::Mute).with(note, Ink::Dim)];
+        let mut lines = vec![Line::of(text, Ink::Ochre).with(note, Ink::Dim)];
         lines.extend(indented(why, Ink::Dim, self.width));
         self.print(lines);
         if let Some(work) = &mut self.work {
-            work.start_over("WAITING");
+            work.start_over(Some("WAITING"));
         }
     }
 }

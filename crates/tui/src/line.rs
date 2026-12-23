@@ -8,8 +8,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::thumbnail::Thumbnail;
 
-/// The palette is one colour at different strengths: weight and shade carry the meaning. Only code has hues, and what
-/// commands may do beyond the sandbox.
+/// One colour at different strengths, and beside it four quiet hues of the same strength, as of ground stone: each says
+/// one thing wherever it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
     #[default]
@@ -19,9 +19,14 @@ pub enum Ink {
     Rule,
     /// Anywhere between the background (0) and the full colour (255).
     Shade(u8),
-    Keyword,
-    /// Strings and numbers.
-    Literal,
+    /// The person, and where to look first: the marks of a list, links, and in code the keywords.
+    Azure,
+    /// Headings, what is under way, and in code strings and numbers.
+    Ochre,
+    /// What went well, and names of code in a text.
+    Jade,
+    /// Thoughts, and what carries weight in a text.
+    Lotus,
     Added,
     Removed,
     /// Behind lines that were added and removed.
@@ -63,7 +68,31 @@ pub struct Span {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Line(pub Vec<Span>, Option<Broken>, Option<Picture>);
+pub struct Line {
+    pub spans: Vec<Span>,
+    broken: Option<Broken>,
+    picture: Option<Picture>,
+    /// The whole row stands on a ground of its own, with a bar in this colour at its left edge.
+    pub frame: Option<Ink>,
+    /// What was printed that it is a row of, by number.
+    pub entry: Option<u32>,
+    pub click: Option<Click>,
+}
+
+/// What a click on a line does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    /// Opens or closes what was printed under this number.
+    Entry(u32),
+    /// The same for the thought under way.
+    Thinking,
+    /// Puts the cursor in this row of the input.
+    Input(usize),
+    /// Chooses this one from a list.
+    Item(usize),
+    /// Goes back to the end.
+    Latest,
+}
 
 /// What a line has to do with an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,11 +128,11 @@ impl Line {
 
     /// Text from outside goes through here: control characters never reach the terminal.
     pub fn push(&mut self, text: &str, style: Style) {
-        let same = matches!(self.0.last(), Some(s) if s.style == style);
+        let same = matches!(self.spans.last(), Some(s) if s.style == style);
         if !same {
-            self.0.push(Span { text: String::new(), style });
+            self.spans.push(Span { text: String::new(), style });
         }
-        let to = &mut self.0.last_mut().unwrap().text;
+        let to = &mut self.spans.last_mut().unwrap().text;
         for c in text.chars() {
             match c {
                 '\t' => to.push_str("    "),
@@ -112,38 +141,53 @@ impl Line {
             }
         }
         if to.is_empty() {
-            self.0.pop();
+            self.spans.pop();
         }
     }
 
     pub fn append(&mut self, other: Line) {
-        other.0.into_iter().for_each(|s| self.push(&s.text, s.style));
+        other.spans.into_iter().for_each(|s| self.push(&s.text, s.style));
     }
 
     pub fn width(&self) -> usize {
-        self.0.iter().map(|s| s.text.width()).sum()
+        self.spans.iter().map(|s| s.text.width()).sum()
     }
 
     pub fn text(&self) -> String {
-        self.0.iter().map(|s| s.text.as_str()).collect()
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    pub fn on_click(mut self, click: Click) -> Self {
+        self.click = Some(click);
+        self
+    }
+
+    pub fn framed(mut self, bar: Ink) -> Self {
+        self.frame = Some(bar);
+        self
+    }
+
+    /// An empty line in the same place.
+    fn emptied(&self) -> Self {
+        Self { frame: self.frame, entry: self.entry, click: self.click, ..Self::default() }
     }
 
     pub fn with_picture(mut self, picture: Picture) -> Self {
-        self.2 = Some(picture);
+        self.picture = Some(picture);
         self
     }
 
     pub fn picture(&self) -> Option<&Picture> {
-        self.2.as_ref()
+        self.picture.as_ref()
     }
 
     pub fn broken(&self) -> Option<Broken> {
-        self.1
+        self.broken
     }
 
     /// Every character with the column it begins in.
     fn cells(&self) -> impl Iterator<Item = (usize, &str, Style)> {
-        let all = self.0.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, s.style)));
+        let all = self.spans.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, s.style)));
         all.scan(0, |next, (g, style)| {
             let at = *next;
             *next += g.width();
@@ -153,7 +197,7 @@ impl Line {
 
     /// What is in the columns from `from` up to `to`. A wide character belongs to it with either half.
     pub fn part(&self, from: usize, to: usize) -> Self {
-        let mut part = Self::new();
+        let mut part = self.emptied();
         let inside = self.cells().filter(|c| c.0 < to && c.0 + c.1.width() > from);
         inside.for_each(|(_, text, style)| part.push(text, style));
         part
@@ -170,7 +214,7 @@ impl Line {
         if self.picture().is_some() {
             return self.clone();
         }
-        let mut line = Self::new();
+        let mut line = self.emptied();
         for (at, text, style) in self.cells() {
             let on = at < to && at + text.width() > from;
             line.push(text, if on { Style { ground: Some(ground), ..style } } else { style });
@@ -193,6 +237,9 @@ impl Line {
 
     /// This line at the left edge and `right` at the right one. The left side gives way.
     pub fn and_right(self, right: Line, width: usize) -> Self {
+        if right.spans.is_empty() {
+            return self.cut(width);
+        }
         let room = width.saturating_sub(right.width() + 2);
         let mut line = self.cut(room);
         let gap = width.saturating_sub(line.width() + right.width());
@@ -206,9 +253,9 @@ impl Line {
         if self.width() <= width {
             return self;
         }
-        let mut out = Line::new();
+        let mut out = self.emptied();
         let mut left = width.saturating_sub(1);
-        for span in self.0 {
+        for span in self.spans {
             for g in span.text.graphemes(true) {
                 if g.width() > left {
                     out.push("…", span.style);
@@ -224,7 +271,7 @@ impl Line {
     /// Breaks the line at spaces and between wide characters. `first` and `rest` are put before the lines.
     pub fn wrap(&self, width: usize, first: &Line, rest: &Line) -> Vec<Line> {
         let cells: Vec<(&str, usize, Style)> =
-            self.0.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, g.width(), s.style))).collect();
+            self.spans.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, g.width(), s.style))).collect();
         let room = width.saturating_sub(first.width().max(rest.width())).max(2);
         let mut out: Vec<Line> = Vec::new();
         let (mut start, mut spaces) = (0, 0);
@@ -241,7 +288,8 @@ impl Line {
                 end = cut;
             }
             let mut line = if out.is_empty() { first.clone() } else { rest.clone() };
-            line.1 = (!out.is_empty()).then_some(Broken { indent: rest.width(), spaces });
+            line.broken = (!out.is_empty()).then_some(Broken { indent: rest.width(), spaces });
+            (line.frame, line.entry, line.click) = (self.frame, self.entry, self.click);
             let text = &cells[start..end];
             let kept = text.len() - text.iter().rev().take_while(|c| c.0 == " ").count();
             let shown = if end == cells.len() { text } else { &text[..kept] };

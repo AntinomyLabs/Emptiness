@@ -9,13 +9,14 @@ use crossterm::{execute, terminal};
 use emptiness_core::{Agent, Answer, Aside, Cancel};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::app::{Action, App, Unfolded};
 use crate::graphics::Graphics;
 use crate::host::Feed;
 use crate::screen::Screen;
 use crate::theme::{self, Theme};
-use crate::{clipboard, settings, window};
+use crate::{clipboard, recap, settings, window};
 
 /// The terminal in raw mode, and back as it was when this goes away.
 pub struct Raw;
@@ -49,13 +50,26 @@ impl Drop for Raw {
 /// What to change on the screen once some work is done.
 type News = Box<dyn FnOnce(&mut App<Stdout>)>;
 
+/// An answer on its way to the talk on the side, and the pieces of it that are there.
+struct Asking {
+    answer: Pin<Box<dyn Future<Output = Answer>>>,
+    pieces: UnboundedReceiver<String>,
+}
+
+enum Heard {
+    Piece(String),
+    All(Answer),
+}
+
 pub struct Ui {
     pub app: App<Stdout>,
     /// The person asked to leave while something was under way.
     pub leaving: bool,
-    /// Whom to ask something on the side while the agent is at work, and the answers on their way.
+    /// Whom to ask something on the side while the agent is at work.
     pub aside: Option<Aside>,
-    asides: FuturesUnordered<Pin<Box<dyn Future<Output = Answer>>>>,
+    /// Whether to say where things stand when nobody is there for a while.
+    pub recaps: bool,
+    asking: Option<Asking>,
     /// Other work beside the conversation.
     beside: FuturesUnordered<Pin<Box<dyn Future<Output = News>>>>,
     /// The title the terminal has now.
@@ -79,18 +93,21 @@ impl Ui {
             app,
             leaving: false,
             aside: None,
-            asides: FuturesUnordered::new(),
+            recaps: recap::is_on(),
+            asking: None,
             beside: FuturesUnordered::new(),
             title: String::new(),
             keys: None,
         })
     }
 
-    /// Waits until the person wants something, or there is `news` for the model.
-    pub async fn next_action(&mut self, news: impl Future<Output = String>) -> io::Result<Action> {
+    /// Waits until the person wants something, or there is `news` for the model. If nobody is there for a while, `aside`
+    /// says where things stand.
+    pub async fn next_action(&mut self, aside: Aside, news: impl Future<Output = String>) -> io::Result<Action> {
         let mut news = std::pin::pin!(news);
         loop {
             let due = self.draw()?;
+            let recap = self.app.recap_due().filter(|_| self.recaps);
             tokio::select! {
                 event = next(&mut self.keys) => {
                     let Some(event) = event? else { return Ok(Action::Quit) };
@@ -98,9 +115,15 @@ impl Ui {
                         return Ok(action);
                     }
                 }
-                Some(answer) = self.asides.next() => self.app.answer_aside(answer),
+                heard = hear(&mut self.asking) => self.tell(heard),
                 Some(news) = self.beside.next() => news(&mut self.app),
                 text = &mut news => return Ok(Action::Send(text)),
+                _ = sleep_until(recap) => {
+                    // The computer may have slept until now.
+                    if self.app.recap_due().is_some() {
+                        recap::ask(self, aside.clone(), false);
+                    }
+                }
                 _ = sleep_until(due) => {}
             }
         }
@@ -122,7 +145,7 @@ impl Ui {
                         Some(Action::Quit) => self.leave(cancel),
                         Some(Action::Command("/btw", question)) => {
                             let aside = self.aside.clone();
-                            aside.into_iter().for_each(|aside| self.ask_aside(aside, &question));
+                            aside.into_iter().for_each(|aside| self.ask_beside(aside, &question));
                         }
                         _ => {}
                     }
@@ -132,7 +155,7 @@ impl Ui {
                     self.catch_up(feed);
                 }
                 Some(question) = feed.questions.recv() => self.app.ask(question),
-                Some(answer) = self.asides.next() => self.app.answer_aside(answer),
+                heard = hear(&mut self.asking) => self.tell(heard),
                 Some(news) = self.beside.next() => news(&mut self.app),
                 done = &mut work => break done,
                 _ = sleep_until(due) => {}
@@ -152,15 +175,30 @@ impl Ui {
         self.beside.push(Box::pin(async { Box::new(work.await) as News }));
     }
 
-    /// Asks something on the side. The answer is shown when it is there, whatever goes on until then.
-    pub fn ask_aside(&mut self, aside: Aside, question: &str) {
-        self.app.asked.push(question.into());
-        self.asides.push(Box::pin(aside.ask(question.into())));
+    /// Asks something in the talk on the side. An answer that somebody still waited for in another one is given up.
+    pub fn ask_beside(&mut self, aside: Aside, question: &str) {
+        let before = self.app.ask_beside(question);
+        let (send, pieces) = unbounded_channel();
+        let answer = aside.go_on(before, question.into(), move |piece| drop(send.send(piece.to_string())));
+        self.asking = Some(Asking { answer: Box::pin(answer), pieces });
+    }
+
+    fn tell(&mut self, heard: Heard) {
+        match heard {
+            Heard::Piece(piece) => self.app.hear_beside(&piece),
+            Heard::All(answer) => {
+                self.asking = None;
+                self.app.end_beside(answer);
+            }
+        }
     }
 
     fn handle(&mut self, event: event::Event) -> io::Result<Option<Action>> {
         let before = self.app.unfolded;
         let action = self.app.handle_terminal(event)?;
+        if action.as_ref().is_some_and(|action| !matches!(action, Action::Command("/btw", _))) {
+            self.app.show_end();
+        }
         if self.app.unfolded != before {
             self.app.unfolded.save();
         }
@@ -208,6 +246,16 @@ impl Ui {
 /// The next key, paste or change of size. `None` when the terminal is gone.
 async fn next(keys: &mut Option<EventStream>) -> io::Result<Option<event::Event>> {
     keys.get_or_insert_with(EventStream::new).next().await.transpose()
+}
+
+/// The next piece of an answer on its way, or all of it once it is there.
+async fn hear(asking: &mut Option<Asking>) -> Heard {
+    let Some(Asking { answer, pieces }) = asking else { return std::future::pending().await };
+    tokio::select! {
+        biased;
+        Some(piece) = pieces.recv() => Heard::Piece(piece),
+        answer = answer => Heard::All(answer),
+    }
 }
 
 async fn sleep_until(due: Option<Instant>) {

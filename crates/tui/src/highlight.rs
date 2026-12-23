@@ -139,6 +139,18 @@ impl Language {
         }
     }
 
+    /// Of a block of code in a text, by the name behind its fence.
+    pub fn named(name: &str) -> Self {
+        match name.split([',', ' ', '{']).next().unwrap_or_default().to_lowercase().as_str() {
+            "shell" | "console" | "shellsession" => SHELL,
+            "python" | "python3" | "ruby" => PYTHON,
+            "rust" => RUST,
+            "javascript" | "typescript" | "golang" | "c++" | "csharp" | "kotlin" => C_LIKE,
+            "jsonc" | "json5" => DATA,
+            other => Self::of(other),
+        }
+    }
+
     /// Of what follows `<<` in a line of a command: that of the file it is written to, or of the program that reads it.
     fn in_heredoc(line: &str) -> Self {
         let mut words = line.split(|c: char| c.is_whitespace() || "<>|&;\"'".contains(c)).filter(|w| !w.is_empty());
@@ -197,7 +209,7 @@ pub fn code(text: &str, language: Language, base: Style) -> Line {
             (rest.len(), in_ink(if base.ground.is_some() { Ink::Mute } else { Ink::Dim }))
         } else if let Some(length) = quoted {
             fresh &= previous == '=';
-            (length, in_ink(Ink::Literal))
+            (length, in_ink(Ink::Ochre))
         } else if in_word(c) {
             let length = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
             let word = &rest[..length];
@@ -213,9 +225,9 @@ pub fn code(text: &str, language: Language, base: Style) -> Line {
                 (
                     length,
                     if keyword || named {
-                        in_ink(Ink::Keyword)
+                        in_ink(Ink::Azure)
                     } else if number {
-                        in_ink(Ink::Literal)
+                        in_ink(Ink::Ochre)
                     } else {
                         base
                     },
@@ -249,12 +261,12 @@ mod tests {
     /// The pieces in colour, each with the first letter of its ink.
     fn marked(line: &Line) -> Vec<String> {
         let mark = |ink| match ink {
-            Ink::Keyword => Some('K'),
-            Ink::Literal => Some('L'),
+            Ink::Azure => Some('K'),
+            Ink::Ochre => Some('L'),
             Ink::Dim => Some('D'),
             _ => None,
         };
-        line.0.iter().filter_map(|s| mark(s.style.ink).map(|m| format!("{m}:{}", s.text))).collect()
+        line.spans.iter().filter_map(|s| mark(s.style.ink).map(|m| format!("{m}:{}", s.text))).collect()
     }
 
     #[test]

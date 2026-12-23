@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use emptiness_core::{Agent, Cancel, Inbox, Job, Meter, Mode, Sandbox};
 
@@ -12,6 +13,8 @@ pub struct Standing {
     pub model: String,
     pub effort: String,
     pub meter: Meter,
+    /// See [`Agent::cached_until`].
+    pub cached_until: Option<SystemTime>,
     /// What commands may do.
     pub reach: Line,
     /// What commands have left running.
@@ -32,6 +35,7 @@ impl Standing {
             model: agent.model.id.to_string(),
             effort: agent.model.effort(&agent.effort).to_string(),
             meter: agent.meter(),
+            cached_until: agent.cached_until(),
             reach: reach(&agent.sandbox),
             jobs: agent.jobs_seen().to_vec(),
             cwd: agent.cwd().to_path_buf(),

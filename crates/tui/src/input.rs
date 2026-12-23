@@ -8,13 +8,13 @@ use emptiness_core::picture;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::line::{Ink, Line};
+use crate::line::{Click, Ink, Line};
 
 const PROMPT: &str = "› ";
 /// The columns the prompt takes. The other rows of the text begin there too.
 pub const INDENT: usize = 2;
 /// The most rows it takes on the screen. A longer text scrolls inside it.
-const ROWS: usize = 10;
+pub const ROWS: usize = 10;
 /// How many messages are remembered from one start to the next, and how long one may be.
 const MEMORY: usize = 1000;
 const LONG: usize = 10_000;
@@ -342,14 +342,21 @@ impl Input {
         }
     }
 
-    /// The rows to show, and where the cursor is in them.
-    pub fn view(&mut self, width: usize, empty: &str) -> (Vec<Line>, (usize, usize)) {
+    /// Puts the cursor where someone clicked: in this row of the text, and this column of the screen.
+    pub fn point(&mut self, row: usize, column: usize) {
+        if row < self.rows().len() {
+            self.go(row, column.saturating_sub(INDENT));
+        }
+    }
+
+    /// The rows to show, at most `most` of them, and where the cursor is in them.
+    pub fn view(&mut self, width: usize, most: usize, empty: &str) -> (Vec<Line>, (usize, usize)) {
         self.width = width;
         let (row, column) = self.position();
         let rows = self.rows();
-        let first = (row + 1).saturating_sub(ROWS);
-        let shown = rows.iter().enumerate().skip(first).take(ROWS).map(|(i, r)| {
-            let mut line = Line::of(if i == 0 { PROMPT } else { "  " }, Ink::Full);
+        let first = (row + 1).saturating_sub(most);
+        let shown = rows.iter().enumerate().skip(first).take(most).map(|(i, r)| {
+            let mut line = Line::of(if i == 0 { PROMPT } else { "  " }, Ink::Azure).on_click(Click::Input(i));
             if self.text.is_empty() {
                 return line.with(empty, Ink::Dim).cut(width);
             }
@@ -372,12 +379,12 @@ mod tests {
     fn input(text: &str, width: usize) -> Input {
         let mut i = Input::default();
         i.insert(text);
-        i.view(width, "");
+        i.view(width, ROWS, "");
         i
     }
 
     fn shown(i: &mut Input, width: usize) -> (Vec<String>, (usize, usize)) {
-        let (lines, at) = i.view(width, "");
+        let (lines, at) = i.view(width, ROWS, "");
         (lines.iter().map(Line::text).collect(), at)
     }
 

@@ -21,9 +21,9 @@ use crate::menu::Item;
 use crate::options::{ask_for_models, pick_effort, pick_mode, pick_model};
 use crate::screen::Screen;
 use crate::ui::Ui;
-use crate::{clipboard, editor, files, settings};
+use crate::{clipboard, editor, files, recap, settings};
 
-pub const COMMANDS: [(&str, &str); 19] = [
+pub const COMMANDS: [(&str, &str); 20] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -31,7 +31,8 @@ pub const COMMANDS: [(&str, &str); 19] = [
     ("/context", "see what fills the context; edit opens it"),
     ("/history", "read everything that happened in the session"),
     ("/copy", "copy the last answer"),
-    ("/btw", "ask on the side, even while it works"),
+    ("/btw", "talk on the side, even while it works"),
+    ("/recap", "say where things stand; off keeps it quiet"),
     ("/mouse", "copy what you mark; again to end it"),
     ("/undo", "take back the last turn, files too"),
     ("/redo", "bring it back"),
@@ -66,7 +67,8 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/context" => show_context(ui, host),
         "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
-        "/btw" => ui.ask_aside(host.agent.on_the_side(), rest),
+        "/btw" => ui.ask_beside(host.agent.on_the_side(), rest),
+        "/recap" => look_back(ui, host, rest),
         "/mouse" => switch_mouse(ui, host)?,
         "/undo" | "/redo" => take_back(ui, host, name == "/redo"),
         "/jobs" => end_job(ui, host, rest).await,
@@ -132,6 +134,25 @@ pub fn show_session(ui: &mut Ui, host: &Host) {
     }
     if let Some(text) = describe_retirement(&host.agent.model) {
         ui.app.notice("model", &text);
+    }
+}
+
+/// Says where things stand, or whether that is to come by itself.
+fn look_back(ui: &mut Ui, host: &Host, rest: &str) {
+    match rest {
+        "on" | "off" => {
+            ui.recaps = rest == "on";
+            recap::turn(ui.recaps);
+            let text = if ui.recaps {
+                "Comes after four minutes in which nothing happened."
+            } else {
+                "Comes only with /recap."
+            };
+            ui.app.notice("recap", text);
+        }
+        "" if host.agent.transcript().is_empty() => ui.app.notice("recap", "Nothing has been said yet."),
+        "" => recap::ask(ui, host.agent.on_the_side(), true),
+        _ => ui.app.notice("recap", "/recap, or /recap on or off"),
     }
 }
 
@@ -431,6 +452,8 @@ fn switch_mouse(ui: &mut Ui, host: &Host) -> io::Result<()> {
     ui.app.notice(
         "mouse",
         "What you mark is copied when you let go. Two clicks mark a word, three a line, and the wheel scrolls.\n\
+         One click opens or closes a thought, an output or a long message, chooses from a list, or puts the cursor in \
+         the input.\n\
          The terminal still marks by itself while you hold Option, Shift or Fn. /mouse gives the mouse back to it.",
     );
     Ok(())

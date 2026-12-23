@@ -89,8 +89,9 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
-| `/btw QUESTION` | Ask something on the side, also while the agent works. It knows the conversation, and nothing of it stays in the context |
-| `/mouse` | Take the mouse from the terminal: what you mark is copied, the wheel scrolls; remembered for next time |
+| `/btw QUESTION` | Talk on the side, also while the agent works. It opens a small window with an input of its own, and `/btw` alone brings the last talk back |
+| `/recap` | Say in a sentence or two where things stand; `/recap off` and `/recap on` choose whether that also comes by itself |
+| `/mouse` | Take the mouse from the terminal: what you mark is copied, the wheel scrolls, and a click opens a thought or an output, chooses from a list or puts the cursor in the input; remembered for next time |
 | `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
 | `/jobs` | Show what commands left running, such as a server, and end it |
 | `/workspace` | Show, add or remove writable folders |
@@ -109,19 +110,23 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Up, Down | Earlier messages, also from previous sessions |
 | Ctrl+R | Search earlier messages |
 | Ctrl+G | Write the message in your editor |
-| Ctrl+T | Show or hide what the model thinks (DeepSeek, and OpenAI in summary) |
-| Ctrl+O | Show long commands and changes whole, or shorten them |
+| Ctrl+T | Show or hide what the model thinks (DeepSeek, and OpenAI in summary), since your last message |
+| Ctrl+O | Show long commands, outputs and changes whole, or shorten them |
 | Esc | Stop; twice to clear the input |
 | Ctrl+C | Stop; twice to quit |
 | `?` | Show all keys |
 
-The model can ask for several commands at once. They run one after another, so that a later one can build on an earlier one. Commands appear while the model writes them. Under each one, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
+The model can ask for several commands at once. They run one after another, so that a later one can build on an earlier one. Commands appear while the model writes them, and the last lines of what they print while they run. A thought is shown as its first line; with the mouse, a click opens it, or the rest of an output, and another closes it. Under each command, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
+
+The window of `/btw` stands beside the conversation, or below it if the terminal is narrower than 100 columns or has the mouse. It stays open while the work goes on, and what you type there goes on with that talk. `tab` or a click takes you from one to the other, and `esc` closes it. The model answers with the conversation before it, but nothing of the talk stays in the context.
 
 `/undo` takes back the last turn as if it had never been: the model forgets it, the files of your project are as they were before it, and your message is in the input again, to be changed and sent once more. It can be repeated for earlier turns, also after a restart, and the prompt cache stays valid. `/redo` brings a turn back until you send something new.
 
 Every change to a file counts, whether a command named the file or not. A file that changed since then is left alone, and the model is told. What you change yourself while a turn runs counts as part of it; `/redo` brings it back. Other effects of commands stay, on a database or a server for example. Not covered are files git ignores, new files over 5 MB, files outside the folder you started in, and folders with more than 20,000 files. In a folder that holds several repositories, only those named in a command are covered, and Emptiness says so when it starts. The copies, of files and of the context, are kept in `~/.emptiness/files.git`, apart from your own repository; you can delete that folder at any time.
 
 A long text that you paste is shown as `[Pasted 120 lines]` and sent whole.
+
+If you leave for more than four minutes after a turn, a line sums up what you wanted, how far that is and what comes next. The model is asked for it on the side, once after each turn and only while the conversation is still in the cache, so it costs little: for what was said before, a tenth of the usual price or less. Claude keeps a conversation for five minutes from the beginning of a request, so there is no such line after a reply that took about a minute or more. Nothing of it stays in the context. `/recap off` ends it.
 
 When the agent finishes or has a question while you are in another window, the terminal notifies you. The title of the tab says how it stands: `●` while it works, `?` when it has a question, `○` when it is your turn.
 
@@ -133,7 +138,7 @@ When the agent finishes or has a question while you are in another window, the t
 | `EMPTINESS_MODEL`, `EMPTINESS_EFFORT`, `EMPTINESS_SANDBOX` | Defaults for the options above |
 | `EMPTINESS_HOME` | Where sessions and settings are kept; `~/.emptiness` by default |
 | `EMPTINESS_THEME` | `light` or `dark`; detected from the terminal by default |
-| `EMPTINESS_MOTION` | `off` stops the animation on the first screen |
+| `EMPTINESS_MOTION` | `off` stops everything that moves by itself, and text and scrolling jump instead of gliding |
 | `EMPTINESS_KEEP_CACHE` | `off`, or the number of seconds between cache refreshes (240); only for Claude |
 | `EMPTINESS_CONTEXT` | How large the context may get, in tokens (512000), see below |
 | `EMPTINESS_SERVER_URL` and others | A server of your own, as described above |
@@ -288,7 +293,11 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
+| [`app/entry.rs`](crates/tui/src/app/entry.rs) | What was printed, folded and open |
+| [`app/side.rs`](crates/tui/src/app/side.rs) | The talk on the side |
 | [`app/standing.rs`](crates/tui/src/app/standing.rs) | The only place where the screen reads the agent |
+| [`window.rs`](crates/tui/src/window.rs) | Scrolling, marking and clicking while the program has the mouse |
+| [`theme.rs`](crates/tui/src/theme.rs), [`motion.rs`](crates/tui/src/motion.rs) | The colours, and what moves |
 | [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
 
 The core knows nothing of the terminal. It says what happens as events and asks the person through questions, so another interface can use it as it is. [`lib.rs`](crates/core/src/lib.rs) names what an interface needs.

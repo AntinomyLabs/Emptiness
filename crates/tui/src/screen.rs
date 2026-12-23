@@ -10,6 +10,21 @@ use crate::theme::Theme;
 use crate::thumbnail::{MARGIN, Thumbnail};
 use crate::window::Window;
 
+/// The bar at the left edge of a framed line, and how strong the ground behind it is, as a shade.
+const BAR: &str = "▎";
+const RAISED: Ink = Ink::Shade(20);
+/// What stands between the conversation and a pane beside it.
+pub const GAP: &str = " │ ";
+
+/// Rows beside everything else, or below it.
+pub struct Pane {
+    pub rows: Vec<Line>,
+    pub width: usize,
+    pub beside: bool,
+    /// Where the cursor is in it, if it is there.
+    pub cursor: Option<(usize, usize)>,
+}
+
 pub struct Screen<W: Write> {
     pub out: W,
     pub theme: Theme,
@@ -21,6 +36,8 @@ pub struct Screen<W: Write> {
     replace: usize,
     /// Set when the mouse belongs to the program.
     pub window: Option<Window>,
+    /// For the next drawing.
+    pub pane: Option<Pane>,
     /// How the terminal shows images, if it does.
     pub graphics: Option<Graphics>,
     /// The number of the last image, of those that may have to be printed again, and of those that will be.
@@ -40,6 +57,7 @@ impl<W: Write> Screen<W> {
             row: 0,
             replace: 0,
             window: None,
+            pane: None,
             graphics: None,
             number: first_number(),
             recent: Vec::new(),
@@ -48,10 +66,21 @@ impl<W: Write> Screen<W> {
         }
     }
 
-    /// Prints `done` above the live lines, for good, and shows `live` with the cursor at (row, column).
-    pub fn draw(&mut self, done: &[Line], live: Vec<Line>, cursor: (usize, usize)) -> io::Result<()> {
+    /// Prints `done` above the live lines, for good, and shows `live` with the cursor at (row, column). The last `pinned`
+    /// of the live lines stay in sight when the person scrolls.
+    pub fn draw(
+        &mut self,
+        done: &[Line],
+        mut live: Vec<Line>,
+        pinned: usize,
+        mut cursor: (usize, usize),
+    ) -> io::Result<()> {
         if let Some(window) = self.window.take() {
-            return self.draw_window(window, done, &live, cursor);
+            return self.draw_window(window, done, &live, pinned, cursor);
+        }
+        if let Some(pane) = self.pane.take() {
+            cursor = pane.cursor.map_or(cursor, |at| (live.len() + at.0, at.1));
+            live.extend(pane.rows);
         }
         self.buf.clear();
         self.buf.extend(b"\x1b[?2026h\x1b[?25l\r");
@@ -96,22 +125,52 @@ impl<W: Write> Screen<W> {
     }
 
     /// The same in a window of its own, in which every row has its place.
-    fn draw_window(&mut self, mut window: Window, done: &[Line], live: &[Line], at: (usize, usize)) -> io::Result<()> {
+    fn draw_window(
+        &mut self,
+        mut window: Window,
+        done: &[Line],
+        live: &[Line],
+        pinned: usize,
+        at: (usize, usize),
+    ) -> io::Result<()> {
         self.buf.clear();
         window.open(&mut self.buf)?;
-        window.set(done, live);
+        window.set(done, live, pinned);
+        window.glide();
         self.buf.extend(b"\x1b[?2026h\x1b[?25l");
-        let (rows, row) = window.view(self.width, at.0);
-        for (i, line) in rows.iter().enumerate().filter(|&(i, line)| window.shown.get(i) != Some(line)) {
-            let _ = write!(self.buf, "\x1b[{};1H\x1b[2K", i + 1);
-            self.paint(line);
+        let (mut rows, row) = window.view(self.width, at.0);
+        let mut cursor = row.map(|row| (row, at.1));
+        // What stands beside the rows, from which column on, and how wide that is.
+        let (mut others, column, mut width) = (Vec::new(), self.width + GAP.chars().count(), 0);
+        if let Some(pane) = self.pane.take() {
+            let first = if pane.beside { (0, column) } else { (rows.len(), 0) };
+            cursor = pane.cursor.map(|at| (first.0 + at.0, first.1 + at.1)).or(cursor);
+            if pane.beside {
+                (others, width) = (pane.rows, pane.width);
+            } else {
+                rows.extend(pane.rows);
+            }
+        }
+        for (i, line) in rows.iter().enumerate() {
+            let other = others.get(i);
+            if window.shown.get(i) == Some(line) && window.beside.get(i) == other {
+                continue;
+            }
+            // Written over what was there, and only then erased behind it: nothing flickers.
+            let _ = write!(self.buf, "\x1b[{};1H", i + 1);
+            self.paint_row(line, self.width, other.is_some());
+            if let Some(other) = other {
+                let _ = write!(self.buf, "\x1b[{};{}H", i + 1, self.width + 1);
+                self.paint_text(&Line::of(GAP, Ink::Rule), None);
+                self.paint_row(other, width, false);
+            }
         }
         self.show_images(&mut window, &rows);
-        if let Some(row) = row {
-            let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, at.1 + 1);
+        if let Some((row, column)) = cursor {
+            let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1);
         }
         self.buf.extend(b"\x1b[?2026l");
-        window.shown = rows;
+        (window.shown, window.beside) = (rows, others);
         self.window = Some(window);
         self.out.write_all(&self.buf)?;
         self.out.flush()
@@ -143,11 +202,10 @@ impl<W: Write> Screen<W> {
 
     /// The terminal has a new width. It has wrapped the live lines again by itself, so where they begin has to be
     /// worked out before they can be replaced.
-    pub fn resize(&mut self, width: usize, height: usize) -> io::Result<()> {
-        if let Some(window) = &mut self.window {
-            window.resize(width, height);
-            self.width = width;
-            return self.out.write_all(b"\x1b[2J");
+    pub fn resize(&mut self, width: usize) -> io::Result<()> {
+        if self.window.is_some() {
+            self.width = width; // every row is written again
+            return Ok(());
         }
         if width != self.width {
             let rows = |l: &Line| l.width().div_ceil(width.max(1)).max(1);
@@ -162,11 +220,11 @@ impl<W: Write> Screen<W> {
         Ok(())
     }
 
-    /// Lines as they would be printed.
+    /// Lines as they would be printed, for a pager, which knows of no ground behind a whole row.
     pub fn text(&mut self, lines: &[Line]) -> Vec<u8> {
         self.buf.clear();
         for line in lines {
-            self.paint(line);
+            self.paint_text(line, None);
             self.buf.push(b'\n');
         }
         std::mem::take(&mut self.buf)
@@ -267,13 +325,53 @@ impl<W: Write> Screen<W> {
     }
 
     fn paint(&mut self, line: &Line) {
-        for span in &line.0 {
-            if span.style == Style::default() && span.text.trim().is_empty() {
+        let ground = line.frame.map(|_| RAISED);
+        self.paint_text(line, ground);
+        if ground.is_some() && line.width() < self.width {
+            self.sgr(Style { ground, ..Style::default() });
+            self.buf.extend(b"\x1b[K\x1b[0m");
+        }
+    }
+
+    /// Writes a line and what is behind it: to the end of the row, or if something stands `beside` it, of its `width`.
+    fn paint_row(&mut self, line: &Line, width: usize, beside: bool) {
+        let ground = line.frame.map(|_| RAISED);
+        self.paint_text(line, ground);
+        let left = width.saturating_sub(line.width());
+        if left == 0 {
+            return;
+        }
+        if ground.is_some() {
+            self.sgr(Style { ground, ..Style::default() });
+        }
+        if beside {
+            self.buf.extend(" ".repeat(left).bytes());
+        } else {
+            self.buf.extend(b"\x1b[K");
+        }
+        if ground.is_some() {
+            self.buf.extend(b"\x1b[0m");
+        }
+    }
+
+    fn paint_text(&mut self, line: &Line, ground: Option<Ink>) {
+        // The bar takes the place of the first column, which is empty in a framed line.
+        let mut taken = false;
+        if let Some(bar) = line.frame {
+            self.sgr(Style { ink: bar, ground, ..Style::default() });
+            self.buf.extend(BAR.as_bytes());
+            taken = true;
+        }
+        for span in &line.spans {
+            let text = if std::mem::take(&mut taken) { span.text.strip_prefix(' ') } else { None };
+            let text = text.unwrap_or(&span.text);
+            let style = Style { ground: span.style.ground.or(ground.filter(|_| !span.style.block)), ..span.style };
+            if style == Style::default() && text.trim().is_empty() {
                 self.buf.extend(b"\x1b[0m");
             } else {
-                self.sgr(span.style);
+                self.sgr(style);
             }
-            self.buf.extend(span.text.as_bytes());
+            self.buf.extend(text.as_bytes());
         }
         self.buf.extend(b"\x1b[0m");
     }
@@ -333,7 +431,7 @@ mod tests {
             }
         }
         fn draw(&mut self, done: &[&str], live: &[&str], cursor: (usize, usize)) -> usize {
-            self.screen.draw(&lines(done), lines(live), cursor).unwrap();
+            self.screen.draw(&lines(done), lines(live), 0, cursor).unwrap();
             let bytes = std::mem::take(&mut self.screen.out);
             self.term.process(&bytes);
             bytes.len()

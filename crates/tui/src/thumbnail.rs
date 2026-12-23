@@ -70,10 +70,9 @@ impl Thumbnail {
     }
 
     /// The lines to print. Each knows which row of which image it is.
-    pub fn lines(self) -> Vec<Line> {
-        let image = Rc::new(self);
-        let row = |i: usize| image.points[i].clone().with_picture(Picture::Row(image.clone(), i));
-        (0..image.rows).map(row).collect()
+    pub fn lines(self: Rc<Self>) -> Vec<Line> {
+        let row = |i: usize| self.points[i].clone().with_picture(Picture::Row(self.clone(), i));
+        (0..self.rows).map(row).collect()
     }
 }
 
@@ -112,9 +111,9 @@ mod tests {
         assert_eq!((image.columns, image.rows), (32, 16));
         let png = image::load_from_memory(&image.png).unwrap();
         assert_eq!((png.width(), png.height()), (320, 320), "as many pixels as the characters have");
-        let lines = image.lines();
-        assert_eq!(lines[0].0.last().unwrap().style.ink, Ink::Point(255, 0, 0));
-        assert_eq!(lines[15].0.last().unwrap().style.ground, Some(Ink::Point(0, 0, 255)));
+        let lines = Rc::new(image).lines();
+        assert_eq!(lines[0].spans.last().unwrap().style.ink, Ink::Point(255, 0, 0));
+        assert_eq!(lines[15].spans.last().unwrap().style.ground, Some(Ink::Point(0, 0, 255)));
         assert!(lines.iter().all(|l| l.width() == 34));
 
         let narrow = Thumbnail::of(&file, &place(12, 40, false)).unwrap();

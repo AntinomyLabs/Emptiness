@@ -1,4 +1,4 @@
-//! Greys on near black, and their inverse for a light terminal. A few quiet hues for code.
+//! Greys on near black, and their inverse for a light terminal, with a few quiet hues.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -23,8 +23,10 @@ pub struct Theme {
     rule: Rgb,
     /// How strong a filled block is, as a shade.
     pub block: u8,
-    keyword: Hue,
-    literal: Hue,
+    azure: Hue,
+    ochre: Hue,
+    jade: Hue,
+    lotus: Hue,
     added: Hue,
     removed: Hue,
     added_ground: Hue,
@@ -40,11 +42,13 @@ impl Theme {
             paper: (0x08, 0x09, 0x0a),
             ink: (0xeb, 0xec, 0xec),
             mute: (0x8f, 0x92, 0x94),
-            dim: (0x55, 0x58, 0x5a),
+            dim: (0x6a, 0x6e, 0x71),
             rule: (0x2e, 0x2f, 0x31),
             block: 32,
-            keyword: ((0x9c, 0xb4, 0xe4), 110),
-            literal: ((0xd4, 0xb6, 0x82), 180),
+            azure: ((0x9c, 0xb4, 0xe4), 110),
+            ochre: ((0xd4, 0xb6, 0x82), 180),
+            jade: ((0x88, 0xc7, 0xb0), 115),
+            lotus: ((0xc4, 0xac, 0xdb), 182),
             added: ((0x7e, 0xc9, 0x8f), 114),
             removed: ((0xe6, 0x7f, 0x7f), 174),
             added_ground: ((0x10, 0x28, 0x19), 22),
@@ -60,11 +64,13 @@ impl Theme {
             paper: (0xff, 0xff, 0xff),
             ink: (0x08, 0x09, 0x0a),
             mute: (0x66, 0x69, 0x6b),
-            dim: (0x98, 0x9b, 0x9d),
+            dim: (0x82, 0x86, 0x88),
             rule: (0xd4, 0xd5, 0xd6),
             block: 20,
-            keyword: ((0x33, 0x56, 0xa8), 25),
-            literal: ((0x8f, 0x5a, 0x0c), 94),
+            azure: ((0x33, 0x56, 0xa8), 25),
+            ochre: ((0x8f, 0x5a, 0x0c), 94),
+            jade: ((0x00, 0x6f, 0x55), 29),
+            lotus: ((0x6d, 0x4d, 0x89), 96),
             added: ((0x1a, 0x7f, 0x37), 28),
             removed: ((0xc4, 0x2b, 0x32), 160),
             added_ground: ((0xdd, 0xf7, 0xe3), 194),
@@ -77,13 +83,17 @@ impl Theme {
 
     /// `EMPTINESS_THEME=light|dark`, or else what the terminal says its background is in its `answer`.
     pub fn detect(answer: &str) -> Self {
+        let ground = parse(answer);
+        let is_light = |(r, g, b): Rgb| r as u32 * 3 + g as u32 * 6 + b as u32 > 1280;
         let light = match std::env::var("EMPTINESS_THEME").as_deref() {
             Ok("light") => true,
             Ok("dark") => false,
-            _ => parse(answer).is_some_and(|(r, g, b)| r as u32 * 3 + g as u32 * 6 + b as u32 > 1280),
+            _ => ground.is_some_and(is_light),
         };
         let exact = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
-        Self { exact, ..if light { Self::light() } else { Self::dark() } }
+        let theme = if light { Self::light() } else { Self::dark() };
+        // Shades are mixed with the background that is there.
+        Self { exact, paper: ground.filter(|g| is_light(*g) == light).unwrap_or(theme.paper), ..theme }
     }
 
     pub fn ground(&self) -> [u8; 3] {
@@ -96,8 +106,10 @@ impl Theme {
             if self.exact { format!("2;{r};{g};{b}") } else { format!("5;{index}") }
         };
         let (r, g, b) = match ink {
-            Ink::Keyword => return hue(self.keyword),
-            Ink::Literal => return hue(self.literal),
+            Ink::Azure => return hue(self.azure),
+            Ink::Ochre => return hue(self.ochre),
+            Ink::Jade => return hue(self.jade),
+            Ink::Lotus => return hue(self.lotus),
             Ink::Added => return hue(self.added),
             Ink::Removed => return hue(self.removed),
             Ink::AddedGround => return hue(self.added_ground),

@@ -27,7 +27,7 @@ pub async fn interactive(mut host: Host, options: Options) -> Result<(), String>
         _ = ended() => Ok(()),
     };
     drop(raw);
-    result
+    result.and(host.agent.keep_cost().map_err(|e| e.to_string()))
 }
 
 async fn run(host: &mut Host, options: Options) -> io::Result<()> {
@@ -47,7 +47,10 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
         let action = match message.take_if(|_| !ui.leaving) {
             _ if ui.leaving => Action::Quit,
             Some(text) => Action::Send(text),
-            None => ui.next_action(host.agent.next_end()).await?,
+            None => {
+                let aside = host.agent.on_the_side();
+                ui.next_action(aside, host.agent.next_end()).await?
+            }
         };
         match action {
             Action::Quit if commands::leave_jobs(&mut ui, host).await? => break,
@@ -108,6 +111,10 @@ async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<()> {
         ui.app.restore_queued();
     }
     ui.app.sync(&host.agent);
+    // After a failure the next request would most likely fail too.
+    if matches!(end, End::Done | End::Interrupted) {
+        ui.app.rest();
+    }
     ui.app.end_turn(end);
     Ok(())
 }

@@ -1,21 +1,30 @@
 //! What goes into the scrollback: messages, answers, commands, and what the program itself has to say.
 
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 use std::time::Duration;
 
 use emptiness_core::agent::from_harness;
 use emptiness_core::provider::Usage;
-use emptiness_core::{Answer, Edit, Finished, Miss, Record, Remedy, picture};
+use emptiness_core::{Answer, Edit, Finished, Miss, Record, Remedy};
 
-use super::entry::{Entry, Unfolded};
-use super::{App, Block};
+use super::entry::{Entry, OUTPUT_ROWS, Unfolded};
+use super::work::Work;
+use super::{App, Block, Fold, LookBack, Writing};
 use crate::diff::Diff;
-use crate::format::{advice, dollars, indented, names, short};
+use crate::format::{advice, dollars, indented, names, seconds, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
+use crate::motion;
+use crate::tail::Tail;
 
 /// How many of the person's own messages are named when the model removes them.
 const MAX_FORGOTTEN: usize = 3;
+/// How many entries can be opened by a click, the latest of all.
+const MOST_FOLDS: usize = 5000;
+/// A turn that was shorter needs no word on how long it took.
+const WORTH_A_LINE: Duration = Duration::from_secs(5);
 
 impl<W: Write> App<W> {
     pub fn print(&mut self, lines: impl IntoIterator<Item = Line>) {
@@ -36,33 +45,75 @@ impl<W: Write> App<W> {
     pub(super) fn print_command(&mut self, mut done: Finished) {
         self.end_stream();
         self.start_block(Block::Command);
-        let diffs = std::mem::take(&mut done.changes).iter().map(|c| Diff::of(c, &self.agent.cwd)).collect();
-        self.pending.push(Entry::Command(done, diffs));
+        if let Some(work) = &mut self.work {
+            work.commands += 1;
+        }
+        let diffs: Vec<Diff> = std::mem::take(&mut done.changes).iter().map(|c| Diff::of(c, &self.agent.cwd)).collect();
+        let printed = done.output.as_deref().map(|file| Tail::of(file, OUTPUT_ROWS)).unwrap_or_default();
+        let last = Tail { lines: std::mem::take(&mut done.last), ..Tail::default() };
+        let tail = if printed.lines.is_empty() { last } else { printed };
+        if !(tail.lines.is_empty() && diffs.is_empty() && done.pictures.is_empty()) {
+            self.last_block = Block::Other;
+        }
+        self.pending.push(Entry::Command(Box::new(done), diffs, tail));
     }
 
-    /// Prints a thought that is over, before something of the kind `next`.
+    /// Prints a thought that is over, before something of the kind `next`. A command stands close below it.
     pub(super) fn print_thought(&mut self, text: String, took: Duration, next: Block) {
         self.end_stream();
-        let between_commands = next == Block::Command && self.last_block == Block::Command;
-        self.thought_for = Some(self.thought_for.unwrap_or_default() + took);
-        self.pending.push(Entry::Thought { text, took, between_commands });
+        let apart = self.last_block != Block::Nothing;
+        self.pending.push(Entry::Thought { text, took, apart });
+        self.last_block = next;
     }
 
     pub(super) fn end_thought(&mut self, next: Block) {
-        if let Some((text, took)) = self.work.as_mut().and_then(|w| w.take_thought()) {
+        let Some(work) = &mut self.work else { return };
+        if let Some((text, took)) = work.take_thought() {
             self.print_thought(text, took, next);
         }
-        if next == Block::Other
-            && let Some(took) = self.thought_for.take()
-        {
-            self.pending.push(Entry::FoldedThoughts(took));
+    }
+
+    /// Gives an entry that folds a number, under which it can be opened and closed.
+    pub(super) fn keep_entry(&mut self, entry: Entry) -> Entry {
+        if !entry.folds() {
+            return entry;
+        }
+        self.last_fold += 1;
+        self.folds.insert(self.last_fold, Fold { entry: Rc::new(entry), open: None, images: RefCell::default() });
+        Entry::Kept(self.last_fold)
+    }
+
+    /// The rows of an entry as it is to be seen now.
+    pub(super) fn rows_of(&self, entry: &Entry) -> Vec<Line> {
+        let Entry::Kept(number) = entry else {
+            return self.with_images(entry.lines(entry.is_open(self.unfolded), 0, self.width), &RefCell::default());
+        };
+        let Some(fold) = self.folds.get(number) else { return Vec::new() };
+        let open = fold.open.unwrap_or_else(|| fold.entry.is_open(self.unfolded));
+        let mut rows = self.with_images(fold.entry.lines(open, *number, self.width), &fold.images);
+        rows.iter_mut().for_each(|row| row.entry = Some(*number));
+        rows
+    }
+
+    /// Opens or closes one entry where it stands.
+    pub(super) fn turn_over(&mut self, number: u32) {
+        let unfolded = self.unfolded;
+        let Some(fold) = self.folds.get_mut(&number) else { return };
+        fold.open = Some(!fold.open.unwrap_or_else(|| fold.entry.is_open(unfolded)));
+        let rows = self.rows_of(&Entry::Kept(number));
+        let Some(window) = &mut self.screen.window else { return };
+        let more = window.rewrite(number, rows);
+        if self.printed.iter().any(|entry| matches!(entry, Entry::Kept(n) if *n == number)) {
+            self.printed_rows = self.printed_rows.saturating_add_signed(more);
         }
     }
 
     /// The person said something new: what is in the window stays as it is from now on.
     pub(super) fn begin_message(&mut self) {
         self.pending.push(Entry::Turn);
-        self.thought_for = None;
+        while self.folds.len() > MOST_FOLDS {
+            self.folds.pop_first();
+        }
     }
 
     /// Folds or unfolds, in what was printed since the person's last message and in everything to come.
@@ -71,6 +122,14 @@ impl<W: Write> App<W> {
         self.screen.replace(std::mem::take(&mut self.printed_rows));
         self.printed.append(&mut self.pending);
         self.pending = std::mem::take(&mut self.printed);
+        // What was opened or closed by itself goes with the rest.
+        for entry in &self.pending {
+            if let Entry::Kept(number) = entry
+                && let Some(fold) = self.folds.get_mut(number)
+            {
+                fold.open = None;
+            }
+        }
     }
 
     pub(super) fn start_block(&mut self, next: Block) {
@@ -87,7 +146,7 @@ impl<W: Write> App<W> {
 
     /// Prints text under a label, as everything the program itself has to say.
     pub fn notice(&mut self, label: &str, text: &str) {
-        let mut lines = vec![Line::of(format!("■ {}", label.to_uppercase()), Ink::Full)];
+        let mut lines = vec![Line::of("■ ", Ink::Azure).with(label.to_uppercase(), Ink::Full)];
         for line in text.lines() {
             lines.extend(indented(line, Ink::Mute, self.width));
         }
@@ -100,34 +159,51 @@ impl<W: Write> App<W> {
             return self.notice("a command is over", news);
         }
         self.turns += 1;
-        let number = Line::of(format!("({:02})", self.turns), Ink::Dim);
-        let bold = Style { bold: true, ..Style::default() };
-        let rule = Line::of("─".repeat(self.width), Ink::Rule);
-        self.print([rule, Line::of("■ YOU", bold).and_right(number, self.width)]);
-        self.pending.push(Entry::Said(text.trim_end().into()));
+        self.end_stream();
+        self.start_block(Block::Other);
+        self.pending.push(Entry::Said(text.trim_end().into(), self.turns));
+        self.dirty = true;
     }
 
-    /// The answer to a question on the side.
-    pub(super) fn print_aside(&mut self, answer: &Answer) {
-        let head =
-            Line::of("○ BY THE WAY  ", Ink::Mute).with(picture::shown(&answer.question), Ink::Dim).cut(self.width);
-        let mut lines = vec![head];
-        match &answer.text {
-            Ok(text) => {
-                let mut stream = Stream::new(Ink::Mute);
-                stream.push(text);
-                lines.extend(stream.finish(self.width));
-            }
-            Err(why) => {
-                lines.extend(indented(why, Ink::Dim, self.width));
-                lines.extend(answer.remedy.map(advice).into_iter().flat_map(|a| indented(a, Ink::Dim, self.width)));
-            }
+    /// What a turn took, below its answer.
+    pub(super) fn print_effort(&mut self, work: &Work) {
+        let took = work.since.elapsed();
+        if took < WORTH_A_LINE || work.quiet {
+            return;
         }
-        self.print(lines);
+        let commands = match work.commands {
+            0 => String::new(),
+            1 => "   1 COMMAND".into(),
+            n => format!("   {n} COMMANDS"),
+        };
+        let cost = dollars(self.agent.meter.cost - work.cost);
+        self.put([Line::of(format!("  {}{commands}   {cost}", seconds(took)), Ink::Dim)]);
+    }
+
+    /// Where things stand, for someone who comes back. If nobody wanted it, nobody has to know that there is none, and
+    /// after the next turn it would be of the past.
+    pub fn print_recap(&mut self, answer: &Answer, asked: &LookBack) {
+        if asked.images != self.agent.images {
+            return; // of another session
+        }
+        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + answer.cost, true);
+        if !asked.wanted && (answer.text.is_err() || self.work.is_some() || self.turns != asked.turn) {
+            return;
+        }
+        if asked.wanted {
+            self.hint = None;
+        }
+        let text = match &answer.text {
+            Ok(text) => text,
+            Err(why) => return self.notice("recap", why),
+        };
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = Line::of("RECAP  ", Ink::Ochre).with(words, Ink::Mute);
+        self.print(line.wrap(self.width, &Line::of("○ ", Ink::Ochre), &Line::of("  ", Ink::Full)));
     }
 
     pub(super) fn write_stream(&mut self, text: &str, update: bool) {
-        if self.stream.as_ref().is_none_or(|s| s.1 != update) {
+        if self.stream.as_ref().is_none_or(|s| s.update != update) {
             // Nothing is printed for a piece that is only white space.
             if text.trim().is_empty() {
                 return;
@@ -137,20 +213,30 @@ impl<W: Write> App<W> {
                 self.end_thought(Block::Other);
             }
             self.start_block(Block::Other);
-            self.stream = Some((Stream::new(if update { Ink::Mute } else { Ink::Full }), update));
+            let stream = Stream::new(if update { Ink::Mute } else { Ink::Full });
+            self.stream = Some(Writing { stream, update, coming: String::new() });
         }
-        if let Some((stream, _)) = &mut self.stream {
-            stream.push(text);
+        if let Some(writing) = &mut self.stream {
+            writing.coming.push_str(text);
+        }
+    }
+
+    /// Shows a little more of what has arrived.
+    pub(super) fn write_on(&mut self) {
+        let Some(writing) = &mut self.stream else { return };
+        let end = if self.animated { motion::pace(&writing.coming) } else { writing.coming.len() };
+        writing.stream.push(&writing.coming[..end]);
+        writing.coming.drain(..end);
+        let settled = writing.stream.settle(self.width);
+        if !settled.is_empty() {
+            self.put(settled);
         }
     }
 
     pub(super) fn end_stream(&mut self) {
-        if let Some((mut stream, _)) = self.stream.take() {
-            self.put(stream.finish(self.width));
-        }
-        // They did not break into the text.
-        for answer in std::mem::take(&mut self.answers) {
-            self.print_aside(&answer);
+        if let Some(mut writing) = self.stream.take() {
+            writing.stream.push(&writing.coming);
+            self.put(writing.stream.finish(self.width));
         }
     }
 
@@ -165,19 +251,23 @@ impl<W: Write> App<W> {
             _ => "REWRITTEN",
         };
         let change = format!("{:+.0}%", (after - before) / before.max(1.0) * 100.0).replace('-', "−");
-        let line = Line::of(format!("○ {verb}  "), Style { bold: true, ..Style::default() })
+        let more = if edit.summary.is_some() || !edit.removed.is_empty() { "  ⋯" } else { "" };
+        let line = Line::of(format!("○ {verb}  "), Style { ink: Ink::Ochre, bold: true, ..Style::default() })
             .with(format!("{} → {}", short(before as u64), short(after as u64)), Ink::Full)
-            .with(format!("  {} → {} MESSAGES", edit.messages_before, edit.messages_after), Ink::Dim)
+            .with(format!("  {} → {} MESSAGES{more}", edit.messages_before, edit.messages_after), Ink::Dim)
             .and_right(Line::of(change, Ink::Full), self.width);
         let mut lines = vec![line];
         if !by_person {
             lines.extend(self.forgotten(edit));
         }
-        self.print(lines);
         let width = self.width;
-        let summary = edit.summary.iter().flat_map(|text| indented(text, Ink::Dim, width));
+        let summary = edit.summary.iter().flat_map(|text| indented(text, Ink::Mute, width));
         let removed = edit.removed.iter().map(|r| Line::of(format!("  − {r}"), Ink::Mute).cut(width));
-        self.pending.push(Entry::Details(summary.chain(removed).collect()));
+        let more = summary.chain(removed).collect();
+        self.end_stream();
+        self.start_block(Block::Other);
+        self.pending.push(Entry::More(lines, more));
+        self.dirty = true;
     }
 
     /// What the person said and the model will not see again. A wish could be among it, so this is never folded.
@@ -197,7 +287,7 @@ impl<W: Write> App<W> {
     /// Part of the context had to be paid in full, which nothing else on the screen explains.
     pub(super) fn print_miss(&mut self, miss: &Miss) {
         let paid = format!("{} TOKENS PAID IN FULL AGAIN, {}", short(miss.tokens), dollars(miss.cost));
-        let mut lines = vec![Line::of("○ CACHE MISSED  ", Ink::Full).with(paid, Ink::Mute).cut(self.width)];
+        let mut lines = vec![Line::of("○ CACHE MISSED  ", Ink::Ochre).with(paid, Ink::Mute).cut(self.width)];
         lines.extend(indented(&miss.why, Ink::Dim, self.width));
         self.print(lines);
     }
@@ -209,7 +299,7 @@ impl<W: Write> App<W> {
     }
 
     pub(super) fn print_stopped(&mut self, why: &str, remedy: Option<Remedy>) {
-        let mut lines = vec![Line::of(" STOPPED ", Style { invert: true, ..Style::default() })];
+        let mut lines = vec![Line::of(" STOPPED ", Style { ink: Ink::Removed, invert: true, ..Style::default() })];
         lines.extend(why.lines().flat_map(|l| indented(l, Ink::Full, self.width)));
         lines.extend(remedy.map(advice).into_iter().flat_map(|a| indented(a, Ink::Mute, self.width)));
         self.print(lines);
@@ -271,7 +361,8 @@ impl<W: Write> App<W> {
 
     /// Everything that was to be printed, as text with colours.
     pub fn into_text(mut self) -> Vec<u8> {
-        let lines: Vec<Line> = self.pending.iter().flat_map(|e| e.lines(self.unfolded, self.width)).collect();
+        let lines: Vec<Line> =
+            self.pending.iter().flat_map(|e| e.lines(e.is_open(self.unfolded), 0, self.width)).collect();
         self.screen.text(&lines)
     }
 }

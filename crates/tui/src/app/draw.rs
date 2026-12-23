@@ -1,47 +1,67 @@
 //! The part of the screen that changes: the work under way, the input, and the line below it.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use emptiness_core::picture;
 
 use super::entry::Entry;
 use super::keys::KEYS;
+use super::side::color_prompt;
 use super::suggest::Suggest;
 use super::{App, Block, MAX_LIST_ROWS, Opening};
 use crate::format::{dollars, help, indent, short};
-use crate::input::INDENT;
-use crate::line::{Ink, Line, Picture};
+use crate::input::{INDENT, ROWS};
+use crate::line::{Click, Ink, Line, Picture};
+use crate::motion;
 use crate::opening::{STILL, circle};
-use crate::thumbnail::{Place, Thumbnail};
+use crate::thumbnail::{MARGIN, Place, Thumbnail};
 
+/// What is in the line above the input when the end is out of sight.
+const LATEST: &str = " ↓ LATEST ";
 /// How long the circle moves after the last key.
 const ANIMATE_FOR: Duration = Duration::from_secs(120);
+/// Between two frames, after a key or a turn of the wheel, and while something moves by itself.
+const FASTEST: Duration = Duration::from_millis(8);
+const SMOOTH: Duration = Duration::from_millis(16);
 
 impl<W: Write> App<W> {
     /// When the screen should be drawn next. `None` while nothing moves: an idle program does no work at all.
     pub fn next_draw(&self) -> Option<Instant> {
+        let gliding = self.screen.window.as_ref().is_some_and(|w| w.is_gliding()) || self.side.is_gliding();
         let wait = match &self.work {
-            _ if self.dirty => 16,
-            _ if self.drawn_context != self.agent.meter.context as f64 => 33,
-            _ if self.files.busy() => 30,
-            _ if self.is_animating() => 50,
-            _ if self.question.is_some() => return None,
-            Some(w) if w.running.is_some() => 250,
-            Some(_) => 500,
-            None => return None,
+            _ if self.dirty || gliding => FASTEST,
+            _ if self.stream.as_ref().is_some_and(|s| !s.coming.is_empty()) => SMOOTH,
+            _ if self.drawn_context != self.agent.meter.context as f64 => SMOOTH,
+            _ if self.side.open && self.side.is_writing() => SMOOTH,
+            _ if self.side.open && self.side.is_waiting() && self.moves() => motion::FRAME,
+            _ if self.files.busy() => Duration::from_millis(30),
+            _ if self.is_animating() => Duration::from_millis(50),
+            _ if self.question.is_some() => return self.hint_ends,
+            Some(_) if self.moves() => motion::FRAME,
+            Some(w) if w.running.is_some() => Duration::from_millis(250),
+            Some(_) => Duration::from_millis(500),
+            None => return self.hint_ends,
         };
-        Some(self.last_draw + Duration::from_millis(wait))
+        Some(self.last_draw + wait)
+    }
+
+    /// Whether what is under way is shown moving: for someone who looks at it.
+    fn moves(&self) -> bool {
+        self.animated && self.focused
     }
 
     pub fn draw(&mut self) -> io::Result<()> {
         self.move_meter();
-        if let Some((stream, _)) = &mut self.stream {
-            let settled = stream.settle(self.width);
-            if !settled.is_empty() {
-                self.put(settled);
-            }
+        self.write_on();
+        if let Some(work) = &mut self.work {
+            work.look();
+        }
+        if self.hint_ends.take_if(|end| *end <= Instant::now()).is_some() {
+            self.hint = None;
         }
         let mut done = Vec::new();
         for entry in std::mem::take(&mut self.pending) {
@@ -50,7 +70,8 @@ impl<W: Write> App<W> {
                 self.printed_rows = 0;
                 self.screen.settle();
             }
-            let lines = self.with_images(entry.lines(self.unfolded, self.width));
+            let entry = self.keep_entry(entry);
+            let lines = self.rows_of(&entry);
             self.printed_rows += lines.len();
             done.extend(lines);
             self.printed.push(entry);
@@ -63,16 +84,29 @@ impl<W: Write> App<W> {
         if let Some(asked) = self.question.as_ref().filter(|a| !a.is_secret()) {
             (row, column) = (lines.len().saturating_sub(asked.rows_below_choice()), 0);
         }
+        let pinned = bottom.len();
         lines.extend(bottom);
-        self.screen.draw(&done, lines, (row, column))?;
+        if self.side.open {
+            let waits = self.question.is_some() || self.picker.is_some();
+            self.screen.pane = Some(self.side.pane(self.moves(), waits));
+        }
+        self.screen.draw(&done, lines, pinned, (row, column))?;
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
     }
 
-    /// Puts the images in their places.
-    fn with_images(&self, lines: Vec<Line>) -> Vec<Line> {
+    /// Puts the images in their places. Those that were `made` before stay, if they still fit: it takes long to read one,
+    /// and the file may have another in it by now.
+    pub(super) fn with_images(&self, lines: Vec<Line>, made: &RefCell<Vec<Weak<Thumbnail>>>) -> Vec<Line> {
+        let fits = |image: &Rc<Thumbnail>| image.columns + 2 * MARGIN <= self.width;
+        let mut before = made.take().into_iter();
         let rows = |line: Line| match line.picture() {
-            Some(Picture::In(file)) => self.image(file).map(Thumbnail::lines).unwrap_or_default(),
+            Some(Picture::In(file)) => {
+                let same = before.next().and_then(|image| image.upgrade()).filter(fits);
+                let image = same.or_else(|| self.image(file).map(Rc::new));
+                made.borrow_mut().push(image.as_ref().map(Rc::downgrade).unwrap_or_default());
+                image.map(Thumbnail::lines).unwrap_or_default()
+            }
             _ => vec![line],
         };
         lines.into_iter().flat_map(rows).collect()
@@ -95,7 +129,7 @@ impl<W: Write> App<W> {
     /// Brings the line that shows the context closer to where it belongs.
     fn move_meter(&mut self) {
         let target = self.agent.meter.context as f64;
-        self.drawn_context += (target - self.drawn_context) * 0.3;
+        self.drawn_context += (target - self.drawn_context) * 0.2;
         if (target - self.drawn_context).abs() < self.agent.meter.window as f64 / self.width.max(1) as f64 / 4.0 {
             self.drawn_context = target;
         }
@@ -107,9 +141,9 @@ impl<W: Write> App<W> {
             Some(opening) => self.opening_lines(opening),
             None => self.activity(room),
         };
-        if let Some((stream, _)) = &self.stream {
+        if let Some(writing) = &self.stream {
             // The end of the text stays in sight.
-            let mut text = stream.tail(self.width);
+            let mut text = writing.stream.tail(self.width);
             text.retain(|line| line.picture().is_none());
             text.drain(..text.len().saturating_sub(room.saturating_sub(lines.len())));
             text.append(&mut lines);
@@ -143,7 +177,11 @@ impl<W: Write> App<W> {
                     Some(_) => "Add a message while it works",
                     None => "Describe a task   / commands   @ files   ! run   ? keys",
                 };
-                self.input.view(self.width, placeholder)
+                let (mut input, at) = self.input.view(self.width, ROWS, placeholder);
+                if self.side.focused {
+                    color_prompt(&mut input, Ink::Dim);
+                }
+                (input, at)
             }
         };
         let rows = rows(input.len());
@@ -168,20 +206,35 @@ impl<W: Write> App<W> {
         lines
     }
 
-    /// The line above the input is the context: the bright part is in use.
+    /// The line above the input is the context: the bright part is in use. Its colour says how much that is. When the end
+    /// is out of sight, the way back is in it.
     fn rule(&self) -> Line {
-        let used = (self.drawn_context / self.agent.meter.window as f64 * self.width as f64).ceil() as usize;
-        let used = used.min(self.width);
-        Line::of("─".repeat(used), Ink::Full).with("─".repeat(self.width - used), Ink::Rule)
+        let share = self.drawn_context / self.agent.meter.window as f64;
+        let used = ((share * self.width as f64).ceil() as usize).min(self.width);
+        let ink = match share {
+            0.9.. => Ink::Removed,
+            0.5.. => Ink::Ochre,
+            _ => Ink::Azure,
+        };
+        let line = Line::of("─".repeat(used), ink).with("─".repeat(self.width - used), Ink::Rule);
+        if !self.screen.window.as_ref().is_some_and(|w| w.is_away()) || self.width < LATEST.len() + 4 {
+            return line;
+        }
+        let room = self.width - LATEST.chars().count() - 2;
+        let mut whole = line.part(0, room).with(LATEST, Ink::Azure);
+        whole.append(line.part(self.width - 2, self.width));
+        whole.on_click(Click::Latest)
     }
 
     fn footer(&mut self, rows: usize) -> Vec<Line> {
         if let Some(hint) = &self.hint {
-            return vec![indent().with(hint, Ink::Full).cut(self.width)];
+            return vec![
+                indent().with(hint, if self.hint_ends.is_some() { Ink::Jade } else { Ink::Full }).cut(self.width),
+            ];
         }
         if self.show_keys {
             let keys = KEYS.iter().take(rows);
-            let line = |k: &(&str, &str)| indent().with(format!("{:<14}", k.0), Ink::Full).with(k.1, Ink::Mute);
+            let line = |k: &(&str, &str)| indent().with(format!("{:<14}", k.0), Ink::Azure).with(k.1, Ink::Mute);
             return keys.map(|k| line(k).cut(self.width)).collect();
         }
         let enter = match self.suggesting {
@@ -195,13 +248,13 @@ impl<W: Write> App<W> {
             lines.push(help(enter, "esc close").cut(self.width));
             return lines;
         }
-        let model = Line::of(self.agent.model.to_uppercase(), Ink::Mute)
+        let model = Line::of(self.agent.model.to_uppercase(), Ink::Azure)
             .with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
         let mut reach = self.agent.reach.clone();
         match self.agent.jobs.iter().filter(|job| job.is_running()).count() {
             0 => {}
-            1 => reach = reach.with("   1 JOB", Ink::Mute),
-            n => reach = reach.with(format!("   {n} JOBS"), Ink::Mute),
+            1 => reach = reach.with("   1 JOB", Ink::Ochre),
+            n => reach = reach.with(format!("   {n} JOBS"), Ink::Ochre),
         }
         // In a narrow window the rest gives way: what commands may do is always there to read.
         let room = |right: &Line| self.width.saturating_sub(INDENT + reach.width() + right.width() + 5);
@@ -222,9 +275,10 @@ impl<W: Write> App<W> {
     /// The `size` of the context, how much of the last request came from the cache, and the cost.
     fn usage(&self, size: Line) -> Line {
         let rate = self.agent.meter.last.hit_rate();
-        let cache = rate.map(|rate| Line::of("CACHE ", Ink::Dim).with(format!("{rate:.1}%"), Ink::Mute));
+        let ink = |rate: f64| if rate >= 50.0 { Ink::Jade } else { Ink::Mute };
+        let cache = rate.map(|rate| Line::of("CACHE ", Ink::Dim).with(format!("{rate:.1}%"), ink(rate)));
         let mut line = size;
-        for part in cache.into_iter().chain([Line::of(dollars(self.agent.meter.cost), Ink::Mute)]) {
+        for part in cache.into_iter().chain([Line::of(dollars(self.agent.meter.cost), Ink::Ochre)]) {
             if line.width() > 0 {
                 line.push("   ", Ink::Dim.into());
             }
@@ -240,27 +294,18 @@ impl<W: Write> App<W> {
             return asked.lines(self.width, room, esc);
         }
         let mut lines = Vec::new();
-        let asked = self
-            .asked
-            .iter()
-            .map(|q| Line::of("↳ ASKING  ", Ink::Dim).with(picture::shown(q), Ink::Mute).cut(self.width));
-        let Some(work) = &self.work else {
-            lines.extend((!self.asked.is_empty()).then(Line::new));
-            lines.extend(asked);
-            return lines;
-        };
+        let Some(work) = &self.work else { return lines };
         // Commands stand close together.
         let joined = work.running.is_some() && self.last_block == Block::Command;
         if !joined && (self.stream.is_some() || self.last_block != Block::Nothing) {
             lines.push(Line::new());
         }
-        lines.extend(work.lines(self.unfolded, self.width));
+        lines.extend(work.lines(self.unfolded.thoughts, self.moves(), self.width));
         for text in self.agent.inbox.waiting() {
             let text = picture::shown(&text);
-            let next = Line::of("↳ NEXT  ", Ink::Dim).with(text.lines().next().unwrap_or_default(), Ink::Mute);
+            let next = Line::of("↳ NEXT  ", Ink::Azure).with(text.lines().next().unwrap_or_default(), Ink::Mute);
             lines.push(next.and_right(Line::of("(↑) EDIT", Ink::Dim), self.width));
         }
-        lines.extend(asked);
         lines
     }
 }

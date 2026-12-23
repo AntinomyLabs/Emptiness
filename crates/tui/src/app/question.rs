@@ -36,6 +36,11 @@ impl OpenQuestion {
         self.question.choices.is_empty()
     }
 
+    /// Goes to a choice.
+    pub(super) fn point(&mut self, choice: usize) {
+        self.menu.jump(choice);
+    }
+
     pub(super) fn paste(&mut self, text: &str) {
         self.last_key = Instant::now();
         if self.is_secret() {
@@ -94,6 +99,7 @@ impl<W: Write> App<W> {
         let rows = lines.len();
         self.print(lines);
         self.notify("Emptiness has a question");
+        self.show_end();
         let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
         let menu = Menu::new(items.collect());
         self.question = Some(OpenQuestion {
@@ -150,7 +156,7 @@ impl<W: Write> App<W> {
 /// What is asked, and why.
 fn heading(question: &Question, width: usize) -> Vec<Line> {
     // A command is only asked about when it wants more than the sandbox gives.
-    let ink = if question.command.is_some() { Ink::Caution } else { Ink::Full };
+    let ink = if question.command.is_some() { Ink::Caution } else { Ink::Azure };
     let bold = Style { ink, bold: true, ..Style::default() };
     let mut lines = vec![Line::of(format!("■ {}", question.title.to_uppercase()), bold)];
     for line in visible(&question.text).lines() {

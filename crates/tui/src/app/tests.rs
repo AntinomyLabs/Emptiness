@@ -1,6 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use emptiness_core::changes::{Change, Kind};
-use emptiness_core::{Access, Edit, Finished, Meter, Miss, Question, Record, Remedy};
+use emptiness_core::{Access, Answer, Edit, Finished, Meter, Miss, Question, Record, Remedy};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -24,7 +24,8 @@ fn rig(name: &str, rows: u16, cols: u16) -> Rig {
     let accounts = Accounts::with(&dir, emptiness_core::provider::all());
     let agent = Agent::new(accounts, session, Model::find("opus").unwrap(), "high", sandbox, events).unwrap();
     let screen = Screen::new(Vec::new(), Theme::dark(), cols as usize);
-    let app = App::new(screen, (cols as usize, rows as usize), &agent);
+    let mut app = App::new(screen, (cols as usize, rows as usize), &agent);
+    app.animated = false; // nothing depends on when it is looked at
     Rig { app, term: vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 1000) }
 }
 
@@ -55,6 +56,20 @@ impl Rig {
         let last = last.iter().map(|l| l.to_string()).collect();
         self.app.handle_event(Event::Finished(Finished { last, ..finished(ok) }));
     }
+}
+
+/// How a message of the person begins.
+const YOU: &str = "▎   ";
+
+/// The word for thinking is another one each time.
+fn thinking(lines: Vec<String>) -> Vec<String> {
+    let word = |line: String| match line.strip_prefix("■ ").and_then(|rest| rest.split_once("  ")) {
+        Some((word, rest)) if crate::motion::WORDS.contains(&word) => {
+            format!("■ THINKING{}", rest.trim_start())
+        }
+        _ => line,
+    };
+    lines.into_iter().map(word).collect()
 }
 
 fn finished(ok: bool) -> Finished {
@@ -98,17 +113,36 @@ fn the_mouse_scrolls_marks_and_clicks() {
     r.app.say_copied("All green.", Ok(()));
     assert_eq!(r.shown()[13], "  Copied 10 characters");
 
+    let ground = |r: &Rig, row, column| r.term.screen().cell(row, column).unwrap().bgcolor();
+    // Further back the input and what is below it stay where they are.
+    r.write("draft");
     for _ in 0..5 {
         mouse(&mut r, Mouse::ScrollUp, 3, 3);
     }
-    assert!(r.shown().iter().any(|l| l.starts_with("■ YOU")));
-    let command = r.shown().iter().position(|l| l.contains("cargo test")).unwrap() as u16;
-    mouse(&mut r, Mouse::Down(Left), command, 5);
-    mouse(&mut r, Mouse::Up(Left), command, 5);
-    assert!(!r.app.unfolded.commands, "that line names no key");
-    r.write("x");
-    r.press(KeyCode::Backspace);
-    assert!(r.shown()[12].starts_with("› Describe"), "a key goes back to the input");
+    let shown = r.shown();
+    assert!(shown[1].starts_with(YOU) && shown[12] == "› draft", "{shown:#?}");
+    assert!(shown[11].contains(" ↓ LATEST "), "{shown:#?}");
+    let said = shown.iter().position(|l| l == "▎ run the tests").unwrap() as u16;
+    assert!(ground(&r, said, 59) == ground(&r, said, 3) && ground(&r, said, 59) != ground(&r, said + 2, 59));
+    mouse(&mut r, Mouse::Down(Left), said, 0);
+    mouse(&mut r, Mouse::Drag(Left), said, 30);
+    mouse(&mut r, Mouse::Up(Left), said, 30);
+    let marked = r.app.marked.take().unwrap();
+    assert_eq!(marked, "run the tests");
+    r.app.say_copied(&marked, Ok(()));
+    assert_eq!(r.shown()[13], "  Copied 13 characters");
+    r.app.hint_ends = Some(Instant::now());
+    assert!(r.shown()[13].contains("WORKSPACE"), "it goes away by itself");
+
+    // A click in the input puts the cursor there, and one on the line above it goes back to the end.
+    mouse(&mut r, Mouse::Down(Left), 12, 4);
+    mouse(&mut r, Mouse::Up(Left), 12, 4);
+    r.enter("X");
+    assert_eq!(r.shown()[12], "› drXaft");
+    mouse(&mut r, Mouse::Down(Left), 11, 4);
+    mouse(&mut r, Mouse::Up(Left), 11, 4);
+    assert!(r.shown().iter().any(|l| l == "All green.") && !r.shown()[11].contains("LATEST"));
+    r.app.input.clear();
 
     r.app.give_mouse_back().unwrap();
     let shown = r.shown();
@@ -124,20 +158,22 @@ fn a_turn_from_start_to_end() {
     r.app.begin_turn("修一下测试");
     r.app.handle_event(Event::Thinking);
     assert_eq!(
-        r.shown(),
+        thinking(r.shown()),
         [
-            &"─".repeat(60),
-            "■ YOU                                                   (01)",
-            "  修一下测试",
+            "▎                                                      (01)",
+            "▎ 修一下测试",
+            "▎",
             "",
-            "■ THINKING                                    0S   (ESC) STOP",
+            "■ THINKING0S   (ESC) STOP",
             "",
             &"─".repeat(60),
             "› Add a message while it works",
             "  CLAUDE-OPUS-5-6 / HIGH   WORKSPACE          0 / 1M   $0.00"
         ]
-        .map(|s| s.replace("                                    0S", "                                   0S"))
     );
+    // The ground of the message goes to the edge.
+    let ground = |r: &Rig, row, column| r.term.screen().cell(row, column).unwrap().bgcolor();
+    assert!(ground(&r, 1, 59) == ground(&r, 1, 2) && ground(&r, 1, 59) != ground(&r, 3, 59));
     r.app.handle_event(Event::Update("Looking at the tests.".into()));
     r.command(false, &["test x ... FAILED"]);
     r.command(true, &[]);
@@ -159,7 +195,7 @@ fn a_turn_from_start_to_end() {
     r.app.end_turn(End::Done);
     let shown = r.shown();
     assert_eq!(
-        shown[3..19],
+        shown[3..20],
         [
             "",
             "Looking at the tests.",
@@ -167,10 +203,11 @@ fn a_turn_from_start_to_end() {
             "↳ Run the tests                               EXIT 101  1.2S",
             "  cargo test  +1 LINES",
             "  test x ... FAILED",
-            "↳ Run the tests                                 EXIT 0  1.2S",
+            "",
+            "↳ Run the tests                                         1.2S",
             "  cargo test  +1 LINES",
             "",
-            "○ EMPTIED  48.2K → 12.1K  30 → 8 MESSAGES               −75%",
+            "○ EMPTIED  48.2K → 12.1K  30 → 8 MESSAGES  ⋯            −75%",
             "  − YOU SAID  never touch the lock file",
             "",
             "All green.",
@@ -179,7 +216,7 @@ fn a_turn_from_start_to_end() {
             "",
         ]
     );
-    assert_eq!(shown.len(), 22, "{shown:#?}");
+    assert_eq!(shown.len(), 23, "{shown:#?}");
 }
 
 #[test]
@@ -197,10 +234,10 @@ fn a_long_answer_never_outgrows_the_screen() {
     r.term.screen_mut().set_scrollback(1000);
     let top = r.term.screen().contents();
     assert!(
-        top.contains("■ YOU") && top.contains("word0 word1"),
+        top.contains("▎ go") && top.contains("word0 word1"),
         "the beginning is in the terminal's own history: {top}"
     );
-    assert_eq!(top.matches("■ YOU").count(), 1);
+    assert_eq!(top.matches("▎ go").count(), 1);
 }
 
 #[test]
@@ -442,8 +479,9 @@ fn an_idle_screen_is_not_drawn() {
 
 #[test]
 fn the_first_screen_moves_until_something_is_said() {
-    let mut r = rig("opening", 34, 58);
+    let mut r = rig("opening", 36, 58);
     let note = "Edits files in this folder.".to_string();
+    r.app.animated = true;
     r.app.show_opening("~/project", std::slice::from_ref(&note));
     let shown = r.shown();
     let braille = |l: &String| l.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
@@ -456,13 +494,15 @@ fn the_first_screen_moves_until_something_is_said() {
 
     r.write("/");
     let shown = r.shown();
-    assert!(shown.len() <= 34 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
+    assert!(shown.len() <= 36 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
     assert!(shown.iter().any(|l| l.contains(&note)));
 
+    r.app.animated = false;
     r.app.begin_turn("hello");
     let shown = r.shown();
     let version = format!("○ Emptiness v{}", env!("CARGO_PKG_VERSION"));
-    assert_eq!(shown[..7], ["", &version, "  ~/project", "", "  Edits files in this folder.", "", &"─".repeat(58)]);
+    assert_eq!(shown[..6], ["", &version, "  ~/project", "", "  Edits files in this folder.", ""]);
+    assert!(shown[6].starts_with(YOU) && shown[7] == "▎ hello");
     r.term.screen_mut().set_scrollback(1000);
     let kept = r.term.screen().contents();
     assert!(!kept.lines().any(|l| braille(&l.to_string())), "the circle leaves nothing behind: {kept}");
@@ -596,31 +636,181 @@ fn thoughts_are_folded_and_open_in_their_place() {
     r.app.print([Line::of("before", Ink::Full)]);
     r.draw();
     thinking_turn(&mut r);
-    let command = ["↳ Run the tests                                 EXIT 0  1.2S", "  cargo test  +1 LINES"];
-    let folded = r.shown();
-    let marker = &format!("○ THOUGHT{}(CTRL+T) SHOW", " ".repeat(38));
-    let expected = [&["", command[0], command[1], command[0], command[1], "", marker, "", "Done.", ""][..]].concat();
-    assert_eq!(folded[5..15], expected);
+    let command = ["↳ Run the tests                                         1.2S", "  cargo test  +1 LINES"];
+    let folded = timeless(r.shown());
+    let expected =
+        [&["▸ First the tests."][..], &command, &["", "▸ Now"], &command, &["", "▸ It works.", "", "Done.", ""]];
+    let expected = expected.concat();
+    let from = folded.iter().position(|l| l == expected[0]).unwrap();
+    assert_eq!(folded[from..from + expected.len()], expected);
 
     ctrl(&mut r, 't');
-    let open = r.shown();
-    let thought = |text: &'static [&str]| [&["○ THOUGHT"][..], text].concat();
+    let open = timeless(r.shown());
     let expected = [
-        vec![""],
-        thought(&["  First the tests.", ""]),
-        command.to_vec(),
-        vec![""],
-        thought(&["  Now", "  the code.", ""]),
-        command.to_vec(),
-        vec![""],
-        thought(&["  It works.", "", "Done.", ""]),
+        &["▾ THOUGHT", "  First the tests."][..],
+        &command,
+        &["", "▾ THOUGHT", "  Now", "  the code."],
+        &command,
+        &["", "▾ THOUGHT", "  It works.", "", "Done.", ""],
     ];
-    assert_eq!(open[5..5 + expected.concat().len()], expected.concat());
-    assert_eq!(open.iter().filter(|l| *l == "before" || l.starts_with("■ YOU")).count(), 2, "nothing twice");
+    let expected = expected.concat();
+    assert_eq!(open[from..from + expected.len()], expected);
+    assert_eq!(open.iter().filter(|l| *l == "before" || *l == "▎ fix it").count(), 2, "nothing twice");
 
     ctrl(&mut r, 't');
     r.press(KeyCode::Left); // the hint goes away
+    assert_eq!(timeless(r.shown()), folded);
+}
+
+/// How long a thought took is not the same every time.
+fn timeless(lines: Vec<String>) -> Vec<String> {
+    let time = |l: String| {
+        if l.starts_with(['▸', '▾']) { l[..l.rfind("  ").unwrap_or(l.len())].trim_end().into() } else { l }
+    };
+    lines.into_iter().map(time).collect()
+}
+
+#[test]
+fn a_click_opens_one_thing_and_leaves_the_rest() {
+    use crossterm::event::MouseButton::Left;
+    let mut r = rig("click", 40, 60);
+    r.app.take_mouse();
+    thinking_turn(&mut r);
+    let click = |r: &mut Rig, text: &str| {
+        let row = r.shown().iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}")) as u16;
+        for kind in [MouseEventKind::Down(Left), MouseEventKind::Up(Left)] {
+            let event = MouseEvent { kind, row, column: 1, modifiers: KeyModifiers::NONE };
+            r.app.handle_terminal(Terminal::Mouse(event)).unwrap();
+        }
+    };
+    let folded = r.shown();
+    click(&mut r, "▸ Now");
+    let open = r.shown();
+    let at = open.iter().position(|l| l.starts_with("▾ THOUGHT")).unwrap();
+    assert_eq!(open[at + 1..at + 3], ["  Now", "  the code."]);
+    assert!(open.iter().any(|l| l.starts_with("▸ First")) && open.iter().any(|l| l.starts_with("▸ It works.")));
+    click(&mut r, "▾ THOUGHT");
     assert_eq!(r.shown(), folded);
+    click(&mut r, "cargo test");
+    assert!(r.shown().contains(&"  echo done".to_string()), "a command is there with all its lines");
+
+    // What was said before the last message can still be opened, and what is printed later stays in its place.
+    r.app.begin_turn("go on");
+    r.app.handle_event(Event::Thinking);
+    r.app.handle_event(Event::Thought("What next?\nThe docs.".into()));
+    assert!(!r.shown().contains(&"  The docs.".to_string()) || !r.shown().contains(&"  What next?".to_string()));
+    click(&mut r, "The docs.");
+    assert!(r.shown().contains(&"  What next?".to_string()), "the thought under way opens too");
+    click(&mut r, "▸ First");
+    r.app.handle_event(Event::Writing(String::new()));
+    r.command(true, &[]);
+    r.app.handle_event(Event::Thinking);
+    r.app.handle_event(Event::Thought("One.\nTwo.".into()));
+    assert!(r.shown().contains(&"  One.".to_string()), "and so do those after it");
+    r.app.handle_event(Event::Text("Fine.".into()));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    let at = |text: &str| shown.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
+    assert!(at("  First the tests.") < at("▎ go on") && at("▎ go on") < at("▸ One."), "it is folded once it is over");
+    ctrl(&mut r, 't');
+    ctrl(&mut r, 't');
+    let shown = r.shown();
+    assert_eq!(shown.iter().filter(|l| *l == "▎ go on").count(), 1, "{shown:#?}");
+    assert!(shown.iter().any(|l| l.starts_with("▸ What next?")) && shown.contains(&"  First the tests.".to_string()));
+}
+
+#[test]
+fn another_width_lays_everything_out_anew_and_folding_still_finds_it() {
+    let mut r = rig("anew", 60, 60);
+    r.app.take_mouse();
+    r.app.print([Line::of("before", Ink::Full)]);
+    thinking_turn(&mut r);
+    r.draw();
+    r.term.screen_mut().set_size(60.try_into().unwrap(), 40.try_into().unwrap());
+    r.app.handle_terminal(Terminal::Resize(40, 60)).unwrap();
+    let shown = r.shown();
+    assert!(shown.iter().any(|l| l == "▎                                  (01)"), "{shown:#?}");
+    assert!(shown.contains(&"↳ Run the tests                     1.2S".to_string()), "{shown:#?}");
+    ctrl(&mut r, 't');
+    let shown = r.shown();
+    assert_eq!(shown.iter().filter(|l| *l == "▎ fix it" || *l == "before").count(), 2, "{shown:#?}");
+    assert_eq!(shown.iter().filter(|l| l.starts_with("▾ THOUGHT")).count(), 3);
+}
+
+#[test]
+fn the_end_of_an_output_is_shown_and_a_click_has_more() {
+    let mut r = rig("output", 40, 60);
+    let file = r.app.agent.cwd.join("output.txt");
+    std::fs::write(&file, (1..=12).map(|n| format!("test {n} ... \x1b[32mok\x1b[0m\n")).collect::<String>()).unwrap();
+    r.app.begin_turn("test it");
+    let (command, description) = ("cargo test".to_string(), "Run the tests".to_string());
+    r.app.handle_event(Event::Started { command, description, output: file.clone() });
+    let live = r.shown();
+    assert!(
+        live.contains(&"  test 12 ... ok".to_string()) && !live.contains(&"  test 7 ... ok".to_string()),
+        "{live:#?}"
+    );
+    r.app.handle_event(Event::Finished(Finished { output: Some(file), ..finished(true) }));
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l == "  ⋯ 7 EARLIER LINES   (CTRL+O)").unwrap_or_else(|| panic!("{shown:#?}"));
+    assert_eq!((shown[at + 1].as_str(), shown[at + 5].as_str()), ("  test 8 ... ok", "  test 12 ... ok"));
+    ctrl(&mut r, 'o');
+    assert!(r.shown().contains(&"  test 1 ... ok".to_string()));
+}
+
+#[test]
+fn a_recap_comes_once_when_nobody_is_there() {
+    let mut r = rig("recap", 40, 60);
+    let ago = |r: &mut Rig, seconds| {
+        r.app.last_input = Instant::now() - Duration::from_secs(seconds);
+        r.app.rests = Some(r.app.last_input);
+    };
+    let cached = |r: &mut Rig, seconds| {
+        r.app.agent.cached_until = Some(SystemTime::now() + Duration::from_secs(seconds));
+    };
+    let is_due = |r: &Rig| r.app.recap_due().is_some_and(|due| due <= Instant::now());
+    r.app.begin_turn("go");
+    assert!(r.app.recap_due().is_none(), "it works");
+    r.app.rest();
+    r.app.end_turn(End::Done);
+    cached(&mut r, 290);
+    assert!(r.app.recap_due().is_some() && !is_due(&r));
+    cached(&mut r, 200);
+    assert!(r.app.recap_due().is_none(), "the last reply took so long that the cache is gone by then");
+    cached(&mut r, 50);
+    ago(&mut r, 241);
+    assert!(is_due(&r));
+    r.write("half a");
+    assert!(r.app.recap_due().is_none(), "they are writing");
+    r.app.input.clear();
+    ago(&mut r, 241);
+    assert!(is_due(&r));
+    // Nothing is in the cache any more, whatever a clock says that stood still while the computer slept.
+    r.app.agent.cached_until = Some(SystemTime::now() - Duration::from_secs(600));
+    assert!(r.app.recap_due().is_none());
+    r.app.agent.cached_until = None;
+    assert!(is_due(&r));
+
+    let answer = |text: Result<String, String>| Answer { question: String::new(), text, remedy: None, cost: 0.01 };
+    let asked = r.app.recap_begins(false);
+    assert!(r.app.recap_due().is_none(), "once is enough");
+    r.app.print_recap(&answer(Err("offline".into())), &asked);
+    assert!(!r.shown().iter().any(|l| l.contains("RECAP")), "nobody asked");
+    r.app.print_recap(&answer(Ok("You want the tests to pass.\nOne is left.".into())), &asked);
+    let shown = r.shown();
+    assert!(shown.contains(&"○ RECAP  You want the tests to pass. One is left.".to_string()), "{shown:#?}");
+    r.app.begin_turn("more");
+    r.app.end_turn(End::Done);
+    r.app.print_recap(&answer(Ok("Late.".into())), &asked);
+    assert!(!r.shown().iter().any(|l| l.contains("Late.")), "it is about the turn before");
+
+    // Asked for in one session, and there in the next.
+    let asked = r.app.recap_begins(true);
+    let cost = r.app.agent.meter.cost;
+    r.app.agent.images = "/another/session/images".into();
+    r.app.print_recap(&answer(Ok("Elsewhere.".into())), &asked);
+    assert!(!r.shown().iter().any(|l| l.contains("Elsewhere.")) && r.app.agent.meter.cost == cost);
 }
 
 #[test]
@@ -630,7 +820,7 @@ fn a_thought_is_shown_while_it_lasts_only_when_unfolded() {
     r.app.handle_event(Event::Thinking);
     r.app.handle_event(Event::Thought("First the tests, ".repeat(400) + "then the code."));
     let shown = |r: &mut Rig| r.shown().iter().any(|l| l.ends_with("then the code."));
-    assert!(!shown(&mut r) && r.shown().iter().any(|l| l.starts_with("■ THINKING   (CTRL+T) SHOW")));
+    assert!(!shown(&mut r) && r.shown().iter().any(|l| l.starts_with("  First the tests, First")));
     ctrl(&mut r, 't');
     assert!(shown(&mut r));
     // A reply that failed leaves nothing of its thoughts.
@@ -644,17 +834,17 @@ fn a_thought_is_shown_while_it_lasts_only_when_unfolded() {
 
 #[test]
 fn folding_after_the_window_changed_takes_nothing_else_away() {
-    let mut r = rig("fold-resize", 40, 60);
+    let mut r = rig("fold-resize", 50, 60);
     r.app.print([Line::of("before", Ink::Full)]);
     r.draw();
     thinking_turn(&mut r);
     r.draw();
-    r.app.handle_terminal(Terminal::Resize(60, 40)).unwrap();
+    r.app.handle_terminal(Terminal::Resize(60, 50)).unwrap();
     ctrl(&mut r, 't');
     assert!(r.shown().iter().any(|l| l == "before"));
     ctrl(&mut r, 'l');
     ctrl(&mut r, 't');
-    assert_eq!(r.shown().iter().filter(|l| l.starts_with("■ YOU")).count(), 1);
+    assert_eq!(r.shown().iter().filter(|l| l.starts_with(YOU)).count(), 1);
 }
 
 #[test]
@@ -681,12 +871,12 @@ fn a_command_is_shown_while_it_is_written_and_then_what_it_changed() {
     let shown = r.shown();
     let at = shown.iter().position(|l| l.starts_with("  cat > n.txt")).unwrap();
     assert_eq!(shown[at..at + 3], ["  cat > n.txt <<'EOF'  +21 LINES", "  n.txt  NEW  +20", "    1 + 1"]);
-    assert_eq!(shown[at + 13], "  +9 LINES                                     (CTRL+O) SHOW");
+    assert_eq!(shown[at + 13], "  ⋯ 9 MORE LINES   (CTRL+O)");
 
     ctrl(&mut r, 'o');
     let shown = r.shown();
     assert!(shown.contains(&"  EOF".into()) && shown.contains(&"   20 + 20".into()), "{shown:#?}");
-    assert!(!shown.iter().any(|l| l.contains("LINES")));
+    assert!(!shown.iter().any(|l| l.contains("MORE LINES")));
 }
 
 #[test]
@@ -711,7 +901,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     let miss = Miss { tokens: 99_323, cost: 0.0146, why: "nothing was sent for 39 min".into() };
     live.app.handle_event(Event::Missed(miss.clone()));
     live.app.end_turn(End::Stopped { why: "no balance".into(), remedy: Some(Remedy::SignIn) });
-    let shown = live.shown();
+    let shown = timeless(live.shown());
     let at = shown.iter().position(|l| l == "○ CACHE MISSED  99.3K TOKENS PAID IN FULL AGAIN, $0.015").unwrap();
     assert_eq!(shown[at + 1], "  nothing was sent for 39 min");
     assert!(shown.iter().any(|l| l.starts_with("○ SUMMARIZED  9K → 1K")), "{shown:#?}");
@@ -744,7 +934,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     ];
     let mut again = rig("again", 60, 60);
     again.app.replay(&records, 50);
-    assert_eq!(again.shown(), live.shown());
+    assert_eq!(timeless(again.shown()), shown);
 
     let mut last = rig("last", 60, 60);
     last.app.replay(&records, 1);
@@ -767,7 +957,7 @@ fn the_further_commands_reach_the_louder_it_is_said() {
     let dir = std::env::temp_dir();
     let mut sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
     let said = |sandbox: &Sandbox| -> Vec<(String, Ink)> {
-        reach(sandbox).0.iter().map(|s| (s.text.clone(), s.style.ink)).collect()
+        reach(sandbox).spans.iter().map(|s| (s.text.clone(), s.style.ink)).collect()
     };
     assert_eq!(said(&sandbox), [("WORKSPACE".into(), Ink::Mute)]);
     sandbox.outside.push("/Applications/Some App.app/Some App".into());
@@ -789,7 +979,7 @@ fn a_command_that_was_allowed_more_says_so() {
     let mut r = rig("allowed", 30, 90);
     r.app.begin_turn("go");
     r.app.handle_event(Event::Finished(Finished { access: Some(Access::Full), ..finished(true) }));
-    assert!(r.shown().iter().any(|l| l.ends_with("FULL ACCESS  EXIT 0  1.2S")), "{:#?}", r.shown());
+    assert!(r.shown().iter().any(|l| l.ends_with("FULL ACCESS  1.2S")), "{:#?}", r.shown());
 }
 
 #[test]
@@ -829,8 +1019,8 @@ fn a_long_paste_is_folded_and_sent_whole() {
 
     r.app.begin_turn(&whole);
     let shown = r.shown();
-    assert!(shown.iter().any(|l| l.contains("+101 LINES") && l.contains("(CTRL+O) SHOW")), "{shown:#?}");
-    assert!(shown.contains(&"  line 20".to_string()) && !shown.contains(&"  line 21".to_string()));
+    assert!(shown.contains(&"▎ ⋯ 101 MORE LINES   (CTRL+O)".to_string()), "{shown:#?}");
+    assert!(shown.contains(&"▎ line 20".to_string()) && !shown.contains(&"▎ line 21".to_string()));
     r.write(&"x".repeat(1500));
     assert!(r.shown().contains(&"› [Pasted 1500 characters]".to_string()));
     r.app.input.clear();
@@ -855,7 +1045,7 @@ fn a_picture_that_is_dropped_goes_with_the_message() {
     r.app.begin_turn(&said);
     let shown = r.shown();
     let at = shown.iter().position(|l| l.starts_with("  [Image 1]  ")).unwrap_or_else(|| panic!("{shown:#?}"));
-    assert_eq!((shown[at - 1].as_str(), shown[at + 1].as_str()), ("  what is [Image 1]?", "  ▀▀"), "{shown:#?}");
+    assert_eq!((shown[at - 2].as_str(), shown[at + 1].as_str()), ("▎ what is [Image 1]?", "  ▀▀"), "{shown:#?}");
     // Back from the history it is one character again.
     r.press(KeyCode::Up);
     r.press(KeyCode::Backspace);
@@ -925,31 +1115,173 @@ fn the_person_runs_a_command_themself() {
     assert_eq!(r.press(KeyCode::Enter), Some(Action::Send("![build](a.svg)".into())));
 }
 
+fn answered(question: &str, text: &str) -> Answer {
+    Answer { question: question.into(), text: Ok(text.into()), remedy: None, cost: 0.25 }
+}
+
+/// What is left and right of the line between the conversation and the talk on the side.
+fn halves(shown: &[String]) -> (Vec<String>, Vec<String>) {
+    let half = |line: &String| line.split_once(" │").map(|(a, b)| (a.trim_end().to_string(), b.trim().to_string()));
+    shown.iter().map(|line| half(line).unwrap_or_else(|| panic!("{line}: {shown:#?}"))).unzip()
+}
+
 #[test]
-fn something_is_asked_on_the_side_while_it_works() {
-    let mut r = rig("btw", 30, 60);
+fn a_talk_on_the_side_stands_beside_the_work() {
+    let mut r = rig("btw", 16, 120);
+    r.app.take_mouse();
     r.app.begin_turn("go");
+    r.write("/btw which file?");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/btw", "which file?".into())));
+    assert!(r.app.ask_beside("which file?").is_empty());
+    r.app.hear_beside("In `pa");
+    r.app.handle_event(Event::Text("The answer is being ".into()));
+    let (work, talk) = halves(&r.shown());
+    assert!(work.contains(&"The answer is being".to_string()), "{work:#?}");
+    assert!(talk[0].starts_with("── BY THE WAY ──") && talk[0].ends_with("(ESC) CLOSE ──"), "{talk:#?}");
+    assert_eq!(talk[1..4], ["▎ which file?", "", "In `pa"]);
+    assert_eq!(talk[14..], ["› Ask further", "tab back to the work"]);
+
+    r.app.end_beside(answered("which file?", "In `parse.rs`."));
+    r.enter("why?");
+    let (_, talk) = halves(&r.shown());
+    assert_eq!((talk[3].as_str(), talk[14].as_str()), ("In parse.rs.", "› why?"), "what is typed goes on with it");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/btw", "why?".into())));
+    let before = vec![("which file?".to_string(), "In `parse.rs`.".to_string())];
+    assert_eq!(r.app.ask_beside("why?"), before);
+    r.enter("and");
+    assert!(r.press(KeyCode::Enter).is_none(), "one after the other");
+    r.app.end_beside(answered("why?", "It drops the last item."));
+
+    r.press(KeyCode::Tab);
+    r.enter("faster");
+    let (work, talk) = halves(&r.shown());
+    assert!(work.contains(&"› faster".to_string()) && talk[14] == "› and", "{work:#?}{talk:#?}");
+    r.press(KeyCode::Tab);
+    r.press(KeyCode::Esc);
+    let shown = r.shown();
+    assert!(!shown.iter().any(|l| l.contains('│') || l.contains("why?")), "{shown:#?}");
+    assert!(shown.last().unwrap().ends_with("$0.50") && !r.app.agent.cancel.is_cancelled(), "{shown:#?}");
+    r.press(KeyCode::Tab);
+    assert_eq!(r.app.draft(), "faster");
+
+    r.app.input.clear();
     r.write("/btw");
     r.press(KeyCode::Esc);
-    assert!(r.press(KeyCode::Enter).is_none() && r.app.draft() == "/btw ");
-    r.write("which file?");
-    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/btw", "which file?".into())));
-    r.app.asked.push("which file?".into());
-    r.app.handle_event(Event::Text("The answer is being ".into()));
-    assert!(r.shown().contains(&"↳ ASKING  which file?".to_string()), "{:#?}", r.shown());
-    r.app.answer_aside(Answer {
-        question: "which file?".into(),
-        text: Ok("In `parse.rs`.".into()),
-        remedy: None,
-        cost: 0.25,
-    });
-    r.app.handle_event(Event::Text("written.".into()));
-    r.app.end_turn(End::Done);
-    let shown = r.shown();
-    let at = |text: &str| shown.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
-    assert!(at("The answer is being written.") < at("○ BY THE WAY  which file?"), "it waits for the text");
-    assert!(at("○ BY THE WAY") < at("In parse.rs."));
-    assert!(!shown.join("").contains("ASKING") && shown.last().unwrap().contains("$0.25"));
+    assert!(r.press(KeyCode::Enter).is_none());
+    let (_, talk) = halves(&r.shown());
+    assert!(talk.contains(&"It drops the last item.".to_string()) && talk[14] == "› and", "it is as it was left");
+    r.press(KeyCode::Esc);
+    assert!(r.app.ask_beside("something else").is_empty(), "another one begins");
+}
+
+#[test]
+fn a_question_of_the_work_is_not_answered_from_the_side() {
+    let mut r = rig("btw-question", 30, 120);
+    r.app.take_mouse();
+    r.app.begin_turn("go");
+    r.app.open_side();
+    let (question, mut answer) = question(None, &[('y', "allow once"), ('n', "no")]);
+    r.app.ask(question);
+    std::thread::sleep(TYPING_GUARD);
+    r.enter("yes");
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err());
+    assert!(r.shown().last().unwrap().contains("the work has a question for you"));
+    r.press(KeyCode::Tab);
+    std::thread::sleep(TYPING_GUARD);
+    r.press(KeyCode::Char('n'));
+    assert_eq!(answer.try_recv().unwrap(), "n");
+}
+
+#[test]
+fn the_talk_on_the_side_is_below_where_there_is_no_room() {
+    for mouse in [false, true] {
+        let mut r = rig("btw-below", 30, 60);
+        if mouse {
+            r.app.take_mouse();
+        }
+        r.app.print((0..40).map(|i| Line::of(format!("line {i}"), Ink::Full)));
+        r.app.open_side();
+        r.app.ask_beside("which file?");
+        r.app.end_beside(answered("which file?", "In parse.rs."));
+        r.enter("why?");
+        let shown = r.shown();
+        let at =
+            |text: &str| shown.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {shown:#?}"));
+        assert_eq!((shown.len(), at("BY THE WAY"), at("› why?")), (30, 18, 28), "{shown:#?}");
+        assert!(at("line 39") < at("› Describe") && at("› Describe") < at("BY THE WAY"), "{shown:#?}");
+        assert_eq!(r.term.screen().cursor_position(), (28, 6));
+        r.press(KeyCode::Esc);
+        let shown = r.shown();
+        assert!(!shown.iter().any(|l| l.contains("parse.rs")) && shown.last().unwrap().contains("WORKSPACE"));
+        assert_eq!(shown.iter().filter(|l| *l == "line 39").count(), 1);
+    }
+}
+
+#[test]
+fn a_long_question_on_the_side_stays_in_sight() {
+    for (rows, cols, mouse) in [(24, 80, false), (24, 120, true), (12, 80, false), (40, 80, true)] {
+        let mut r = rig("btw-long", rows, cols);
+        if mouse {
+            r.app.take_mouse();
+        }
+        r.app.open_side();
+        r.app.ask_beside("which file?");
+        r.app.end_beside(answered("which file?", "In parse.rs."));
+        for n in 1..=12 {
+            r.enter(&format!("line {n}"));
+            r.app.handle_terminal(Terminal::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))).unwrap();
+        }
+        r.enter("the end");
+        let shown = r.shown();
+        let row = shown.iter().position(|l| l.ends_with("  the end")).unwrap_or_else(|| panic!("{shown:#?}"));
+        assert_eq!(r.term.screen().cursor_position().0 as usize, row, "{shown:#?}");
+        assert!(shown[row + 1].contains("back to the work"), "{shown:#?}");
+    }
+}
+
+#[test]
+fn the_mouse_works_in_the_talk_on_the_side() {
+    let mut r = rig("btw-mouse", 16, 120);
+    r.app.take_mouse();
+    r.app.print((0..40).map(|i| Line::of(format!("line {i}"), Ink::Full)));
+    r.app.ask_beside("count");
+    let count: String = (0..40).map(|i| format!("- item {i}\n")).collect();
+    r.app.end_beside(answered("count", &count));
+    r.shown();
+    let mouse = |r: &mut Rig, kind, row: usize, column: usize| {
+        let (row, column, modifiers) = (row as u16, column as u16, KeyModifiers::NONE);
+        r.app.handle_terminal(Terminal::Mouse(MouseEvent { kind, row, column, modifiers })).unwrap();
+        halves(&r.shown())
+    };
+    use crossterm::event::MouseButton::Left;
+    let (work, talk) = mouse(&mut r, MouseEventKind::ScrollUp, 5, 100);
+    assert!(work.contains(&"line 39".into()) && !talk.contains(&"– item 39".into()), "{work:#?}{talk:#?}");
+    let (work, _) = mouse(&mut r, MouseEventKind::ScrollUp, 5, 10);
+    assert!(!work.contains(&"line 39".into()), "{work:#?}");
+    let (row, column) = (talk.iter().position(|l| l == "– item 30").unwrap(), 120 - 48);
+    mouse(&mut r, MouseEventKind::Down(Left), row, column + 2);
+    mouse(&mut r, MouseEventKind::Drag(Left), row, 10);
+    mouse(&mut r, MouseEventKind::Drag(Left), row, column + 8);
+    mouse(&mut r, MouseEventKind::Up(Left), row, 10);
+    assert_eq!(r.app.marked.take().as_deref(), Some("item 30"));
+    mouse(&mut r, MouseEventKind::Down(Left), 5, 10);
+    mouse(&mut r, MouseEventKind::Up(Left), 5, 10);
+    r.enter("for the work");
+    assert_eq!(r.app.draft(), "for the work");
+    mouse(&mut r, MouseEventKind::Down(Left), 14, 100);
+    mouse(&mut r, MouseEventKind::Up(Left), 14, 100);
+    r.enter("for the side");
+    assert_eq!((r.app.draft().as_str(), r.app.side.input.text()), ("for the work", "for the side"));
+    r.app
+        .handle_terminal(Terminal::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(Left),
+            row: 0,
+            column: 110,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .unwrap();
+    assert!(!r.app.side.open && r.shown().last().unwrap().len() > 100);
 }
 
 #[test]
@@ -1020,6 +1352,32 @@ fn images_are_shown_where_they_belong() {
 }
 
 #[test]
+fn an_image_in_the_window_is_not_read_again() {
+    let mut r = rig("image-stays", 60, 120);
+    r.app.take_mouse();
+    let file = r.app.agent.cwd.join("chart.png");
+    let draw = |color| image::RgbImage::from_pixel(320, 160, image::Rgb(color)).save(&file).unwrap();
+    draw([0, 200, 0]);
+    r.app.begin_turn(&format!("look {}", picture::name(&file)));
+    r.app.handle_event(Event::Finished(Finished { pictures: vec![file.clone()], ..finished(true) }));
+    r.app.end_turn(End::Done);
+    let inks = |r: &mut Rig| -> Vec<vt100::Color> {
+        let shown = r.shown();
+        let rows = (0..shown.len()).filter(|&row| shown[row].starts_with("  ▀"));
+        rows.map(|row| r.term.screen().cell(row as u16, 2).unwrap().fgcolor()).collect()
+    };
+    let before = inks(&mut r);
+    assert_eq!(before.len(), 10, "two images");
+    draw([200, 0, 0]);
+    r.app.open_side();
+    assert_eq!(inks(&mut r), before, "they are as they were when they were shown");
+    std::fs::remove_file(&file).unwrap();
+    r.app.close_side();
+    r.app.handle_terminal(Terminal::Resize(100, 60)).unwrap();
+    assert_eq!(inks(&mut r), before);
+}
+
+#[test]
 fn a_command_that_has_ended_does_not_speak_for_the_person() {
     let mut r = rig("news", 60, 60);
     r.app.begin_turn("run it");
@@ -1028,7 +1386,7 @@ fn a_command_that_has_ended_does_not_speak_for_the_person() {
     let shown = r.shown();
     let at = shown.iter().position(|l| l == "■ A COMMAND IS OVER").unwrap();
     assert_eq!(shown[at + 1], "  4711 has ended: make all");
-    assert_eq!(shown.iter().filter(|l| l.starts_with("■ YOU")).count(), 1);
+    assert_eq!(shown.iter().filter(|l| l.starts_with(YOU)).count(), 1);
     r.app.end_turn(End::Done);
     r.press(KeyCode::Up);
     assert_eq!(r.app.input.text(), "run it");

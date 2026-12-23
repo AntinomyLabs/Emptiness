@@ -14,9 +14,10 @@ use super::suggest::Suggest;
 use super::{Action, App, PressAgain, Unfolded};
 use crate::commands::{ALIASES, COMMANDS};
 use crate::images;
+use crate::input::Input;
 use crate::menu::Item;
 
-pub const KEYS: [(&str, &str); 16] = [
+pub const KEYS: [(&str, &str); 17] = [
     ("enter", "send; while it works, send when the command is done"),
     ("shift+enter", "new line (alt+enter and ctrl+j too)"),
     ("/", "commands"),
@@ -28,7 +29,8 @@ pub const KEYS: [(&str, &str); 16] = [
     ("ctrl+r", "search earlier messages"),
     ("ctrl+g", "write in your editor"),
     ("ctrl+t", "show or hide what the model thinks"),
-    ("ctrl+o", "show or shorten long commands and changes"),
+    ("ctrl+o", "show or shorten long commands, outputs and changes"),
+    ("tab", "go to the talk on the side, and back"),
     ("esc", "stop; twice to clear the input"),
     ("ctrl+l", "clear the window"),
     ("ctrl+z", "suspend; fg comes back"),
@@ -43,7 +45,9 @@ impl<W: Write> App<W> {
             Terminal::FocusLost => self.focused = false,
             Terminal::Key(key) if key.kind != KeyEventKind::Release => return Ok(self.handle_key(key)),
             Terminal::Paste(text) => {
-                if let Some(asked) = &mut self.question {
+                if self.side.focused {
+                    self.paste(&text);
+                } else if let Some(asked) = &mut self.question {
                     asked.paste(&text);
                 } else if self.picker.is_some() {
                     self.filter_picker(|typed| typed.extend(text.chars().filter(|c| !c.is_control())));
@@ -53,17 +57,28 @@ impl<W: Write> App<W> {
                 }
             }
             Terminal::Resize(width, height) => {
-                (self.width, self.height) = (width as usize, height as usize);
-                self.screen.resize(self.width, self.height)?;
-                self.printed_rows = 0; // they may have been wrapped again, so where they begin is not known
+                self.size = (width as usize, height as usize);
+                if self.screen.window.is_none() {
+                    // The terminal may have wrapped its rows again, so where they begin is not known.
+                    self.printed_rows = 0;
+                }
+                self.lay_out();
             }
-            Terminal::Mouse(mouse) => self.handle_mouse(mouse),
+            Terminal::Mouse(mouse) => return Ok(self.handle_mouse(mouse)),
             _ => {}
         }
         Ok(None)
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if self.side.focused {
+            if let Some(action) = self.handle_side_key(key) {
+                return action;
+            }
+        } else if self.side.open && self.question.is_some() && key.code == KeyCode::Tab {
+            self.side.focused = true;
+            return None;
+        }
         if self.scroll_by_key(key.code) {
             return None;
         }
@@ -74,7 +89,7 @@ impl<W: Write> App<W> {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
-        self.hint = None;
+        (self.hint, self.hint_ends) = (None, None);
         let before = self.press_again.take();
         if std::mem::take(&mut self.show_keys) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
             return None;
@@ -112,8 +127,11 @@ impl<W: Write> App<W> {
                 } else if !input.is_empty() {
                     self.press_again = Some(PressAgain::Clear);
                     self.hint = Some("Press esc again to clear the input".into());
+                } else if self.side.open {
+                    self.close_side();
                 }
             }
+            KeyCode::Tab if self.side.open => self.side.focused = true,
             KeyCode::Char('r') if ctrl => {
                 let mut seen = HashSet::new();
                 let earlier = input.history().iter().rev().filter(|t| seen.insert(t.as_str()));
@@ -154,36 +172,19 @@ impl<W: Write> App<W> {
                 self.printed_rows = 0;
             }
             KeyCode::Char('?') if input.is_empty() && !ctrl && !alt => self.show_keys = true,
-            KeyCode::Char('j') if ctrl => input.insert("\n"),
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => input.insert("\n"),
-            KeyCode::Enter => return self.submit(),
-            KeyCode::Char('a') if ctrl => input.home(),
-            KeyCode::Char('e') if ctrl => input.end(),
-            KeyCode::Char('b') if ctrl => input.left(),
-            KeyCode::Char('f') if ctrl => input.right(),
-            KeyCode::Char('d') if ctrl => input.delete(),
+            KeyCode::Enter if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => return self.submit(),
             KeyCode::Char('p') if ctrl => self.browse_history(true),
             KeyCode::Char('n') if ctrl => self.browse_history(false),
-            KeyCode::Char('w') if ctrl => input.delete_word(),
-            KeyCode::Char('u') if ctrl => input.delete_to_start(),
-            KeyCode::Char('k') if ctrl => input.delete_to_end(),
-            KeyCode::Char('b') if alt => input.word_left(),
-            KeyCode::Char('f') if alt => input.word_right(),
-            KeyCode::Left if alt || ctrl => input.word_left(),
-            KeyCode::Right if alt || ctrl => input.word_right(),
-            KeyCode::Backspace if alt || ctrl => input.delete_word(),
-            KeyCode::Left => input.left(),
-            KeyCode::Right => input.right(),
             KeyCode::Up => self.browse_history(true),
             KeyCode::Down => self.browse_history(false),
-            KeyCode::Home => input.home(),
-            KeyCode::End => input.end(),
-            KeyCode::Backspace => input.backspace(),
-            KeyCode::Delete => input.delete(),
-            KeyCode::Char(c) if !ctrl && !alt => input.insert(c.encode_utf8(&mut [0; 4])),
-            _ => {}
+            _ => edit(input, key),
         }
         None
+    }
+
+    /// Where the keys go.
+    fn input_in_use(&mut self) -> &mut Input {
+        if self.side.focused { &mut self.side.input } else { &mut self.input }
     }
 
     /// What was pasted: a text, the path of a picture that was dropped here, or nothing, which is what some terminals
@@ -191,20 +192,20 @@ impl<W: Write> App<W> {
     fn paste(&mut self, text: &str) {
         if text.is_empty() {
             self.add_picture(images::from_clipboard(&self.agent.images, &self.agent.path));
-        } else if let Some(file) = images::dropped(text).filter(|_| !self.input.text().starts_with('!')) {
+        } else if let Some(file) = images::dropped(text).filter(|_| !self.input_in_use().text().starts_with('!')) {
             let picture = images::from_file(&file, &self.agent.images);
             if picture.is_err() {
-                self.input.paste(text);
+                self.input_in_use().paste(text);
             }
             self.add_picture(picture);
         } else {
-            self.input.paste(text);
+            self.input_in_use().paste(text);
         }
     }
 
     fn add_picture(&mut self, picture: Result<PathBuf, String>) {
         match picture {
-            Ok(path) => self.input.insert_picture(&path),
+            Ok(path) => self.input_in_use().insert_picture(&path),
             Err(why) => return self.hint = Some(why),
         }
         if Model::find(&self.agent.model).is_some_and(|model| !model.sees) {
@@ -233,12 +234,15 @@ impl<W: Write> App<W> {
             self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
             return None;
         }
-        if name == "/btw" && rest.trim().is_empty() {
-            self.input.set("/btw ");
-            self.hint = Some("Write the question after it".into());
+        if name == "/btw" && self.side.open && self.side.is_waiting() && !rest.trim().is_empty() {
+            self.hint = Some("The answer on the side is not there yet".into());
             return None;
         }
         self.input.clear();
+        if name == "/btw" && rest.trim().is_empty() {
+            self.open_side();
+            return None;
+        }
         Some(if name == "/quit" { Action::Quit } else { Action::Command(name, rest.trim().to_string()) })
     }
 
@@ -274,10 +278,42 @@ impl<W: Write> App<W> {
         }
         let text = self.input.take();
         self.input.bring_back();
+        self.show_end();
         if self.work.is_some() {
             self.agent.inbox.add(text);
             return None;
         }
         Some(Action::Send(text))
+    }
+}
+
+/// The keys that change a text or move in it.
+pub(super) fn edit(input: &mut Input, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('j') if ctrl => input.insert("\n"),
+        KeyCode::Enter => input.insert("\n"),
+        KeyCode::Char('a') if ctrl => input.home(),
+        KeyCode::Char('e') if ctrl => input.end(),
+        KeyCode::Char('b') if ctrl => input.left(),
+        KeyCode::Char('f') if ctrl => input.right(),
+        KeyCode::Char('d') if ctrl => input.delete(),
+        KeyCode::Char('w') if ctrl => input.delete_word(),
+        KeyCode::Char('u') if ctrl => input.delete_to_start(),
+        KeyCode::Char('k') if ctrl => input.delete_to_end(),
+        KeyCode::Char('b') if alt => input.word_left(),
+        KeyCode::Char('f') if alt => input.word_right(),
+        KeyCode::Left if alt || ctrl => input.word_left(),
+        KeyCode::Right if alt || ctrl => input.word_right(),
+        KeyCode::Backspace if alt || ctrl => input.delete_word(),
+        KeyCode::Left => input.left(),
+        KeyCode::Right => input.right(),
+        KeyCode::Home => input.home(),
+        KeyCode::End => input.end(),
+        KeyCode::Backspace => input.backspace(),
+        KeyCode::Delete => input.delete(),
+        KeyCode::Char(c) if !ctrl && !alt => input.insert(c.encode_utf8(&mut [0; 4])),
+        _ => {}
     }
 }
