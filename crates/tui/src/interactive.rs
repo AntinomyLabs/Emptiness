@@ -63,7 +63,10 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
                 run_command(&mut ui, host, &command).await?;
                 message = waiting(host);
             }
-            Action::Command(name, rest) => commands::run(&mut ui, host, name, &rest).await?,
+            Action::Command(name, rest) => {
+                commands::run(&mut ui, host, name, &rest).await?;
+                message = waiting(host);
+            }
             Action::Compose => {
                 let draft = ui.app.draft();
                 match ui.release(|| editor::compose(&host.agent, &draft))? {

@@ -50,7 +50,7 @@ const AWAY: Duration = Duration::from_secs(240);
 /// The request for it has to be there before the cache is gone.
 const ON_ITS_WAY: Duration = Duration::from_secs(5);
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 20;
+const MAX_LIST_ROWS: usize = 21;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -276,6 +276,14 @@ impl<W: Write> App<W> {
         self.work = Some(work); // the model rests still
     }
 
+    /// The context is made shorter, because the person wants it.
+    pub fn begin_summary(&mut self) {
+        self.begin_message();
+        let mut work = Work::new(self.agent.meter.cost);
+        work.quiet = true;
+        (self.work, self.rests) = (Some(work), None);
+    }
+
     /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.
     pub fn title(&self) -> String {
         let state = match (&self.question, &self.work) {
@@ -349,6 +357,11 @@ impl<W: Write> App<W> {
             Event::Thinking => {
                 if let Some(work) = &mut self.work {
                     work.start_over(None);
+                }
+            }
+            Event::Summarizing => {
+                if let Some(work) = &mut self.work {
+                    work.start_over(Some("SUMMARIZING"));
                 }
             }
             Event::Writing(piece) => {

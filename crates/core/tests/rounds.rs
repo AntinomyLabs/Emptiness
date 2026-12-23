@@ -531,6 +531,66 @@ async fn a_summary_may_be_stopped() {
     assert!(edits(&mut r).iter().all(|e| e.tokens_before < 9_000), "the context stays as it is");
 }
 
+#[tokio::test]
+async fn the_person_can_have_the_context_summarized() {
+    let mut r = rig(
+        "compact",
+        Box::new(|n, _| match n {
+            0 => now(vec![say("I look."), bash("t1", "list", "seq 1 6000")]),
+            2 => now(vec![say("I would rather go on.")]),
+            3 => Answer::Error(400, "no such thing"),
+            4 => now(vec![say("<summary>\nThe list ends at 6000.\n</summary>")]),
+            _ => now(vec![say("Done.")]),
+        }),
+    );
+    let stopped = |end: End| if let End::Stopped { why, .. } = end { why } else { panic!("{end:?}") };
+    assert!(stopped(r.agent.compact("").await.unwrap()).contains("nothing to summarize"));
+    r.agent.turn("a wish").await.unwrap();
+    let before = r.agent.transcript().items().to_vec();
+    assert!(stopped(r.agent.compact("").await.unwrap()).contains("the model wrote no summary"));
+    assert!(stopped(r.agent.compact("").await.unwrap()).contains("no such thing"));
+    assert!(r.agent.transcript().items().iter().zip(&before).all(|(a, b)| a.get() == b.get()), "it stays as it is");
+
+    assert_eq!(r.agent.compact(" the end of the list ").await.unwrap(), End::Done);
+    let asked = |n: usize| r.sent(n)["messages"].as_array().unwrap().last().unwrap().to_string();
+    assert!(asked(4).contains("say most about this: \\\"the end of the list") && !asked(2).contains("say most about"));
+    r.agent.turn("and now?").await.unwrap();
+    let sent = r.sent(5)["messages"].to_string();
+    assert!(sent.contains("a wish") && sent.contains("The list ends at 6000.") && sent.contains("and now?"), "{sent}");
+    assert!(
+        !sent.contains("I look.") && !sent.contains("5999") && !sent.contains("Go on with the next step"),
+        "{sent}"
+    );
+
+    // Taking back the turn before it brings the longer context back.
+    r.agent.undo().unwrap().unwrap();
+    r.agent.undo().unwrap().unwrap();
+    assert!(r.agent.transcript().is_empty());
+    r.agent.redo().unwrap().unwrap();
+    let text: String = r.agent.transcript().items().iter().map(|m| m.get()).collect();
+    assert!(text.contains("The list ends at 6000."), "as it was when it was taken back: {text}");
+}
+
+/// A question on the side reads the file. A thought in it that an edit made invalid could have it refused.
+#[tokio::test]
+async fn a_summary_leaves_no_invalid_thought_in_the_file() {
+    let mut r = rig(
+        "compact-file",
+        Box::new(|n, _| match n {
+            0 => now(vec![think("First."), bash("t1", "list", "seq 1 6000")]),
+            1 => now(vec![think("Second."), say("Done.")]),
+            2 => now(vec![say("<summary>\nThe list ends at 6000.\n</summary>")]),
+            _ => now(vec![say("It ends there.")]),
+        }),
+    );
+    r.agent.turn("a wish").await.unwrap();
+    assert_eq!(r.agent.compact("").await.unwrap(), End::Done);
+    let answer = r.agent.on_the_side().ask("where does it end?".into()).await;
+    assert_eq!(answer.text.as_deref(), Ok("It ends there."));
+    let sent = r.sent(3)["messages"].to_string();
+    assert!(sent.contains("ends at 6000") && sent.contains("Done.") && !sent.contains("Second."), "{sent}");
+}
+
 /// Then old commands go by rule, shortly before the window is full.
 #[tokio::test]
 async fn without_a_summary_only_what_was_said_is_left_of_old_rounds() {
@@ -1027,32 +1087,6 @@ async fn an_edit_that_costs_the_cache_is_accounted_for() {
     assert!(r.agent.history().contains(&Record::Missed(miss.clone())));
     let told = r.sent(4)["messages"].to_string();
     assert!(told.contains("are paid in full once more; what you removed makes up for that after "), "{told}");
-}
-
-#[tokio::test]
-async fn an_edit_that_can_wait_is_used_once_the_cache_is_gone() {
-    let later = "python3 - <<'PY'\nimport json, os\nd = os.environ['EMPTINESS_SESSION']\n\
-                 t = json.load(open(d + '/transcript.json'))\nt['messages'][2]['content'][0]['content'] = 'gone'\n\
-                 json.dump(t, open(d + '/later.json', 'w'))\nPY";
-    let mut r = rig(
-        "later",
-        Box::new(move |n, _| match n {
-            0 => now(vec![bash("t1", "list", "seq 1 3000")]),
-            1 => now(vec![bash("t2", "later", later)]),
-            _ => now(vec![say("Done.")]),
-        }),
-    );
-    r.agent.turn("go").await.unwrap();
-    assert!(r.sent(2)["messages"].to_string().contains("later.json is kept"));
-    r.agent.turn("again").await.unwrap();
-    assert!(r.sent(3)["messages"].to_string().contains("2999"), "while the cache lasts it waits");
-
-    r.agent.model = Model::find("sonnet").unwrap();
-    r.agent.turn("and with another model").await.unwrap();
-    let told = r.sent(4)["messages"].to_string();
-    assert!(!told.contains("2999") && told.contains("gone"), "{told}");
-    assert!(told.contains("the edit in later.json is used now") && !told.contains("paid in full once more"), "{told}");
-    assert!(!r.agent.session.dir.join("later.json").exists());
 }
 
 #[tokio::test]

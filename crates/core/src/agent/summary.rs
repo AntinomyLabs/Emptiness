@@ -1,37 +1,69 @@
-//! The last step before the window is full: the model writes down what it needs to go on, and that takes the place of
-//! everything before the last rounds, except what the person said.
+//! The last step before the window is full, or when the person wants it: the model writes down what it needs to go on, and
+//! that takes the place of everything before the last rounds, except what the person said.
 
 use std::io;
 
-use super::{Agent, By, Event, HARNESS, grouped};
+use super::{Agent, By, End, Event, HARNESS, grouped};
 use crate::journal::Record;
 use crate::provider::Reply;
 use crate::transcript::from_person;
 
 /// How often a summary is asked for when the service has trouble.
 const TRIES: u32 = 3;
+/// How much stays as it is when the person asks for a summary, in tokens, and never more than a quarter of all.
+const RECENT: u64 = 20_000;
 
 impl Agent {
-    /// Asks for a summary and goes on with it. Says whether there was one.
-    pub(super) async fn summarize(&mut self, recent: u64) -> io::Result<bool> {
-        let Some(reply) = self.ask_for_summary(recent).await else { return Ok(false) };
+    /// The person wants a shorter context now, between two turns. `focus` is what they want to be kept above all, and may
+    /// be empty.
+    pub async fn compact(&mut self, focus: &str) -> io::Result<End> {
+        self.cancel.reset();
+        self.adopt_edit(By::Person)?;
+        let context = self.meta.told.context;
+        let recent = RECENT.min(context / 4);
+        if !self.transcript.has_old(recent as f64 / context.max(1) as f64) {
+            return Ok(End::stopped("there is nothing to summarize yet"));
+        }
+        // Before and after it: a question on the side reads the file, and thoughts that an edit made invalid are only taken
+        // out of what is in memory.
+        self.transcript.save()?;
+        let outcome = self.summarize(recent, Some(focus.trim())).await?;
+        self.transcript.save()?;
+        self.session.save(&self.meta)?;
+        Ok(match outcome {
+            Ok(()) => End::Done,
+            Err(_) if self.cancel.is_cancelled() => End::Interrupted,
+            Err(why) => End::stopped(format!("the context stays as it is: {why}")),
+        })
+    }
+
+    /// Asks for a summary and goes on with it, or says why there is none. With a `focus` the person asked for it.
+    pub(super) async fn summarize(&mut self, recent: u64, focus: Option<&str>) -> io::Result<Result<(), String>> {
+        let reply = match self.ask_for_summary(recent, focus.unwrap_or_default()).await {
+            Ok(reply) => reply,
+            Err(why) => return Ok(Err(why)),
+        };
         self.count_summary(&reply);
-        let Some(summary) = between(&reply.text, "<summary>", "</summary>") else { return Ok(false) };
+        let Some(summary) = between(&reply.text, "<summary>", "</summary>") else {
+            return Ok(Err("the model wrote no summary".into()));
+        };
+        let why =
+            if focus.is_some() { "the person wanted a shorter context" } else { "your context had grown too large" };
         let text = format!(
-            "{HARNESS}your context had grown too large, so this summary, which you wrote, is in the place of what came \
+            "{HARNESS}{why}, so this summary, which you wrote, is in the place of what came \
              before the last rounds. What the person said is above, word for word.\n\n{summary}"
         );
         let share = recent as f64 / self.meta.told.context.max(1) as f64;
         if !self.transcript.summarize(share.min(1.0), &text)? {
-            return Ok(false);
+            return Ok(Err("with the summary it would not be shorter".into()));
         }
-        self.adopt_edit(By::Summary(summary.into()))?;
+        self.adopt_edit(By::Summary { text: summary.into(), wanted: focus.is_some() })?;
         // What the harness had said is gone with the rest, and so is what earlier commands left running.
         self.begin_with_instructions();
         self.meta.told.limits.clear();
         self.note_limits();
         self.note_jobs();
-        Ok(true)
+        Ok(Ok(()))
     }
 
     /// What it took is part of the session like any round, and the rest of the budget is smaller by it.
@@ -45,7 +77,11 @@ impl Agent {
     }
 
     /// The model has everything before it that it was sent last, so the cache has it too.
-    async fn ask_for_summary(&mut self, recent: u64) -> Option<Reply> {
+    async fn ask_for_summary(&mut self, recent: u64, focus: &str) -> Result<Reply, String> {
+        let focus = match focus {
+            "" => String::new(),
+            focus => format!("The person asked for this summary, and it should say most about this: \"{focus}\"\n"),
+        };
         let ask = format!(
             "{HARNESS}your context has reached {} tokens, and a summary that you write now will take the place of most \
              of it. Run no command: none would be run. What the person said stays word for word, and so do the last \
@@ -56,35 +92,36 @@ impl Agent {
              4. What went wrong, and how it was solved.\n\
              5. What is done and checked, and what is still to do.\n\
              6. What you were doing just now, and the next step.\n\
-             Be exact with paths, names, commands and numbers, and do not write down as done what is not. Leave this \
-             request out: once you have answered it, you run commands as before. Put all of it \
+             {focus}Be exact with paths, names, commands and numbers, and do not write down as done what is not. Leave \
+             this request out: once you have answered it, you run commands as before. Put all of it \
              between <summary> and </summary>.",
             grouped(self.meta.told.context),
             grouped(recent)
         );
-        for tried in 0..TRIES {
-            self.emit(Event::Thinking);
+        let mut tried = 0;
+        loop {
+            self.emit(Event::Summarizing);
             let aside = self.on_the_side();
             let (ask, mut nobody_hears) = (vec![from_person(&ask, self.transcript.path())], |_| {});
             let failure = tokio::select! {
                 reply = aside.request(ask, &mut nobody_hears) => match reply {
-                    Ok(reply) => return Some(reply),
+                    Ok(reply) => return Ok(reply),
                     Err(failure) => failure,
                 },
-                _ = self.cancel.cancelled() => return None,
+                _ = self.cancel.cancelled() => return Err("it was stopped".into()),
             };
             self.meta.cost += self.model.cost(&failure.spent);
-            if !failure.retry || tried + 1 == TRIES {
-                break;
+            tried += 1;
+            if !failure.retry || tried == TRIES {
+                return Err(failure.text);
             }
-            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << tried));
+            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (tried - 1)));
             self.emit(Event::Retrying { why: failure.text, wait });
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
-                _ = self.cancel.cancelled() => return None,
+                _ = self.cancel.cancelled() => return Err("it was stopped".into()),
             }
         }
-        None
     }
 }
 

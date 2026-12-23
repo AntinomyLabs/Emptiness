@@ -153,6 +153,19 @@ fn the_mouse_scrolls_marks_and_clicks() {
 }
 
 #[test]
+fn a_summary_the_person_wants_is_no_turn() {
+    let mut r = rig("compact", 24, 60);
+    r.write("/compact the login bug");
+    assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/compact", "the login bug".into())));
+    r.app.begin_summary();
+    r.app.handle_event(Event::Summarizing);
+    assert!(r.shown().iter().any(|l| l.contains("■ SUMMARIZING") && l.contains("(ESC) STOP")), "{:#?}", r.shown());
+    r.app.end_turn(End::Done);
+    let shown = r.shown();
+    assert!(!shown.iter().any(|l| l.contains("SUMMARIZING") || l.contains("TOK/S")), "{shown:#?}");
+}
+
+#[test]
 fn a_turn_from_start_to_end() {
     let mut r = rig("turn", 24, 60);
     r.app.begin_turn("修一下测试");
@@ -479,7 +492,7 @@ fn an_idle_screen_is_not_drawn() {
 
 #[test]
 fn the_first_screen_moves_until_something_is_said() {
-    let mut r = rig("opening", 36, 58);
+    let mut r = rig("opening", 37, 58);
     let note = "Edits files in this folder.".to_string();
     r.app.animated = true;
     r.app.show_opening("~/project", std::slice::from_ref(&note));
@@ -494,7 +507,7 @@ fn the_first_screen_moves_until_something_is_said() {
 
     r.write("/");
     let shown = r.shown();
-    assert!(shown.len() <= 36 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
+    assert!(shown.len() <= 37 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
     assert!(shown.iter().any(|l| l.contains(&note)));
 
     r.app.animated = false;

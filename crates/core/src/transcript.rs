@@ -21,9 +21,6 @@ use crate::shorten::{shortened, summarized};
 pub type Raw = Box<RawValue>;
 type Sha = [u8; 32];
 
-/// Where the model leaves an edit that can wait.
-pub const LATER: &str = "later.json";
-
 /// What one image is worth in the estimate after an edit. Its base64 says nothing about its tokens.
 const IMAGE_TOKENS: usize = 1500;
 /// About as many characters as there are in a token.
@@ -47,9 +44,6 @@ pub struct Transcript {
     pending: bool,
     /// The person's messages since the last accepted context, so that a rollback cannot lose them.
     since_good: Vec<Raw>,
-    /// An edit that waits until the cache is gone anyway, and that is free then.
-    later: PathBuf,
-    later_sha: Sha,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,8 +111,6 @@ impl Transcript {
             saved_sha: [0; 32],
             pending: false,
             since_good: Vec::new(),
-            later: dir.join(LATER),
-            later_sha: [0; 32],
         };
         if t.path.exists() {
             let raw = fs::read(&t.path)?;
@@ -388,41 +380,6 @@ impl Transcript {
         }))
     }
 
-    /// The context as the model wants it once the cache is gone anyway: the messages in `later.json`, and after them
-    /// those that came after the last of them.
-    fn later_items(&self) -> Result<Vec<Raw>, String> {
-        let mut items = parse(&fs::read(&self.later).map_err(|e| e.to_string())?)?;
-        let last = items.last().ok_or("it holds no messages")?;
-        let saved = &self.items[..self.saved_len];
-        let end = saved.iter().rposition(|m| same(m, last)).ok_or(
-            "its last message is not one of your context, so it is not clear what it takes the place of. Make it end \
-             with a message that is there as it is",
-        )?;
-        items.extend(saved[end + 1..].iter().cloned());
-        check(&items, &self.items[self.saved_len..])?;
-        Ok(items)
-    }
-
-    /// Whether `later.json` is new since the last look, and whether it can be used.
-    pub fn look_at_later(&mut self) -> Option<Result<(), String>> {
-        let sha = hash_file(&self.later).ok()?;
-        if sha == self.later_sha {
-            return None;
-        }
-        self.later_sha = sha;
-        Some(self.later_items().map(|_| ()))
-    }
-
-    /// Puts the edit in `later.json` into the file of the context, where [`Self::adopt_edit`] takes it.
-    pub fn take_later(&mut self) -> Option<Result<(), String>> {
-        if !self.later.exists() {
-            return None;
-        }
-        let items = self.later_items();
-        let _ = fs::remove_file(&self.later);
-        Some(items.and_then(|items| self.write(&items, &self.path).map(drop).map_err(|e| e.to_string())))
-    }
-
     /// Puts the context into its file without what can be found again, where [`Self::adopt_edit`] takes it. A quarter of
     /// `share`, the part of it that may stay, are the last messages as they are. With `rounds` old commands go
     /// altogether if it is still more than half of that. Says what went, if anything could.
@@ -457,6 +414,12 @@ impl Transcript {
             self.write(&items, &self.path)?;
         }
         Ok(shorter)
+    }
+
+    /// Whether anything would go for a summary, if the last `share` stays.
+    pub fn has_old(&self, share: f64) -> bool {
+        let saved = &self.items[..self.saved_len];
+        size(&summarized(saved, (size(saved) as f64 * share) as usize, "")) < size(saved)
     }
 
     /// Takes the thinking blocks out of every message from `first` on.

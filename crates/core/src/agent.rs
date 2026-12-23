@@ -30,7 +30,7 @@ use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Stop, Think
 use crate::sandbox::{Sandbox, Search};
 use crate::search::Searches;
 use crate::session::{Meta, Session};
-use crate::transcript::{Adopted, Edit, LATER, Part, Raw, Transcript, message, parts, role, said, text_of};
+use crate::transcript::{Adopted, Edit, Part, Raw, Transcript, message, parts, role, said, text_of};
 use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
@@ -77,6 +77,8 @@ pub struct Meter {
 pub enum Event {
     /// A request is on its way.
     Thinking,
+    /// So is one for a summary of the context.
+    Summarizing,
     Text(String),
     /// Something the model says between commands.
     Update(String),
@@ -119,8 +121,11 @@ enum By {
     Model,
     /// The harness, with what it took out.
     Rule(&'static str),
-    /// The harness too, with what the model wrote for it.
-    Summary(String),
+    /// The harness too, with what the model wrote for it, or the person who `wanted` that.
+    Summary {
+        text: String,
+        wanted: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -394,7 +399,6 @@ impl Agent {
         self.cancel.reset();
         self.adopt_edit(By::Person)?;
         if self.cache_gone() {
-            self.take_later()?;
             self.tidy_after_pause()?;
         }
         self.make_room().await?;
@@ -488,7 +492,6 @@ impl Agent {
                 let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
                 self.adopt_edit(By::Model)?;
-                self.look_at_later();
                 if stopped {
                     self.meta.told.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
@@ -654,7 +657,7 @@ impl Agent {
                 self.emit(Event::EditRefused(why));
             }
             Adopted::Edited(mut edit) => {
-                edit.forced = matches!(by, By::Rule(_) | By::Summary(_));
+                edit.forced = matches!(by, By::Rule(_) | By::Summary { .. });
                 self.meta.told.context = edit.tokens_after as u64;
                 (self.edited, self.cache_entry) = (true, None);
                 // What comes before the change is in the cache still, and a mark there finds it.
@@ -673,11 +676,12 @@ impl Agent {
                          tokens. All that was said is still there, and so are your files. Go on from there, and look up \
                          again only what the next step cannot do without."
                     ),
-                    By::Summary(text) => {
+                    By::Summary { text, wanted } => {
                         edit.summary = Some(text);
+                        let next = if wanted { "" } else { " Go on with the next step." };
                         format!(
-                            "[harness] your summary is in use: {before} -> about {now} tokens. Go on with the next step. \
-                             What earlier commands printed is still in $EMPTINESS_SESSION/outputs."
+                            "[harness] your summary is in use: {before} -> about {now} tokens.{next} What \
+                             earlier commands printed is still in $EMPTINESS_SESSION/outputs."
                         )
                     }
                     _ => format!(
@@ -689,30 +693,6 @@ impl Agent {
                 self.emit(Event::Edited { edit, by_person });
                 self.emit(Event::Meter(self.meter()));
             }
-        }
-        Ok(())
-    }
-
-    /// Tells the model whether the edit it left for later can be used, when it is new.
-    fn look_at_later(&mut self) {
-        match self.transcript.look_at_later() {
-            Some(Ok(())) => self.note(&format!("{LATER} is kept: it is used when the cache is gone anyway.")),
-            Some(Err(why)) => self.note(&format!("{LATER} cannot be used as it is: {why}")),
-            None => {}
-        }
-    }
-
-    /// Uses the edit that the model left for when the cache is gone anyway.
-    fn take_later(&mut self) -> io::Result<()> {
-        match self.transcript.take_later() {
-            Some(Ok(())) => {
-                self.note(&format!("the cache was gone, so the edit in {LATER} is used now."));
-                let edited = self.edited;
-                self.adopt_edit(By::Model)?;
-                self.edited = edited; // the cache was lost for another reason
-            }
-            Some(Err(why)) => self.note(&format!("{LATER} was not used: {why}")),
-            None => {}
         }
         Ok(())
     }

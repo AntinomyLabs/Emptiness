@@ -61,7 +61,7 @@ impl Agent {
             return Ok(());
         }
         let full = context >= self.last_limit();
-        if full && self.summarize(limit / 4).await? {
+        if full && self.summarize(limit / 4, None).await?.is_ok() {
             self.full_at = self.meta.told.context + limit / 4;
         } else if !self.cancel.is_cancelled() {
             self.shorten(full)?;

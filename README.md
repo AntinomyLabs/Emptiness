@@ -87,6 +87,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/new`, `/resume` | Start a new session, or go back to an earlier one |
 | `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time. The models come from the providers you are signed in to, so a new one is there as soon as they have it |
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
+| `/compact` | Make the context shorter now: the model writes a summary of it. What you said stays word for word, and so do the last rounds. `/compact the login bug` says what matters most in it |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
 | `/btw QUESTION` | Talk on the side, also while the agent works. It opens a small window with an input of its own, and `/btw` alone brings the last talk back |
@@ -221,11 +222,11 @@ All of a context is paid for in every round, and most of it was needed only once
 
 In a smaller window each step comes at the same share of it. `EMPTINESS_CONTEXT` sets another number of tokens for the second step, and the model is asked at a half and at three quarters of that.
 
-What you said stays word for word in all of them. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. The second step follows a rule and asks no model: in the place of an older output is the name of the file that has all of it. The third step is like the one of Claude Code. The summary is asked for right after the conversation, which comes from the cache. If there is none, because the request fails or does not fit, old commands go by rule.
+What you said stays word for word in all of them. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. The second step follows a rule and asks no model: in the place of an older output is the name of the file that has all of it. The third step is like the one of Claude Code. The summary is asked for right after the conversation, which comes from the cache. If there is none, because the request fails or does not fit, old commands go by rule. `/compact` takes this step whenever you want.
 
 After a pause so long that nothing is in the cache any more, the next request pays for the whole context whatever is in it. If that is 256,000 tokens or more, the second step comes then already, because it costs nothing extra.
 
-- An edit makes everything after its first change uncached once. One that can wait goes to `later.json` beside the context, and is used when the cache is gone anyway: after it expired, or with another model.
+- An edit makes everything after its first change uncached once.
 - If an edit leaves the file unusable, the previous version is kept and the model is told why.
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`. When the model removes something you said, the interface names it.

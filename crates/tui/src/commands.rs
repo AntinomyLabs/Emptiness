@@ -10,7 +10,7 @@ use emptiness_core::picture;
 use emptiness_core::provider::{Provider, old};
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
-use emptiness_core::{EFFORTS, Job, Mode, Model, Search, Session, models};
+use emptiness_core::{EFFORTS, End, Job, Mode, Model, Search, Session, models};
 use futures_util::future::join_all;
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
@@ -23,12 +23,13 @@ use crate::screen::Screen;
 use crate::ui::Ui;
 use crate::{clipboard, editor, files, recap, settings};
 
-pub const COMMANDS: [(&str, &str); 20] = [
+pub const COMMANDS: [(&str, &str); 21] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
     ("/effort", "choose how much the model thinks"),
     ("/context", "see what fills the context; edit opens it"),
+    ("/compact", "make the context shorter; say what matters"),
     ("/history", "read everything that happened in the session"),
     ("/copy", "copy the last answer"),
     ("/btw", "talk on the side, even while it works"),
@@ -65,6 +66,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/effort" => change_effort(ui, host, rest),
         "/context" if rest == "edit" => edit_context(ui, host)?,
         "/context" => show_context(ui, host),
+        "/compact" => compact(ui, host, rest).await?,
         "/history" => show_history(ui, host)?,
         "/copy" => copy_answer(ui, host),
         "/btw" => ui.ask_beside(host.agent.on_the_side(), rest),
@@ -316,6 +318,20 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
         Item::new(ago(p.used), title, name(&p.session)).current(Some(&p.session.dir) == here.as_ref())
     };
     ui.app.show_picker("resume", past.iter().map(item).collect(), true, OnPick::RunCommand("/resume"));
+    Ok(())
+}
+
+/// Has the model write a summary, which takes the place of most of the context.
+async fn compact(ui: &mut Ui, host: &mut Host, focus: &str) -> io::Result<()> {
+    ui.app.begin_summary();
+    ui.aside = Some(host.agent.on_the_side());
+    let cancel = host.agent.cancel.clone();
+    let end = ui.drive(&mut host.feed, &cancel, host.agent.compact(focus)).await??;
+    if end == End::Interrupted {
+        ui.app.restore_queued();
+    }
+    ui.app.sync(&host.agent);
+    ui.app.end_turn(end);
     Ok(())
 }
 
