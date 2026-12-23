@@ -44,6 +44,7 @@ fn main() {
             let signed = !body["model"].as_str().unwrap_or_default().starts_with("deepseek");
             let think = |text| if signed { mock::think(text) } else { mock::thought(text) };
             let said = messages[start]["content"][0]["text"].as_str().unwrap_or_default();
+            let said = said.rsplit("</environment>").next().unwrap_or_default();
             let last = messages.last().unwrap()["content"].as_array().unwrap();
             let asked = last.last().and_then(|b| b["text"].as_str()).unwrap_or_default();
             if let Some((_, question)) = asked.split_once("on the side.") {

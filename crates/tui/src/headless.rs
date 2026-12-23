@@ -2,11 +2,10 @@
 
 use std::io::{self, Read};
 
-use emptiness_core::transcript::{role, text_of};
 use emptiness_core::{End, Event, agent, bash};
 
 use crate::ended;
-use crate::format::{dollars, short};
+use crate::format::{advice, dollars, short};
 use crate::host::Host;
 
 pub async fn headless(mut host: Host, mut message: String) -> Result<(), String> {
@@ -39,10 +38,9 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
             eprintln!("[{why}]");
         }
     }
-    let answer = host.agent.transcript().items().last().filter(|m| role(m) == "assistant").map(|m| text_of(m));
     match end {
         End::Done => {
-            println!("{}", answer.unwrap_or_default());
+            println!("{}", host.agent.last_answer().unwrap_or_default());
             let m = host.agent.meter();
             eprintln!("[{} rounds, {} tokens of context, {}]", m.round, short(m.context), dollars(m.cost));
             let running = host.agent.running();
@@ -52,6 +50,8 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
             Ok(())
         }
         End::Interrupted => Err("interrupted".into()),
-        End::Stopped(why) => Err(why),
+        End::Stopped { why, remedy } => {
+            Err([why.as_str()].into_iter().chain(remedy.map(advice)).collect::<Vec<_>>().join("\n"))
+        }
     }
 }

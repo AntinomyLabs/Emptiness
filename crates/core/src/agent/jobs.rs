@@ -18,7 +18,7 @@ impl Agent {
     }
 
     /// What commands left running in another session goes on, and belongs to this one from now on.
-    pub fn take_jobs(&mut self, other: &mut Self) {
+    pub(super) fn take_jobs(&mut self, other: &mut Self) {
         for job in other.jobs() {
             if !self.jobs().contains(job) {
                 self.meta.jobs.push(job.clone());

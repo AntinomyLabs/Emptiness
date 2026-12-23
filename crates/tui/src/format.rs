@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use emptiness_core::Remedy;
+
 use crate::input::INDENT;
 use crate::line::{Ink, Line};
 
@@ -25,6 +27,14 @@ pub fn visible(text: &str) -> String {
             || matches!(c, '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
     text.chars().flat_map(|c| if hidden(c) { c.escape_unicode().collect() } else { vec![c] }).collect()
+}
+
+/// How the person does here what would help.
+pub fn advice(remedy: Remedy) -> &'static str {
+    match remedy {
+        Remedy::SignIn => "Type /login to sign in.",
+        Remedy::Shorten => "Shorten it with /context edit, or begin a new session with /new.",
+    }
 }
 
 pub fn indented(text: &str, ink: Ink, width: usize) -> Vec<Line> {

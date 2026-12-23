@@ -3,14 +3,13 @@
 use std::io::Write;
 use std::time::Duration;
 
-use emptiness_core::agent::HARNESS;
-use emptiness_core::transcript::{Edit, SAID};
-use emptiness_core::{Answer, Finished, Miss, Record, picture};
+use emptiness_core::agent::from_harness;
+use emptiness_core::{Answer, Edit, Finished, Miss, Record, Remedy, picture};
 
 use super::entry::{Entry, Unfolded};
 use super::{App, Block};
 use crate::diff::Diff;
-use crate::format::{dollars, indented, names, short};
+use crate::format::{advice, dollars, indented, names, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 
@@ -36,7 +35,7 @@ impl<W: Write> App<W> {
     pub(super) fn print_command(&mut self, mut done: Finished) {
         self.end_stream();
         self.start_block(Block::Command);
-        let diffs = std::mem::take(&mut done.changes).iter().map(|c| Diff::of(c, &self.cwd)).collect();
+        let diffs = std::mem::take(&mut done.changes).iter().map(|c| Diff::of(c, &self.agent.cwd)).collect();
         self.pending.push(Entry::Command(done, diffs));
     }
 
@@ -96,7 +95,7 @@ impl<W: Write> App<W> {
 
     /// What a turn begins with: the person's message, or news of a command that went on.
     pub(super) fn print_user_message(&mut self, text: &str) {
-        if let Some(news) = text.strip_prefix(HARNESS) {
+        if let Some(news) = from_harness(text) {
             return self.notice("a command is over", news);
         }
         self.turns += 1;
@@ -118,7 +117,10 @@ impl<W: Write> App<W> {
                 stream.push(text);
                 lines.extend(stream.finish(self.width));
             }
-            Err(why) => lines.extend(indented(why, Ink::Dim, self.width)),
+            Err(why) => {
+                lines.extend(indented(why, Ink::Dim, self.width));
+                lines.extend(answer.remedy.map(advice).into_iter().flat_map(|a| indented(a, Ink::Dim, self.width)));
+            }
         }
         self.print(lines);
     }
@@ -168,7 +170,7 @@ impl<W: Write> App<W> {
             .and_right(Line::of(change, Ink::Full), self.width);
         let mut lines = vec![line];
         if !by_person {
-            lines.extend(self.forgotten(&edit.removed));
+            lines.extend(self.forgotten(edit));
         }
         self.print(lines);
         let width = self.width;
@@ -178,9 +180,8 @@ impl<W: Write> App<W> {
     }
 
     /// What the person said and the model will not see again. A wish could be among it, so this is never folded.
-    fn forgotten(&self, removed: &[String]) -> Vec<Line> {
-        let said = |r: &String| r.strip_prefix(SAID)?.strip_prefix(": ").map(str::to_string);
-        let said: Vec<String> = removed.iter().filter_map(said).collect();
+    fn forgotten(&self, edit: &Edit) -> Vec<Line> {
+        let said: Vec<&str> = edit.said().collect();
         let mut lines: Vec<Line> = said
             .iter()
             .take(MAX_FORGOTTEN)
@@ -206,9 +207,10 @@ impl<W: Write> App<W> {
         self.print(lines);
     }
 
-    pub(super) fn print_stopped(&mut self, why: &str) {
+    pub(super) fn print_stopped(&mut self, why: &str, remedy: Option<Remedy>) {
         let mut lines = vec![Line::of(" STOPPED ", Style { invert: true, ..Style::default() })];
         lines.extend(why.lines().flat_map(|l| indented(l, Ink::Full, self.width)));
+        lines.extend(remedy.map(advice).into_iter().flat_map(|a| indented(a, Ink::Mute, self.width)));
         self.print(lines);
     }
 
@@ -249,7 +251,7 @@ impl<W: Write> App<W> {
                 }
                 Record::Missed(miss) => self.print_miss(miss),
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
-                Record::Stopped { why } => self.print_stopped(why),
+                Record::Stopped { why, remedy } => self.print_stopped(why, *remedy),
                 Record::Undone { files, .. } => {
                     self.notice("undo", format!("Taken back.\n{}", names(files)).trim_end())
                 }

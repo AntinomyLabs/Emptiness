@@ -289,7 +289,7 @@ impl Accounts {
             }
             None => provider.ambient().ok_or_else(|| {
                 let (name, variable) = (provider.name(), provider.variable());
-                Failure::fatal(format!("not signed in to {name}. Type /login, or set {variable}."))
+                Failure::signed_out(format!("not signed in to {name}, and {variable} is not set"))
             }),
         }
     }

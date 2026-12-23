@@ -94,6 +94,13 @@ pub enum Adopted {
     Ignored(String),
 }
 
+impl Edit {
+    /// What the person said and the edit took out.
+    pub fn said(&self) -> impl Iterator<Item = &str> {
+        self.removed.iter().filter_map(|part| part.strip_prefix(SAID)?.strip_prefix(": "))
+    }
+}
+
 impl Transcript {
     /// `dir` is the session's directory. `trace` is outside it: it records what an edit removed, where the model does
     /// not come across it again.

@@ -17,7 +17,7 @@ impl Agent {
     /// From here on old outputs go. In a smaller window it is as much of it as in a large one.
     fn limit(&self) -> u64 {
         let usual = LIMIT * self.model.window.min(LARGE_WINDOW) / LARGE_WINDOW;
-        self.context_limit.unwrap_or(usual).min(self.last_limit()).max(1)
+        self.settings.context_limit.unwrap_or(usual).min(self.last_limit()).max(1)
     }
 
     /// From here on a summary takes the place of the rest. What is left of the window is for the summary, for replies and

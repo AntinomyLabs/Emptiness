@@ -173,7 +173,7 @@ fn converted(file: &Path, folder: &Path) -> Option<Vec<u8>> {
     // Where a command can write it could have left a link of that name, to be written through outside the sandbox. A
     // command that converts one itself can write nowhere else.
     let name = format!("emptiness-image-{}", std::process::id());
-    let closed = folder.with_file_name(".state").join(&name);
+    let closed = private(folder, &name);
     let target = if fs::write(&closed, []).is_ok() { closed } else { std::env::temp_dir().join(name) };
     let mut sips = programs::start("/usr/bin/sips");
     sips.args(["-s", "format", if is_photo { "jpeg" } else { "png" }]).arg(file).arg("--out").arg(&target);
@@ -182,6 +182,11 @@ fn converted(file: &Path, folder: &Path) -> Option<Vec<u8>> {
     let _ = fs::remove_file(target);
     // In the sandbox it can end well with half an image.
     bytes.filter(|bytes| decode(bytes).is_some())
+}
+
+/// A file beside the pictures in `folder`, where a command cannot have left a link of that name.
+pub fn private(folder: &Path, name: &str) -> PathBuf {
+    folder.with_file_name(".state").join(name)
 }
 
 /// The next free number in the folder, whatever kind of picture has the others.

@@ -94,7 +94,7 @@ impl<W: Write> App<W> {
                     return Some(Action::Quit);
                 }
                 if self.work.is_some() {
-                    self.cancel.cancel();
+                    self.agent.cancel.cancel();
                 } else if !input.is_empty() {
                     // Still there with the up key.
                     input.take();
@@ -106,7 +106,7 @@ impl<W: Write> App<W> {
             KeyCode::Char('d') if ctrl && input.is_empty() && self.work.is_none() => return Some(Action::Quit),
             KeyCode::Esc => {
                 if self.work.is_some() {
-                    self.cancel.cancel();
+                    self.agent.cancel.cancel();
                 } else if before == Some(PressAgain::Clear) {
                     input.take();
                 } else if !input.is_empty() {
@@ -141,7 +141,9 @@ impl<W: Write> App<W> {
                 let now = if commands { "Commands and changes are shown whole" } else { "Long ones are shortened" };
                 self.hint = Some(now.into());
             }
-            KeyCode::Char('v') if ctrl => self.add_picture(images::from_clipboard(&self.images, &self.path)),
+            KeyCode::Char('v') if ctrl => {
+                self.add_picture(images::from_clipboard(&self.agent.images, &self.agent.path))
+            }
             KeyCode::Char('s') if ctrl => {
                 if input.swap_aside() {
                     self.hint = Some("Put aside; it comes back when you have sent something, or with ctrl+s".into());
@@ -188,9 +190,9 @@ impl<W: Write> App<W> {
     /// make of a picture in the clipboard.
     fn paste(&mut self, text: &str) {
         if text.is_empty() {
-            self.add_picture(images::from_clipboard(&self.images, &self.path));
+            self.add_picture(images::from_clipboard(&self.agent.images, &self.agent.path));
         } else if let Some(file) = images::dropped(text).filter(|_| !self.input.text().starts_with('!')) {
-            let picture = images::from_file(&file, &self.images);
+            let picture = images::from_file(&file, &self.agent.images);
             if picture.is_err() {
                 self.input.paste(text);
             }
@@ -205,14 +207,14 @@ impl<W: Write> App<W> {
             Ok(path) => self.input.insert_picture(&path),
             Err(why) => return self.hint = Some(why),
         }
-        if Model::find(&self.model).is_some_and(|model| !model.sees) {
-            self.hint = Some(format!("{} cannot see images; /model has others", self.model));
+        if Model::find(&self.agent.model).is_some_and(|model| !model.sees) {
+            self.hint = Some(format!("{} cannot see images; /model has others", self.agent.model));
         }
     }
 
     /// Up or down: through the rows of the input, then through earlier messages. A message that waits comes back first.
     pub(super) fn browse_history(&mut self, up: bool) {
-        let waiting = if up && self.input.is_empty() { self.inbox.lock().unwrap().pop_back() } else { None };
+        let waiting = if up && self.input.is_empty() { self.agent.inbox.take_last() } else { None };
         let before = self.input.whole();
         match waiting {
             Some(text) => self.input.set(&text),
@@ -273,7 +275,7 @@ impl<W: Write> App<W> {
         let text = self.input.take();
         self.input.bring_back();
         if self.work.is_some() {
-            self.inbox.lock().unwrap().push_back(text);
+            self.agent.inbox.add(text);
             return None;
         }
         Some(Action::Send(text))

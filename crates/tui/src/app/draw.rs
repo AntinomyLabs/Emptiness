@@ -24,7 +24,7 @@ impl<W: Write> App<W> {
     pub fn next_draw(&self) -> Option<Instant> {
         let wait = match &self.work {
             _ if self.dirty => 16,
-            _ if self.drawn_context != self.meter.context as f64 => 33,
+            _ if self.drawn_context != self.agent.meter.context as f64 => 33,
             _ if self.files.busy() => 30,
             _ if self.is_animating() => 50,
             _ if self.question.is_some() => return None,
@@ -84,7 +84,7 @@ impl<W: Write> App<W> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let file = match (name.strip_prefix("~/"), home) {
             (Some(rest), Some(home)) => home.join(rest),
-            _ => self.cwd.join(&name),
+            _ => self.agent.cwd.join(&name),
         };
         let size = crossterm::terminal::window_size().ok().filter(|s| s.columns > 0 && s.rows > 0);
         let character = size.map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
@@ -94,9 +94,9 @@ impl<W: Write> App<W> {
 
     /// Brings the line that shows the context closer to where it belongs.
     fn move_meter(&mut self) {
-        let target = self.meter.context as f64;
+        let target = self.agent.meter.context as f64;
         self.drawn_context += (target - self.drawn_context) * 0.3;
-        if (target - self.drawn_context).abs() < self.meter.window as f64 / self.width.max(1) as f64 / 4.0 {
+        if (target - self.drawn_context).abs() < self.agent.meter.window as f64 / self.width.max(1) as f64 / 4.0 {
             self.drawn_context = target;
         }
     }
@@ -170,7 +170,7 @@ impl<W: Write> App<W> {
 
     /// The line above the input is the context: the bright part is in use.
     fn rule(&self) -> Line {
-        let used = (self.drawn_context / self.meter.window as f64 * self.width as f64).ceil() as usize;
+        let used = (self.drawn_context / self.agent.meter.window as f64 * self.width as f64).ceil() as usize;
         let used = used.min(self.width);
         Line::of("─".repeat(used), Ink::Full).with("─".repeat(self.width - used), Ink::Rule)
     }
@@ -195,18 +195,18 @@ impl<W: Write> App<W> {
             lines.push(help(enter, "esc close").cut(self.width));
             return lines;
         }
-        let model =
-            Line::of(self.model.to_uppercase(), Ink::Mute).with(format!(" / {}", self.effort.to_uppercase()), Ink::Dim);
-        let mut reach = self.reach.clone();
-        match self.jobs.iter().filter(|job| job.is_running()).count() {
+        let model = Line::of(self.agent.model.to_uppercase(), Ink::Mute)
+            .with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
+        let mut reach = self.agent.reach.clone();
+        match self.agent.jobs.iter().filter(|job| job.is_running()).count() {
             0 => {}
             1 => reach = reach.with("   1 JOB", Ink::Mute),
             n => reach = reach.with(format!("   {n} JOBS"), Ink::Mute),
         }
         // In a narrow window the rest gives way: what commands may do is always there to read.
         let room = |right: &Line| self.width.saturating_sub(INDENT + reach.width() + right.width() + 5);
-        let size = Line::of(short(self.meter.context), Ink::Mute);
-        let full = self.usage(size.clone().with(format!(" / {}", short(self.meter.window)), Ink::Dim));
+        let size = Line::of(short(self.agent.meter.context), Ink::Mute);
+        let full = self.usage(size.clone().with(format!(" / {}", short(self.agent.meter.window)), Ink::Dim));
         let right = if model.width() <= room(&full) { full } else { self.usage(size) };
         let fits = INDENT + reach.width() + right.width() + 2 <= self.width;
         // The line above the input shows the size too.
@@ -221,10 +221,10 @@ impl<W: Write> App<W> {
 
     /// The `size` of the context, how much of the last request came from the cache, and the cost.
     fn usage(&self, size: Line) -> Line {
-        let rate = self.meter.last.hit_rate();
+        let rate = self.agent.meter.last.hit_rate();
         let cache = rate.map(|rate| Line::of("CACHE ", Ink::Dim).with(format!("{rate:.1}%"), Ink::Mute));
         let mut line = size;
-        for part in cache.into_iter().chain([Line::of(dollars(self.meter.cost), Ink::Mute)]) {
+        for part in cache.into_iter().chain([Line::of(dollars(self.agent.meter.cost), Ink::Mute)]) {
             if line.width() > 0 {
                 line.push("   ", Ink::Dim.into());
             }
@@ -255,8 +255,8 @@ impl<W: Write> App<W> {
             lines.push(Line::new());
         }
         lines.extend(work.lines(self.unfolded, self.width));
-        for text in self.inbox.lock().unwrap().iter() {
-            let text = picture::shown(text);
+        for text in self.agent.inbox.waiting() {
+            let text = picture::shown(&text);
             let next = Line::of("↳ NEXT  ", Ink::Dim).with(text.lines().next().unwrap_or_default(), Ink::Mute);
             lines.push(next.and_right(Line::of("(↑) EDIT", Ink::Dim), self.width));
         }

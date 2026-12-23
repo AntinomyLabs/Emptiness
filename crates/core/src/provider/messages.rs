@@ -135,10 +135,11 @@ impl From<CallError> for Failure {
                 retry: api.is_retryable() && !used_up(&parse_text(api.raw_body())["error"]),
                 retry_after: api.retry_after(),
                 spent: Usage::default(),
+                signed_out: false,
             },
             CallError::Timeout(_) | CallError::Connection(_) => Self::unreached(e.to_string()),
             CallError::Request(RequestError::MissingCredentials { .. }) => {
-                Self::fatal("the sign-in is no longer there; sign in again with /login")
+                Self::signed_out("the sign-in is no longer there")
             }
             _ => Self::fatal(e.to_string()),
         }
@@ -154,6 +155,7 @@ impl From<StreamError> for Failure {
                 retry: event.is_retryable(),
                 retry_after: event.retry_after(),
                 spent: Usage::default(),
+                signed_out: false,
             },
             StreamError::Timeout(_) | StreamError::Connection(_) | StreamError::Decode(_) => Self::lost(e.to_string()),
             _ => Self::fatal(e.to_string()),

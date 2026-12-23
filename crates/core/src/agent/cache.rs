@@ -53,7 +53,7 @@ impl Agent {
     /// again. A refresh only reads it, which is far cheaper, until many of them together cost what they save.
     fn time_to_refresh(&self) -> Option<Duration> {
         let life = self.model.cache_life.filter(|life| *life < LONG_LIVED)?;
-        let (after, cache_entry) = (self.refresh_after?, self.cache_entry.as_ref()?);
+        let (after, cache_entry) = (self.settings.refresh_after?, self.cache_entry.as_ref()?);
         let (read, write) = self.model.cache_cost(cache_entry.tokens);
         let age = cache_entry.read_at.elapsed().unwrap_or_default();
         let worth = cache_entry.spent + read < write - read && self.affordable() >= SHORTEST;
@@ -96,7 +96,7 @@ impl Agent {
                 }
             }
             // A gateway that does not know such requests will not learn it.
-            Err(failure) if matches!(failure.status, 400 | 404 | 422) => self.refresh_after = None,
+            Err(failure) if matches!(failure.status, 400 | 404 | 422) => self.settings.refresh_after = None,
             // Any other failure lets the entry expire. It is not worth a second attempt, or the person's attention.
             Err(_) => {}
         }
@@ -254,7 +254,7 @@ mod tests {
         agent.model = Model::find("gpt").unwrap();
         assert!(agent.time_to_refresh().is_none(), "half an hour is long enough");
         agent.model = Model::find("opus").unwrap();
-        agent.refresh_after = None;
+        agent.settings.refresh_after = None;
         assert!(agent.time_to_refresh().is_none());
     }
 }

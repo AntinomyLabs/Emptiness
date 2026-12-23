@@ -1,4 +1,5 @@
-//! The interface: what is on the screen, and what the keys do. It knows the agent only through its events.
+//! The interface: what is on the screen, and what the keys do. It knows the agent only through its events
+//! and what [`Standing`] reads of it.
 
 mod draw;
 mod entry;
@@ -7,21 +8,21 @@ mod mouse;
 mod picker;
 mod print;
 mod question;
+mod standing;
 mod suggest;
 #[cfg(test)]
 mod tests;
 mod work;
 
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use emptiness_core::agent::HARNESS;
-use emptiness_core::{Agent, Answer, Cancel, End, Event, Inbox, Job, Meter, Mode, Sandbox};
+use emptiness_core::agent::from_harness;
+use emptiness_core::{Agent, Answer, End, Event};
 
 use crate::files::Files;
-use crate::format::{indented, program_name, seconds};
+use crate::format::{indented, seconds};
 use crate::input::Input;
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
@@ -30,6 +31,7 @@ use crate::screen::Screen;
 use entry::Entry;
 use picker::Picker;
 use question::OpenQuestion;
+use standing::{Standing, reach};
 use suggest::Suggest;
 use work::{Running, Work};
 
@@ -100,32 +102,20 @@ pub struct App<W: Write> {
     /// The text whose list was closed, or which came from the history and is not being written.
     dismissed: Option<String>,
     files: Files,
-    cwd: PathBuf,
     /// Whether the keys are explained under the input.
     show_keys: bool,
     input: Input,
-    /// Where the pictures of this session are kept.
-    images: PathBuf,
-    /// Where its programs are looked for.
-    path: OsString,
     /// Questions on the side: those still open, and the answers that wait for a text to be complete.
     pub asked: Vec<String>,
     answers: Vec<Answer>,
     /// The text being written, and whether it is only an update between commands.
     stream: Option<(Stream, bool)>,
     work: Option<Work>,
-    meter: Meter,
+    agent: Standing,
     /// Where the meter is drawn while it moves to its new place.
     drawn_context: f64,
-    pub model: String,
-    pub effort: String,
-    reach: Line,
-    /// What commands have left running.
-    pub jobs: Vec<Job>,
     turns: usize,
     hint: Option<String>,
-    inbox: Inbox,
-    cancel: Cancel,
     press_again: Option<PressAgain>,
     dirty: bool,
     last_draw: Instant,
@@ -133,7 +123,7 @@ pub struct App<W: Write> {
 
 impl<W: Write> App<W> {
     pub fn new(screen: Screen<W>, size: (usize, usize), agent: &Agent) -> Self {
-        let meter = agent.meter();
+        let agent = Standing::of(agent);
         Self {
             screen,
             width: size.0,
@@ -154,26 +144,17 @@ impl<W: Write> App<W> {
             suggesting: Suggest::Nothing,
             suggestions: Menu::default(),
             dismissed: None,
-            files: Files::new(agent.sandbox.program("git")),
-            cwd: agent.cwd().to_path_buf(),
+            files: Files::default(),
             show_keys: false,
             input: Input::default(),
-            images: images(agent),
-            path: agent.sandbox.path(),
             asked: Vec::new(),
             answers: Vec::new(),
             stream: None,
             work: None,
-            drawn_context: meter.context as f64,
-            meter,
-            model: agent.model.id.to_string(),
-            effort: agent.model.effort(&agent.effort).to_string(),
-            reach: reach(&agent.sandbox),
-            jobs: agent.jobs_seen().to_vec(),
+            drawn_context: agent.meter.context as f64,
+            agent,
             turns: 0,
             hint: None,
-            inbox: agent.inbox.clone(),
-            cancel: agent.cancel.clone(),
             press_again: None,
             dirty: true,
             last_draw: Instant::now() - Duration::from_secs(1),
@@ -182,12 +163,7 @@ impl<W: Write> App<W> {
 
     /// The agent was replaced or changed.
     pub fn sync(&mut self, agent: &Agent) {
-        (self.inbox, self.cancel, self.meter) = (agent.inbox.clone(), agent.cancel.clone(), agent.meter());
-        (self.model, self.effort) = (agent.model.id.to_string(), agent.model.effort(&agent.effort).to_string());
-        (self.reach, self.dirty) = (reach(&agent.sandbox), true);
-        self.files.git = agent.sandbox.program("git");
-        self.images = images(agent);
-        self.jobs = agent.jobs_seen().to_vec();
+        (self.agent, self.dirty) = (Standing::of(agent), true);
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.
@@ -228,7 +204,7 @@ impl<W: Write> App<W> {
     }
 
     pub fn begin_turn(&mut self, text: &str) {
-        if !text.starts_with(HARNESS) {
+        if from_harness(text).is_none() {
             self.input.keep(text);
         }
         self.begin_message();
@@ -248,7 +224,7 @@ impl<W: Write> App<W> {
         if let Some(i) = self.asked.iter().position(|q| *q == answer.question) {
             self.asked.remove(i);
         }
-        (self.meter.cost, self.dirty) = (self.meter.cost + answer.cost, true);
+        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + answer.cost, true);
         match self.stream {
             Some(_) => self.answers.push(answer),
             None => self.print_aside(&answer),
@@ -262,7 +238,7 @@ impl<W: Write> App<W> {
             (_, Some(_)) => '●',
             _ => '○',
         };
-        let folder = self.cwd.file_name().unwrap_or(self.cwd.as_os_str()).to_string_lossy();
+        let folder = self.agent.cwd.file_name().unwrap_or(self.agent.cwd.as_os_str()).to_string_lossy();
         let name: String = folder.chars().filter(|c| !c.is_control()).collect();
         format!("{state} {name}")
     }
@@ -276,14 +252,14 @@ impl<W: Write> App<W> {
         match end {
             End::Done => {}
             End::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
-            End::Stopped(why) => self.print_stopped(&why),
+            End::Stopped { why, remedy } => self.print_stopped(&why, remedy),
         }
         self.dirty = true;
     }
 
     /// Messages that were waiting when the person stopped the turn go back where they were written.
     pub fn restore_queued(&mut self) {
-        let waiting: Vec<String> = self.inbox.lock().unwrap().drain(..).collect();
+        let waiting = self.agent.inbox.take_all();
         if !waiting.is_empty() {
             let mut text = waiting.join("\n");
             if !self.input.is_empty() {
@@ -338,7 +314,7 @@ impl<W: Write> App<W> {
                 }
                 self.print_command(done);
             }
-            Event::Allowed(sandbox) => self.reach = reach(&sandbox),
+            Event::Allowed(sandbox) => self.agent.reach = reach(&sandbox),
             Event::Edited { edit, by_person } => self.print_edit(&edit, by_person),
             Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Missed(miss) => self.print_miss(&miss),
@@ -350,8 +326,8 @@ impl<W: Write> App<W> {
                 self.input.keep(&text);
                 self.print_user_message(&text);
             }
-            Event::Meter(meter) => self.meter = meter,
-            Event::Jobs(jobs) => self.jobs = jobs,
+            Event::Meter(meter) => self.agent.meter = meter,
+            Event::Jobs(jobs) => self.agent.jobs = jobs,
         }
     }
 
@@ -365,25 +341,4 @@ impl<W: Write> App<W> {
             work.start_over("WAITING");
         }
     }
-}
-
-fn images(agent: &Agent) -> PathBuf {
-    agent.transcript().path().with_file_name("images")
-}
-
-/// What commands may do, for the person to see at any time: the further they reach, the louder.
-fn reach(sandbox: &Sandbox) -> Line {
-    let name = sandbox.mode.name().to_uppercase();
-    if sandbox.mode == Mode::Yolo {
-        let loud = Style { ink: Ink::Danger, bold: true, invert: true, ..Style::default() };
-        return Line::of(format!(" {name} "), loud);
-    }
-    let mut reach = Line::of(name, if sandbox.mode == Mode::ReadOnly { Ink::Dim } else { Ink::Mute });
-    if sandbox.network {
-        reach = reach.with(" + NETWORK", Ink::Caution);
-    }
-    for program in &sandbox.outside {
-        reach = reach.with(format!(" + {}", program_name(program).to_uppercase()), Ink::Caution);
-    }
-    reach
 }

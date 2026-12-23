@@ -156,7 +156,7 @@ impl Agent {
                 (out.text + &left.unwrap_or_default(), End::Done)
             }
             Ok(None) => ("[stopped by the person]".into(), End::Interrupted),
-            Err(e) => return Ok(End::Stopped(format!("bash could not be started: {e}"))),
+            Err(e) => return Ok(End::stopped(format!("bash could not be started: {e}"))),
         };
         let ran = format!("[harness] before this message the person ran a command themself:\n$ {command}\n{said}");
         self.meta.told.ran.push(ran);
@@ -181,7 +181,7 @@ impl Agent {
         });
         let before =
             Snapshot::take(&input.command, &self.session.cwd, &self.unseen(), self.sandbox.hidden(&self.session.dir));
-        let images = self.session.dir.join(picture::FOLDER);
+        let images = self.session.images();
         let had = picture::in_folder(&images);
         let started = Instant::now();
         // A command can have moved the folder away, and without one nothing would run any more.
@@ -196,7 +196,7 @@ impl Agent {
                     .current_dir(&self.session.cwd)
                     .env("EMPTINESS_SESSION", &self.session.dir)
                     .env("PATH", found_in);
-                let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
+                let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
                 let enough = async {
                     if by_person {
                         pending().await // whoever runs it themself sees it, and can stop it

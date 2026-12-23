@@ -22,7 +22,7 @@ pub fn edit(agent: &Agent, path: &Path) -> io::Result<()> {
 
 /// Shows a text that can be longer than any window, from its end.
 pub fn page(agent: &Agent, text: &[u8]) -> io::Result<()> {
-    let path = agent.transcript().path().with_file_name(".state").join("history.txt");
+    let path = agent.session.private("history.txt");
     std::fs::write(&path, text)?;
     // ctrl+c is a key like any other there, and not a signal, which would end this program too.
     let mut command = shell(agent, "stty -isig; ${PAGER:-less} \"$1\"; stty isig", &path);
@@ -38,7 +38,7 @@ pub fn page(agent: &Agent, text: &[u8]) -> io::Result<()> {
 
 /// A message written in the editor. It goes back into the input, to be read once more before it is sent.
 pub fn compose(agent: &Agent, draft: &str) -> io::Result<String> {
-    let path = agent.transcript().path().with_file_name(".state").join("message.md");
+    let path = agent.session.private("message.md");
     std::fs::write(&path, draft)?;
     let text = edit(agent, &path).and_then(|()| std::fs::read_to_string(&path));
     let _ = std::fs::remove_file(&path);

@@ -1,37 +1,47 @@
 //! Emptiness: a loop, one bash tool, and a context the model manages itself.
+//!
+//! An interface makes an [`Agent`] and calls [`Agent::turn`]. What happens comes as an [`Event`], what the person has to
+//! decide as a [`Question`], and what happened before as a [`Record`]. Nothing here knows how any of it is shown, or what
+//! the person types to get it: a [`Remedy`] says what would help, and the interface says how that is done.
 
 pub mod agent;
-pub mod ask;
 pub mod auth;
 pub mod bash;
 pub mod changes;
-pub mod edit;
 pub mod helpers;
-pub mod jobs;
-pub mod journal;
 pub mod keychain;
-pub mod look;
 pub mod picture;
-pub mod ports;
 pub mod programs;
 pub mod provider;
 pub mod sandbox;
-pub mod search;
 pub mod session;
-pub mod shorten;
-pub mod transcript;
-pub mod undo;
 pub mod variables;
 
-pub use agent::{Agent, Answer, Aside, End, Event, Inbox, Meter};
+// Of these an interface needs no more than is named below. The tests look into three of them.
+mod ask;
+mod edit;
+mod jobs;
+mod journal;
+mod look;
+#[doc(hidden)]
+pub mod ports;
+#[doc(hidden)]
+pub mod search;
+mod shorten;
+#[doc(hidden)]
+pub mod transcript;
+mod undo;
+
+pub use agent::{Agent, Answer, Aside, End, Event, Inbox, Meter, Settings};
 pub use ask::{Person, Question};
 pub use auth::Accounts;
 pub use changes::Change;
 pub use jobs::Job;
 pub use journal::{Finished, Miss, Record};
-pub use provider::{EFFORTS, Model, models};
+pub use provider::{EFFORTS, Model, Remedy, models};
 pub use sandbox::{Access, Mode, Sandbox, Search};
 pub use session::Session;
+pub use transcript::Edit;
 
 use std::sync::Arc;
 use tokio::sync::watch;

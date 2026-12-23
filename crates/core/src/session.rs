@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::Job;
+use crate::picture;
 use crate::programs;
 use crate::provider::Usage;
 use crate::sandbox::Sandbox;
@@ -99,6 +100,16 @@ impl Session {
     /// The name of its folder, which no other session has.
     pub fn name(&self) -> &str {
         name_of(&self.dir)
+    }
+
+    /// Where the pictures are kept.
+    pub fn images(&self) -> PathBuf {
+        self.dir.join(picture::FOLDER)
+    }
+
+    /// A file of the program itself, which commands can neither read nor change.
+    pub fn private(&self, name: &str) -> PathBuf {
+        picture::private(&self.images(), name)
     }
 
     pub fn create(home: &Path, cwd: &Path) -> io::Result<Self> {

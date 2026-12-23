@@ -49,7 +49,7 @@ pub trait Provider {
 
     /// A new access token for one that runs out. Called with the file of sign-ins locked.
     fn renew<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
-        Box::pin(async { Err(Failure::fatal("this sign-in cannot be renewed; sign in again with /login")) })
+        Box::pin(async { Err(Failure::signed_out("this sign-in cannot be renewed")) })
     }
 
     /// The models it has now and that this program can talk to, the newest first.
@@ -301,6 +301,15 @@ pub enum Delta {
     Command(String),
 }
 
+/// What the person can do about a failure. How that is done here, the interface says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Remedy {
+    SignIn,
+    /// Take something out of the context, or begin a new session.
+    Shorten,
+}
+
 #[derive(Debug, Clone)]
 pub struct Failure {
     /// 0 when no answer came.
@@ -310,11 +319,24 @@ pub struct Failure {
     pub retry_after: Option<Duration>,
     /// What came before it broke off, which is paid for all the same. What the model wrote is estimated.
     pub spent: Usage,
+    /// There is no sign-in, or it is not good any more.
+    pub signed_out: bool,
 }
 
 impl Failure {
     pub fn fatal(text: impl Into<String>) -> Self {
-        Self { status: 0, text: text.into(), retry: false, retry_after: None, spent: Usage::default() }
+        Self {
+            status: 0,
+            text: text.into(),
+            retry: false,
+            retry_after: None,
+            spent: Usage::default(),
+            signed_out: false,
+        }
+    }
+
+    pub fn signed_out(text: impl Into<String>) -> Self {
+        Self { signed_out: true, ..Self::fatal(text) }
     }
 
     /// The service could not be reached.
@@ -325,6 +347,14 @@ impl Failure {
     /// It began to answer, and the rest did not come.
     pub fn lost(text: impl Into<String>) -> Self {
         Self { status: 200, ..Self::unreached(text) }
+    }
+
+    pub fn remedy(&self) -> Option<Remedy> {
+        match self {
+            _ if self.context_full() => Some(Remedy::Shorten),
+            _ if self.signed_out || self.status == 401 => Some(Remedy::SignIn),
+            _ => None,
+        }
     }
 
     /// What was sent is not accepted as it is, which an edit of the context can cause. Every service says it in words of

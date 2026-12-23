@@ -33,10 +33,10 @@ impl<W: Write> App<W> {
             commands(text)
         } else if let Some(typed) = text.strip_prefix("/workspace add ").filter(|t| !t.contains('\n')) {
             self.suggesting = Suggest::Folders;
-            folders(typed, &self.cwd)
+            folders(typed, &self.agent.cwd)
         } else if let Some((from, typed)) = self.input.word('@') {
             self.suggesting = Suggest::Files(from);
-            self.files.look(&self.cwd);
+            self.files.look(&self.agent.git, &self.agent.cwd);
             let found = best(typed, self.files.get().iter().map(String::as_str), 100);
             found.into_iter().map(|f| Item::new(f, "", f)).collect()
         } else {

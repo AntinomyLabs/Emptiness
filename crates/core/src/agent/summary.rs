@@ -64,7 +64,7 @@ impl Agent {
             if !failure.retry || tried + 1 == TRIES {
                 break;
             }
-            let wait = failure.retry_after.unwrap_or(self.retry_after * (1 << tried));
+            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << tried));
             self.emit(Event::Retrying { why: failure.text, wait });
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}

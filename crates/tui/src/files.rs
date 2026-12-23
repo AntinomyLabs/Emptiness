@@ -18,25 +18,20 @@ const FRESH: Duration = Duration::from_secs(10);
 /// The files under a folder, listed beside everything else that goes on.
 #[derive(Default)]
 pub struct Files {
-    /// The program that lists them. Without it they are looked for one by one.
-    pub git: PathBuf,
     found: Vec<String>,
     made: Option<Instant>,
     coming: Option<Receiver<Vec<String>>>,
 }
 
 impl Files {
-    pub fn new(git: PathBuf) -> Self {
-        Self { git, ..Self::default() }
-    }
-
-    /// Makes the list when there is none, or only an old one.
-    pub fn look(&mut self, folder: &Path) {
+    /// Makes the list when there is none, or only an old one. `git` lists them; without it they are looked for one by
+    /// one.
+    pub fn look(&mut self, git: &Path, folder: &Path) {
         if self.coming.is_some() || self.made.is_some_and(|m| m.elapsed() < FRESH) {
             return;
         }
         let (to, coming) = channel();
-        let (git, folder) = (self.git.clone(), folder.to_path_buf());
+        let (git, folder) = (git.to_path_buf(), folder.to_path_buf());
         std::thread::spawn(move || to.send(tracked(&git, &folder).unwrap_or_else(|| walk(&folder))));
         self.coming = Some(coming);
     }
@@ -189,8 +184,8 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "target\n.*\n").unwrap();
         let init = Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap();
         assert!(init.success());
-        let mut files = Files::new("git".into());
-        files.look(&dir);
+        let mut files = Files::default();
+        files.look(Path::new("git"), &dir);
         while files.busy() {
             files.get();
             std::thread::sleep(Duration::from_millis(5));

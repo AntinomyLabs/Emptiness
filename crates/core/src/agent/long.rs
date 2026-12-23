@@ -50,7 +50,7 @@ impl Agent {
     async fn wait_for_command(&mut self, id: i32, long: Long, description: &str) -> Outcome {
         let Long { command, running } = long;
         let (output, begun) = (running.output.clone(), Instant::now());
-        let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
+        let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
         let (searches, session, refused) = (self.searches.clone(), self.session.dir.clone(), self.no_search(None));
         let waiting = searches.during(&session, refused, running.wait(enough, &cancel));
         let (outcome, result) = match self.keeping_cache(waiting).await {
@@ -76,7 +76,7 @@ impl Agent {
 
     /// One that was detached prints to a file of its own, and its exit code is lost.
     async fn wait_for_job(&mut self, id: i32, job: &Job) -> (Outcome, &'static str) {
-        let (cancel, enough) = (self.cancel.clone(), enough(self.patience, self.inbox.clone()));
+        let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
         let over = async {
             while job.is_running() {
                 sleep(LOOK_EVERY).await;
@@ -163,7 +163,7 @@ fn first_line(command: &str) -> &str {
 pub(super) async fn enough(patience: Duration, inbox: Inbox) {
     let said = async {
         sleep(AT_LEAST.min(patience)).await;
-        while inbox.lock().unwrap().is_empty() {
+        while inbox.is_empty() {
             sleep(LOOK_EVERY).await;
         }
     };
@@ -186,7 +186,7 @@ mod tests {
             started.elapsed().as_secs()
         };
         assert_eq!(took(Duration::from_secs(120)).await, 120);
-        inbox.lock().unwrap().push_back("stop that".into());
+        inbox.add("stop that");
         assert_eq!(took(Duration::from_secs(120)).await, 5, "most commands are over by then");
         assert_eq!(took(Duration::from_secs(1)).await, 1);
     }

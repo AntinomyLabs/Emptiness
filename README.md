@@ -286,7 +286,10 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
 | [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
+| [`app/standing.rs`](crates/tui/src/app/standing.rs) | The only place where the screen reads the agent |
 | [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
+
+The core knows nothing of the terminal. It says what happens as events and asks the person through questions, so another interface can use it as it is. [`lib.rs`](crates/core/src/lib.rs) names what an interface needs.
 
 To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it, as [`responses.rs`](crates/core/src/provider/responses.rs) does for OpenAI. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
 

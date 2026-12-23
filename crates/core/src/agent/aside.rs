@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Agent;
 use crate::auth::Accounts;
-use crate::provider::{Failure, Model, Reply, Request};
+use crate::provider::{Failure, Model, Remedy, Reply, Request};
 use crate::session::name_of;
 use crate::transcript::{from_person, handed_over, read};
 
@@ -32,6 +32,7 @@ pub struct Aside {
 pub struct Answer {
     pub question: String,
     pub text: Result<String, String>,
+    pub remedy: Option<Remedy>,
     pub cost: f64,
 }
 
@@ -57,16 +58,16 @@ impl Agent {
 
 impl Aside {
     pub async fn ask(self, question: String) -> Answer {
-        let (text, cost) = match self.request(&format!("{ASIDE}\n\n{question}")).await {
+        let (text, remedy, cost) = match self.request(&format!("{ASIDE}\n\n{question}")).await {
             Ok(reply) => {
                 let empty = reply.text.trim().is_empty();
                 let text = if empty { Err("There was no answer in words.".into()) } else { Ok(reply.text) };
-                (text, self.model.cost(&reply.usage))
+                (text, None, self.model.cost(&reply.usage))
             }
-            Err(failure) => (Err(failure.text), 0.0),
+            Err(failure) => (Err(failure.text.clone()), failure.remedy(), 0.0),
         };
         *self.spent.lock().unwrap() += cost;
-        Answer { question, text, cost }
+        Answer { question, text, remedy, cost }
     }
 
     /// Sends the context and `text` after it.

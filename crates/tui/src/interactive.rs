@@ -83,8 +83,7 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
 
 /// What was said too late for the turn, as when its last reply was being written, or while a command of the person ran.
 fn waiting(host: &Host) -> Option<String> {
-    let waiting: Vec<String> = host.agent.inbox.lock().unwrap().drain(..).collect();
-    Some(waiting.join("\n\n")).filter(|m| !m.is_empty())
+    Some(host.agent.inbox.take_all().join("\n\n")).filter(|m| !m.is_empty())
 }
 
 async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<()> {

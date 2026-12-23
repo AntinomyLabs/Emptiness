@@ -5,12 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::terminal;
-use emptiness_core::agent::{HARNESS, WORTH_A_WORD};
+use emptiness_core::agent::{WORTH_A_WORD, from_harness};
 use emptiness_core::picture;
 use emptiness_core::provider::{Provider, old};
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
-use emptiness_core::transcript::{self, Part, role, text_of};
 use emptiness_core::{EFFORTS, Job, Mode, Model, Search, Session, models};
 use futures_util::future::join_all;
 
@@ -341,7 +340,7 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
     }
     if !again {
         text += "\n/redo brings it back.";
-        if !turn.message.starts_with(HARNESS) {
+        if from_harness(&turn.message).is_none() {
             ui.app.set_draft(&turn.message);
         }
     }
@@ -403,9 +402,7 @@ pub async fn leave_jobs(ui: &mut Ui, host: &mut Host) -> io::Result<bool> {
 
 /// The last answer as it was written, without the line breaks of the screen.
 fn copy_answer(ui: &mut Ui, host: &Host) {
-    let items = host.agent.transcript().items();
-    let answers = items.iter().rev().filter(|m| role(m) == "assistant").map(|m| text_of(m));
-    let Some(answer) = answers.into_iter().find(|t| !t.trim().is_empty()) else {
+    let Some(answer) = host.agent.last_answer() else {
         return ui.app.notice("copy", "There is no answer yet.");
     };
     let said = match clipboard::copy(&answer) {
@@ -585,7 +582,7 @@ fn describe_limits(host: &Host) -> String {
 fn show_context(ui: &mut Ui, host: &Host) {
     let transcript = host.agent.transcript();
     let m = host.agent.meter();
-    let mut parts: Vec<Part> = transcript.items().iter().flat_map(|item| transcript::parts(item)).collect();
+    let mut parts = host.agent.parts();
     let total = parts.iter().map(|p| p.size).sum::<usize>().max(1);
     let row = |size: usize, kind: &str, text: &str| {
         let share = Line::of(format!("  {:>3}%  ", size * 100 / total), Ink::Full);

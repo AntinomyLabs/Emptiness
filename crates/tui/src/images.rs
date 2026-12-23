@@ -12,7 +12,7 @@ const NONE: &str = "There is no image in the clipboard";
 /// Adds the picture in the clipboard to the session. `path` is where programs are looked for.
 pub fn from_clipboard(folder: &Path, path: &OsStr) -> Result<PathBuf, String> {
     // Beside the pictures, where a command cannot have left a link of that name.
-    let target = folder.with_file_name(".state").join("clipboard.png");
+    let target = picture::private(folder, "clipboard.png");
     let found = clipboard(&target, "", path);
     // It can be a file that was copied, and not what is in it.
     let added = if is_picture(&found) { from_file(&found, folder) } else { Err(NONE.into()) };

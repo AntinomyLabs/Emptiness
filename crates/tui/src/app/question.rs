@@ -114,7 +114,7 @@ impl<W: Write> App<W> {
         match key.code {
             // Going away without an answer. A turn ends with it.
             KeyCode::Esc | KeyCode::Char('c') if ctrl || key.code == KeyCode::Esc => {
-                self.cancel.cancel();
+                self.agent.cancel.cancel();
                 return;
             }
             KeyCode::Char('u') if ctrl => asked.typed.clear(),

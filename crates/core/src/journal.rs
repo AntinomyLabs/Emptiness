@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::changes::Change;
 use crate::picture;
-use crate::provider::{Thinking, Usage};
+use crate::provider::{Remedy, Thinking, Usage};
 use crate::sandbox::Access;
 use crate::transcript::{Edit, Raw, role, text_in};
 
@@ -79,6 +79,8 @@ pub enum Record {
     Interrupted,
     Stopped {
         why: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remedy: Option<Remedy>,
     },
     /// The files of the project around a turn, as trees in the repository of [`crate::undo`].
     Changed {

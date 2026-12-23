@@ -26,11 +26,11 @@ use crate::bash;
 use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
-use crate::provider::{Delta, Failure, Model, Reply, Request, Stop, Thinking, Usage, models};
+use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Stop, Thinking, Usage, models};
 use crate::sandbox::{Sandbox, Search};
 use crate::search::Searches;
 use crate::session::{Meta, Session};
-use crate::transcript::{Adopted, Edit, LATER, Raw, Transcript, message, said};
+use crate::transcript::{Adopted, Edit, LATER, Part, Raw, Transcript, message, parts, role, said, text_of};
 use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
@@ -57,7 +57,6 @@ const SHORTEST: u64 = 1000;
 pub const HARNESS: &str = "[harness] ";
 /// And how the line begins that follows every round.
 pub const STATUS: &str = "[harness] context ";
-const CONTEXT_FULL: &str = "the context is full: shorten it with /context, or /new";
 /// How many files the model is told about by name at once.
 const NAMED: usize = 20;
 
@@ -128,12 +127,77 @@ enum By {
 pub enum End {
     Done,
     Interrupted,
-    /// The turn stopped for this reason.
-    Stopped(String),
+    /// The turn stopped for this reason, and what the person can do about it.
+    Stopped {
+        why: String,
+        remedy: Option<Remedy>,
+    },
+}
+
+impl End {
+    fn stopped(why: impl Into<String>) -> Self {
+        Self::Stopped { why: why.into(), remedy: None }
+    }
+
+    fn context_full() -> Self {
+        Self::Stopped { why: "the context is full".into(), remedy: Some(Remedy::Shorten) }
+    }
 }
 
 /// Messages typed while the model works. They reach it after the commands under way.
-pub type Inbox = Arc<Mutex<VecDeque<String>>>;
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<Mutex<VecDeque<String>>>);
+
+impl Inbox {
+    pub fn add(&self, text: impl Into<String>) {
+        self.0.lock().unwrap().push_back(text.into());
+    }
+
+    /// Takes back what was said last.
+    pub fn take_last(&self) -> Option<String> {
+        self.0.lock().unwrap().pop_back()
+    }
+
+    pub fn take_all(&self) -> Vec<String> {
+        self.0.lock().unwrap().drain(..).collect()
+    }
+
+    /// What is waiting, without taking it.
+    pub fn waiting(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+}
+
+/// How the agent works, whatever session it is.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Keeps the prompt cache alive during long commands, this long after it was last read. `None` lets it expire.
+    pub refresh_after: Option<Duration>,
+    /// The wait before a failed request is tried again. It doubles each time, five times at most.
+    pub retry_after: Duration,
+    /// How long a call waits for a command before it returns, and the command goes on.
+    pub patience: Duration,
+    /// The work ends when the session has cost so many dollars.
+    pub budget: Option<f64>,
+    /// How large the context may get, in tokens, before old outputs are taken out of it, if not as usual.
+    pub context_limit: Option<u64>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            refresh_after: Some(REFRESH_AFTER),
+            retry_after: Duration::from_secs(1),
+            patience: bash::PATIENCE,
+            budget: None,
+            context_limit: None,
+        }
+    }
+}
 
 pub struct Agent {
     pub model: Model,
@@ -141,26 +205,19 @@ pub struct Agent {
     pub session: Session,
     pub cancel: Cancel,
     pub inbox: Inbox,
-    /// Keeps the prompt cache alive during long commands, this long after it was last read. `None` lets it expire.
-    pub refresh_after: Option<Duration>,
-    /// The wait before a failed request is tried again. It doubles each time, five times at most.
-    pub retry_after: Duration,
-    /// How long a call waits for a command before it returns, and the command goes on.
-    pub patience: Duration,
+    pub settings: Settings,
     /// When the time began that the work may take, and how long that is.
     time: Option<(Instant, Duration)>,
     /// The model was told that little of it is left.
     warned: bool,
-    /// The work ends when the session has cost so many dollars.
-    pub budget: Option<f64>,
     /// Nobody is there to answer.
     alone: bool,
-    /// How large the context may get, in tokens, before old outputs are taken out of it, if not as usual.
-    pub context_limit: Option<u64>,
-    /// How large it was when the model was last asked about it, and how large it has to be to be shortened again.
+    /// How large the context was when the model was last asked about it, and how large it has to be to be shortened again.
     asked_at: u64,
     full_at: u64,
     pub sandbox: Sandbox,
+    /// Whether the network and the search were open from the start.
+    open_at_first: (bool, Search),
     /// Who decides about a command that needs more than the sandbox gives. Without anyone it is not run.
     pub person: Person,
     /// Puts what commands look for on the web to the search service.
@@ -233,14 +290,11 @@ impl Agent {
             session,
             cancel: Cancel::new(),
             inbox: Inbox::default(),
-            refresh_after: Some(REFRESH_AFTER),
-            retry_after: Duration::from_secs(1),
-            patience: bash::PATIENCE,
+            settings: Settings::default(),
+            open_at_first: (sandbox.network, sandbox.search),
             time: None,
             warned: false,
-            budget: None,
             alone: false,
-            context_limit: None,
             asked_at: 0,
             full_at: 0,
             edited: transcript.edit_pending(),
@@ -261,6 +315,31 @@ impl Agent {
             _lock: lock,
             events,
         })
+    }
+
+    /// An agent for another session. It goes on with the same settings and with what commands have left running. What the
+    /// person allowed in this session is over.
+    pub fn for_session(&mut self, session: Session) -> io::Result<Self> {
+        let mut sandbox = self.sandbox.clone();
+        (sandbox.network, sandbox.search) = self.open_at_first;
+        sandbox.outside.clear();
+        let mut new =
+            Self::new(self.accounts.clone(), session, self.model, &self.effort, sandbox, self.events.clone())?;
+        (new.settings, new.person, new.time) = (self.settings.clone(), self.person.clone(), self.time);
+        new.searches = self.searches.clone();
+        new.take_jobs(self);
+        Ok(new)
+    }
+
+    /// The last thing the model said in words.
+    pub fn last_answer(&self) -> Option<String> {
+        let answers = self.transcript.items().iter().rev().filter(|m| role(m) == "assistant");
+        answers.map(|m| text_of(m)).find(|text| !text.trim().is_empty())
+    }
+
+    /// What the context consists of.
+    pub fn parts(&self) -> Vec<Part> {
+        self.transcript.items().iter().flat_map(|item| parts(item)).collect()
     }
 
     pub fn transcript(&self) -> &Transcript {
@@ -351,7 +430,7 @@ impl Agent {
         self.goes_on_alone = matches!(end, Ok(End::Done));
         match &end {
             Ok(End::Interrupted) => self.log(Record::Interrupted),
-            Ok(End::Stopped(why)) => self.log(Record::Stopped { why: why.clone() }),
+            Ok(End::Stopped { why, remedy }) => self.log(Record::Stopped { why: why.clone(), remedy: *remedy }),
             _ => {}
         }
         end
@@ -369,7 +448,7 @@ impl Agent {
             if let Stop::Refusal(category) = &reply.stop {
                 let why = format!("declined by a safety classifier ({category})");
                 let Some(other) = self.model.stand_in(category) else {
-                    return Ok(End::Stopped(format!("{why}; nothing of it was kept")));
+                    return Ok(End::stopped(format!("{why}; nothing of it was kept")));
                 };
                 self.model = other;
                 let why = format!("{why}; {} answers for the rest of this turn", other.id);
@@ -380,7 +459,7 @@ impl Agent {
             let silent = reply.message.is_none() || (reply.calls.is_empty() && reply.text.trim().is_empty());
             let empty = silent && reply.stop == Stop::Done;
             idle = if empty || reply.stop == Stop::MaxTokens { idle + 1 } else { 0 };
-            let stuck = || End::Stopped(format!("{IDLE} replies in a row were empty or cut off at the output limit"));
+            let stuck = || End::stopped(format!("{IDLE} replies in a row were empty or cut off at the output limit"));
             if empty {
                 if idle == IDLE {
                     return Ok(stuck());
@@ -401,7 +480,7 @@ impl Agent {
                 }
             }
             match reply.stop {
-                Stop::ContextFull if !self.shorten(true)? => return Ok(End::Stopped(CONTEXT_FULL.into())),
+                Stop::ContextFull if !self.shorten(true)? => return Ok(End::context_full()),
                 Stop::ContextFull => self.note("your reply was cut off, because the context was full."),
                 Stop::MaxTokens if idle == IDLE => return Ok(stuck()),
                 Stop::MaxTokens => self.note(&format!(
@@ -409,14 +488,13 @@ impl Agent {
                      commands ran. Take a smaller step.",
                     grouped(limit.into())
                 )),
-                _ if matches!(self.transcript.items().last(), Some(m) if crate::transcript::role(m) == "assistant") => {
+                _ if matches!(self.transcript.items().last(), Some(m) if role(m) == "assistant") => {
                     return Ok(End::Done);
                 }
                 _ => {}
             }
 
-            let waiting: Vec<String> = self.inbox.lock().unwrap().drain(..).collect();
-            for text in waiting {
+            for text in self.inbox.take_all() {
                 self.transcript.push_user(&text);
                 self.log(Record::Message { text: text.clone() });
                 self.emit(Event::Delivered(text));
@@ -651,7 +729,7 @@ impl Agent {
             if self.affordable() < SHORTEST {
                 let spent = self.meta.cost;
                 let why = format!("the rest of the budget does not pay for another request: ${spent:.2} are spent");
-                return Ok(Err(End::Stopped(why)));
+                return Ok(Err(End::stopped(why)));
             }
             self.emit(Event::Thinking);
             let failure = match self.send().await {
@@ -692,9 +770,9 @@ impl Agent {
             };
             *tried += 1;
             if !failure.retry || *tried == most || failure.context_full() {
-                return Ok(Err(End::Stopped(explain(&failure))));
+                return Ok(Err(explain(&failure)));
             }
-            let wait = failure.retry_after.unwrap_or(self.retry_after * (1 << (*tried - 1).min(5)));
+            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (*tried - 1).min(5)));
             self.log(Record::Retried { why: failure.text.clone(), wait: wait.as_secs_f64() });
             self.emit(Event::Retrying { why: failure.text, wait });
             tokio::select! {
@@ -714,7 +792,7 @@ impl Agent {
     /// How many tokens of a reply the rest of the budget pays for, once the context is sent.
     fn affordable(&self) -> u64 {
         let price = self.model.cost(&Usage { output: 1, ..Usage::default() });
-        let Some(budget) = self.budget.filter(|_| price > 0.0) else { return u64::MAX };
+        let Some(budget) = self.settings.budget.filter(|_| price > 0.0) else { return u64::MAX };
         let context = self.meta.told.context;
         let context = if context > 0 { context } else { self.transcript.tokens() as u64 };
         let (read, write) = self.model.cache_cost(context);
@@ -806,13 +884,17 @@ impl Agent {
 }
 
 /// Why a turn ended, for the person.
-fn explain(failure: &Failure) -> String {
-    match failure.status {
-        _ if failure.context_full() => CONTEXT_FULL.into(),
-        401 => format!("HTTP 401: {}\nType /login to sign in again.", failure.text),
-        status if status > 200 => format!("HTTP {status}: {}", failure.text),
-        _ => failure.text.clone(),
+fn explain(failure: &Failure) -> End {
+    if failure.context_full() {
+        return End::context_full();
     }
+    let status = if failure.status > 200 { format!("HTTP {}: ", failure.status) } else { String::new() };
+    End::Stopped { why: status + &failure.text, remedy: failure.remedy() }
+}
+
+/// What the harness says where the person would, such as that a command is over. `None` when it is the person's.
+pub fn from_harness(text: &str) -> Option<&str> {
+    text.strip_prefix(HARNESS)
 }
 
 /// Names of files for the model, the first of them if there are many.

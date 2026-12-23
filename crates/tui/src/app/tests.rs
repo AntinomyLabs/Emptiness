@@ -1,6 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use emptiness_core::changes::{Change, Kind};
-use emptiness_core::{Access, Finished, Miss, Question, Record};
+use emptiness_core::{Access, Edit, Finished, Meter, Miss, Question, Record, Remedy};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -9,7 +9,6 @@ use crate::graphics::Graphics;
 use crate::menu::Item;
 use crate::theme::Theme;
 use emptiness_core::provider::Usage;
-use emptiness_core::transcript::Edit;
 use emptiness_core::{Accounts, Mode, Model, Sandbox, Session, picture};
 
 struct Rig {
@@ -220,7 +219,7 @@ fn typing_while_it_works_waits_and_stopping_gives_it_back() {
     r.press(KeyCode::Backspace);
     (0..3).for_each(|_| drop(r.press(KeyCode::Backspace)));
     r.press(KeyCode::Esc);
-    assert!(r.app.cancel.is_cancelled());
+    assert!(r.app.agent.cancel.is_cancelled());
     r.app.restore_queued();
     r.app.end_turn(End::Interrupted);
     assert!(r.shown().contains(&"› also this".to_string()));
@@ -341,12 +340,12 @@ fn a_list_is_put_up_and_chosen_from() {
 #[test]
 fn files_are_found_by_a_part_of_their_name() {
     let mut r = rig("files", 20, 60);
-    let dir = r.app.cwd.join("look");
+    let dir = r.app.agent.cwd.join("look");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     for f in ["src/main.rs", "src/my notes.md"] {
         std::fs::write(dir.join(f), "").unwrap();
     }
-    r.app.cwd = dir;
+    r.app.agent.cwd = dir;
     r.write("look at @main");
     r.draw();
     while r.app.files.busy() {
@@ -365,9 +364,9 @@ fn files_are_found_by_a_part_of_their_name() {
 #[test]
 fn a_folder_is_found_on_the_way_to_it() {
     let mut r = rig("folder", 20, 60);
-    let dir = r.app.cwd.join("look");
+    let dir = r.app.agent.cwd.join("look");
     std::fs::create_dir_all(dir.join("one/two")).unwrap();
-    r.app.cwd = dir;
+    r.app.agent.cwd = dir;
     r.write("/workspace add o");
     r.press(KeyCode::Enter);
     assert_eq!(r.app.input.text(), "/workspace add one/");
@@ -405,7 +404,7 @@ fn keys_people_are_used_to() {
     r.press(KeyCode::Enter);
     assert!(r.shown().iter().any(|l| l.starts_with("↳ NEXT  also thsi") && l.ends_with("(↑) EDIT")));
     r.press(KeyCode::Up);
-    assert!(r.app.input.text() == "also thsi" && r.app.inbox.lock().unwrap().is_empty());
+    assert!(r.app.input.text() == "also thsi" && r.app.agent.inbox.is_empty());
 
     // Nobody is called who is here.
     r.draw();
@@ -553,7 +552,7 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     let (q, mut answer) = question(Some("ls"), &[('y', "allow once")]);
     r.app.ask(q);
     r.press(KeyCode::Esc);
-    assert!(answer.try_recv().is_err() && r.app.cancel.is_cancelled() && r.app.question.is_none());
+    assert!(answer.try_recv().is_err() && r.app.agent.cancel.is_cancelled() && r.app.question.is_none());
 }
 
 #[test]
@@ -711,7 +710,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
     live.app.handle_event(Event::Edited { edit: edit.clone(), by_person: false });
     let miss = Miss { tokens: 99_323, cost: 0.0146, why: "nothing was sent for 39 min".into() };
     live.app.handle_event(Event::Missed(miss.clone()));
-    live.app.end_turn(End::Stopped("no balance".into()));
+    live.app.end_turn(End::Stopped { why: "no balance".into(), remedy: Some(Remedy::SignIn) });
     let shown = live.shown();
     let at = shown.iter().position(|l| l == "○ CACHE MISSED  99.3K TOKENS PAID IN FULL AGAIN, $0.015").unwrap();
     assert_eq!(shown[at + 1], "  nothing was sent for 39 min");
@@ -741,7 +740,7 @@ fn a_session_that_is_taken_up_again_looks_as_it_did() {
         Record::Command(Finished { last: vec!["it failed".into()], ..finished(false) }),
         Record::Edited { edit, by_person: false },
         Record::Missed(miss),
-        Record::Stopped { why: "no balance".into() },
+        Record::Stopped { why: "no balance".into(), remedy: Some(Remedy::SignIn) },
     ];
     let mut again = rig("again", 60, 60);
     again.app.replay(&records, 50);
@@ -796,8 +795,8 @@ fn a_command_that_was_allowed_more_says_so() {
 #[test]
 fn what_commands_may_do_is_not_cut_off_in_a_narrow_window() {
     let mut r = rig("narrow", 30, 65);
-    (r.app.model, r.app.meter.context, r.app.meter.cost) = ("deepseek-flash".into(), 120_200, 0.1);
-    r.app.meter.last = Usage { input: 5, cache_read: 95, ..Usage::default() };
+    (r.app.agent.model, r.app.agent.meter.context, r.app.agent.meter.cost) = ("deepseek-flash".into(), 120_200, 0.1);
+    r.app.agent.meter.last = Usage { input: 5, cache_read: 95, ..Usage::default() };
     let dir = std::env::temp_dir();
     let mut sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
     let mut last = |sandbox: &Sandbox| {
@@ -842,14 +841,14 @@ fn a_long_paste_is_folded_and_sent_whole() {
 #[test]
 fn a_picture_that_is_dropped_goes_with_the_message() {
     let mut r = rig("drop", 30, 60);
-    let file = r.app.cwd.join("my shot.png");
+    let file = r.app.agent.cwd.join("my shot.png");
     let draw = || image::RgbImage::from_pixel(30, 20, image::Rgb([200, 0, 0])).save(&file).unwrap();
     draw();
     r.write("what is ");
     r.write(&format!("{} ", file.display().to_string().replace(' ', "\\ ")));
     r.write("?");
     assert!(r.shown().contains(&"› what is [Image 1]?".to_string()), "{:#?}", r.shown());
-    let kept = r.app.images.join("1.png");
+    let kept = r.app.agent.images.join("1.png");
     let said = format!("what is [image {}]?", kept.display());
     assert!(kept.is_file() && r.app.draft() == said);
     assert_eq!(r.press(KeyCode::Enter), Some(Action::Send(said.clone())));
@@ -874,7 +873,7 @@ fn a_picture_that_is_dropped_goes_with_the_message() {
     r.write(&format!("'{}'", file.display()));
     assert_eq!(r.app.draft(), format!("!open '{}'", file.display()), "a command needs the path");
     r.app.input.clear();
-    r.app.model = "deepseek-v4-pro".into();
+    r.app.agent.model = "deepseek-v4-pro".into();
     r.write(&format!("'{}'", file.display()));
     assert!(r.shown().last().unwrap().contains("cannot see images"), "{:#?}", r.shown());
 }
@@ -910,8 +909,8 @@ fn the_person_runs_a_command_themself() {
     assert!(r.press(KeyCode::Enter).is_none() && r.shown().last().unwrap().contains("when it is done"));
     r.app.input.clear();
     r.write("!");
-    assert!(r.press(KeyCode::Enter).is_none() && r.app.inbox.lock().unwrap().len() == 1, "only a message");
-    r.app.inbox.lock().unwrap().clear();
+    assert!(r.press(KeyCode::Enter).is_none() && r.app.agent.inbox.waiting().len() == 1, "only a message");
+    r.app.agent.inbox.take_all();
     r.app.end_turn(End::Done);
 
     // What was pasted is to be read, not run, also when it comes back from the history.
@@ -938,7 +937,12 @@ fn something_is_asked_on_the_side_while_it_works() {
     r.app.asked.push("which file?".into());
     r.app.handle_event(Event::Text("The answer is being ".into()));
     assert!(r.shown().contains(&"↳ ASKING  which file?".to_string()), "{:#?}", r.shown());
-    r.app.answer_aside(Answer { question: "which file?".into(), text: Ok("In `parse.rs`.".into()), cost: 0.25 });
+    r.app.answer_aside(Answer {
+        question: "which file?".into(),
+        text: Ok("In `parse.rs`.".into()),
+        remedy: None,
+        cost: 0.25,
+    });
     r.app.handle_event(Event::Text("written.".into()));
     r.app.end_turn(End::Done);
     let shown = r.shown();
@@ -951,7 +955,7 @@ fn something_is_asked_on_the_side_while_it_works() {
 #[test]
 fn the_title_says_whether_the_person_is_needed() {
     let mut r = rig("title", 30, 60);
-    let folder = r.app.cwd.file_name().unwrap().to_string_lossy().into_owned();
+    let folder = r.app.agent.cwd.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(r.app.title(), format!("○ {folder}"));
     r.app.begin_turn("go");
     assert_eq!(r.app.title(), format!("● {folder}"));
@@ -962,7 +966,7 @@ fn the_title_says_whether_the_person_is_needed() {
 #[test]
 fn images_are_shown_where_they_belong() {
     let mut r = rig("images", 40, 60);
-    let file = r.app.cwd.join("my chart.png");
+    let file = r.app.agent.cwd.join("my chart.png");
     image::RgbImage::from_pixel(320, 160, image::Rgb([0, 200, 0])).save(&file).unwrap();
     // One the model looks at.
     r.app.begin_turn("draw it");

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use emptiness_core::auth::{Auth, Credential, Key, OAuth, Secret};
-use emptiness_core::provider::{BoxFuture, Delta, Failure, Listed, Model, Provider, Reply, Request, SignIn};
+use emptiness_core::provider::{BoxFuture, Delta, Failure, Listed, Model, Provider, Remedy, Reply, Request, SignIn};
 use emptiness_core::{Accounts, Person, Question};
 #[cfg(target_os = "macos")]
 use emptiness_core::{auth::Store, keychain::Keychain};
@@ -100,7 +100,9 @@ async fn sign_in(accounts: &Accounts, provider: &dyn Provider, code: Option<&str
 async fn a_sign_in_is_stored_renewed_once_and_forgotten() {
     let (accounts, home) = accounts("renew");
     let provider = Other::default();
-    assert!(accounts.auth(&provider).await.unwrap_err().text.starts_with("not signed in to Other. Type /login"));
+    let failure = accounts.auth(&provider).await.unwrap_err();
+    assert!(failure.text.starts_with("not signed in to Other, and "), "{}", failure.text);
+    assert_eq!(failure.remedy(), Some(Remedy::SignIn));
     assert_eq!(sign_in(&accounts, &provider, None).await, None);
     assert_eq!(sign_in(&accounts, &provider, Some("no")).await, Some(Err("wrong code".into())));
     assert!(!home.join("sign-ins/auth.json").exists());

@@ -188,7 +188,7 @@ async fn an_edit_the_api_refuses_is_undone_and_no_message_is_lost() {
             _ => now(vec![say("Back.")]),
         }),
     );
-    r.agent.inbox.lock().unwrap().push_back("and one more thing".into());
+    r.agent.inbox.add("and one more thing");
     assert_eq!(r.agent.turn("the task").await.unwrap(), End::Done);
     let last = r.sent(2).to_string();
     assert!(last.contains("the task") && last.contains("and one more thing"));
@@ -317,12 +317,12 @@ async fn another_model_answers_when_a_classifier_declines() {
 async fn a_refusal_that_is_to_stand_ends_the_turn() {
     for category in ["general_harms", "reasoning_extraction"] {
         let mut r = rig(category, Box::new(move |_, _| declined(category, vec![say("Well")])));
-        let End::Stopped(why) = r.agent.turn("go").await.unwrap() else { panic!() };
+        let End::Stopped { why, .. } = r.agent.turn("go").await.unwrap() else { panic!() };
         assert_eq!(why, format!("declined by a safety classifier ({category}); nothing of it was kept"));
         assert_eq!(r.mock.requests.lock().unwrap().len(), 1);
     }
     let mut r = rig("all-decline", Box::new(|_, _| declined("cyber", vec![])));
-    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped { .. }));
     assert_eq!(r.mock.requests.lock().unwrap().len(), 3, "each of them once");
 }
 
@@ -330,7 +330,7 @@ async fn a_refusal_that_is_to_stand_ends_the_turn() {
 async fn replies_that_are_cut_off_come_to_an_end() {
     let cut = || Answer::Ends(vec![bash("t1", "", "touch no")], json!({"stop_reason": "max_tokens"}));
     let mut r = rig("cut", Box::new(move |_, _| cut()));
-    let End::Stopped(why) = r.agent.turn("go").await.unwrap() else { panic!() };
+    let End::Stopped { why, .. } = r.agent.turn("go").await.unwrap() else { panic!() };
     assert_eq!(why, "3 replies in a row were empty or cut off at the output limit");
     assert_eq!(r.mock.requests.lock().unwrap().len(), 3);
     assert!(!r.dir.join("no").exists());
@@ -345,7 +345,7 @@ async fn replies_that_are_cut_off_come_to_an_end() {
         _ => now(vec![say("Done.")]),
     };
     let mut r = rig("cut-between", Box::new(script));
-    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped { .. }));
     assert_eq!(r.mock.requests.lock().unwrap().len(), 6);
 }
 
@@ -362,7 +362,7 @@ async fn a_context_that_grows_is_asked_about_and_then_shortened() {
     assert!(!r.seen().iter().any(|e| matches!(e, Event::Edited { .. })));
 
     let mut r = rig("little-room", Box::new(script));
-    r.agent.context_limit = Some(12_000);
+    r.agent.settings.context_limit = Some(12_000);
     assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
     let edits: Vec<_> = r
         .seen()
@@ -383,6 +383,25 @@ async fn a_context_that_grows_is_asked_about_and_then_shortened() {
     let place = sent.split("the output was taken out, ").nth(1).unwrap().split(": ").nth(1).unwrap();
     let (file, end) = place.split_once("\\n").unwrap();
     assert!(std::fs::read_to_string(file).unwrap().starts_with("round 0\n1\n2\n") && end.starts_with("[exit 0, "));
+}
+
+#[tokio::test]
+async fn another_session_goes_on_with_the_same_settings_and_not_with_what_was_allowed() {
+    let mut r = rig("other-session", Box::new(|_, _| now(vec![say("Done.")])));
+    r.agent.turn("hello").await.unwrap();
+    assert_eq!(r.agent.last_answer().as_deref(), Some("Done."));
+    let (tx, _questions) = tokio::sync::mpsc::unbounded_channel();
+    r.agent.person = Person::at(tx);
+    (r.agent.settings.context_limit, r.agent.settings.refresh_after) = (Some(12_000), None);
+    r.agent.limit_time(Duration::from_secs(600));
+    (r.agent.sandbox.network, r.agent.sandbox.search) = (true, Search::On);
+    r.agent.sandbox.outside.push("/usr/bin/true".into());
+    let other = r.agent.for_session(Session::create(&r.home, &r.dir).unwrap()).unwrap();
+    assert_eq!((other.settings.context_limit, other.settings.refresh_after), (Some(12_000), None));
+    assert!(other.person.is_there() && other.time_limit() == Some(Duration::from_secs(600)));
+    assert_eq!((other.model.id, &other.effort), (r.agent.model.id, &r.agent.effort));
+    assert!(!other.sandbox.network && other.sandbox.search == Search::Ask && other.sandbox.outside.is_empty());
+    assert!(other.transcript().is_empty() && other.last_answer().is_none());
 }
 
 /// Small steps, until the window is nearly full. `summary` answers when one is asked for, by how often it was.
@@ -509,7 +528,7 @@ async fn a_context_that_the_service_finds_too_large_is_shortened() {
     assert!(r.sent(7)["messages"].to_string().len() < r.sent(6)["messages"].to_string().len() / 2);
     // If that does not help, the person hears it.
     let end = r.agent.turn("on").await.unwrap();
-    assert!(matches!(&end, End::Stopped(why) if why.contains("context is full")), "{end:?}");
+    assert!(matches!(&end, End::Stopped { why, .. } if why.contains("context is full")), "{end:?}");
 }
 
 #[tokio::test]
@@ -526,9 +545,9 @@ async fn a_reply_may_be_only_as_long_as_there_is_room() {
 async fn the_work_ends_when_its_budget_is_used_up() {
     let mut r = rig("budget", Box::new(|n, _: &Value| now(vec![bash(&format!("t{n}"), "", "true")])));
     let price = r.agent.model.output / 1e6;
-    r.agent.budget = Some(5_000.0 * price);
+    r.agent.settings.budget = Some(5_000.0 * price);
     let end = r.agent.turn("go").await.unwrap();
-    assert!(matches!(&end, End::Stopped(why) if why.contains("the budget does not pay for")), "{end:?}");
+    assert!(matches!(&end, End::Stopped { why, .. } if why.contains("the budget does not pay for")), "{end:?}");
     let (cost, asked) = (r.agent.meter().cost, r.mock.requests.lock().unwrap().len());
     // The last thousand would be too short a reply, and sending the context costs a little too.
     assert!((3_900.0 * price..=5_000.0 * price).contains(&cost), "{cost}");
@@ -542,31 +561,31 @@ async fn a_budget_pays_for_what_is_sent_too() {
     // The context grows to about a million tokens, which cost far more than the rest of the budget.
     let grow = edit("m.insert(1, {'role': 'user', 'content': [{'type': 'text', 'text': 'word ' * 600000}]})");
     let mut r = rig("sending", Box::new(move |_, _: &Value| now(vec![bash("t1", "", &grow)])));
-    r.agent.budget = Some(0.5);
+    r.agent.settings.budget = Some(0.5);
     let end = r.agent.turn("go").await.unwrap();
-    assert!(matches!(&end, End::Stopped(why) if why.contains("budget")), "{end:?}");
+    assert!(matches!(&end, End::Stopped { why, .. } if why.contains("budget")), "{end:?}");
     assert!(r.agent.meter().cost < 0.5 && r.mock.requests.lock().unwrap().len() == 1);
 
     // What a file of a prompt costs is known before the first request.
     let mut r = rig("sending-first", Box::new(|_, _: &Value| now(vec![say("Done.")])));
-    r.agent.budget = Some(0.5);
-    assert!(matches!(r.agent.turn(&"word ".repeat(600_000)).await.unwrap(), End::Stopped(_)));
+    r.agent.settings.budget = Some(0.5);
+    assert!(matches!(r.agent.turn(&"word ".repeat(600_000)).await.unwrap(), End::Stopped { .. }));
     assert!(r.mock.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn replies_that_break_off_are_paid_for_and_not_asked_for_forever() {
     let mut r = rig("cut-off", Box::new(|_, _: &Value| Answer::Cut("Much was said before the connection was lost.")));
-    r.agent.retry_after = Duration::from_millis(1);
-    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(_)));
+    r.agent.settings.retry_after = Duration::from_millis(1);
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped { .. }));
     assert_eq!(r.mock.requests.lock().unwrap().len(), 5);
     let cost = r.agent.meter().cost;
     assert!(cost > 0.0);
 
     let mut r = rig("cut-off-budget", Box::new(|_, _: &Value| Answer::Cut("Much was said, and then it was lost.")));
-    (r.agent.retry_after, r.agent.budget) = (Duration::from_millis(1), Some(0.0201 + cost / 5.0));
+    (r.agent.settings.retry_after, r.agent.settings.budget) = (Duration::from_millis(1), Some(0.0201 + cost / 5.0));
     let end = r.agent.turn("go").await.unwrap();
-    assert!(matches!(&end, End::Stopped(why) if why.contains("budget")), "{end:?}");
+    assert!(matches!(&end, End::Stopped { why, .. } if why.contains("budget")), "{end:?}");
 }
 
 /// A command cannot read the sign-ins. This program can, and must not write them where a command can.
@@ -661,7 +680,7 @@ async fn an_edit_stays_when_it_was_not_the_reason() {
             _ => now(vec![say("Done.")]),
         }),
     );
-    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped(why) if why.contains("credit")));
+    assert!(matches!(r.agent.turn("go").await.unwrap(), End::Stopped { why, .. } if why.contains("credit")));
     let small = r.agent.meter().context;
     assert_eq!(r.agent.turn("paid now").await.unwrap(), End::Done);
     let sent = r.sent(4)["messages"].to_string();
@@ -723,7 +742,7 @@ async fn the_journal_has_everything_the_model_was_told() {
 async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
     let back = |n: usize, _: &Value| if n < 12 { Answer::Away } else { now(vec![say("Hello.")]) };
     let mut r = rig("network", Box::new(back));
-    r.agent.retry_after = Duration::from_millis(1);
+    r.agent.settings.retry_after = Duration::from_millis(1);
     assert_eq!(r.agent.turn("hi").await.unwrap(), End::Done);
 
     let failing = |n: usize, _: &Value| if n < 4 { Answer::Away } else { Answer::Error(529, "Overloaded") };
@@ -732,8 +751,8 @@ async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
         ("away", Box::new(|_, _: &Value| Answer::Away) as Script, 30),
     ] {
         let mut r = rig(name, script);
-        r.agent.retry_after = Duration::from_millis(1);
-        assert!(matches!(r.agent.turn("hi").await.unwrap(), End::Stopped(_)));
+        r.agent.settings.retry_after = Duration::from_millis(1);
+        assert!(matches!(r.agent.turn("hi").await.unwrap(), End::Stopped { .. }));
         assert_eq!(r.mock.requests.lock().unwrap().len(), tried, "{name}");
     }
 }
@@ -741,7 +760,7 @@ async fn it_waits_longer_for_a_lost_network_than_for_a_failing_service() {
 #[tokio::test]
 async fn an_error_that_cannot_pass_ends_the_turn_and_says_why() {
     let mut r = rig("error", Box::new(|_, _| Answer::Error(400, "Your credit balance is too low")));
-    let End::Stopped(why) = r.agent.turn("hi").await.unwrap() else { panic!() };
+    let End::Stopped { why, .. } = r.agent.turn("hi").await.unwrap() else { panic!() };
     assert_eq!(why, "HTTP 400: Your credit balance is too low");
 }
 
@@ -1045,7 +1064,7 @@ async fn long_command(name: &str, seconds: f32, refresh_after: u64, answer: Opti
             _ => now(vec![say("Done.")]),
         }),
     );
-    r.agent.refresh_after = Some(Duration::from_millis(refresh_after));
+    r.agent.settings.refresh_after = Some(Duration::from_millis(refresh_after));
     *r.mock.refresh_answer.lock().unwrap() = answer;
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     r
@@ -1084,14 +1103,14 @@ async fn a_refresh_that_finds_no_cache_is_the_last() {
     assert_eq!(refreshes_of_the_long_command(&r).len(), 1);
     let all = r.mock.refreshes.lock().unwrap().len() as u64;
     assert_eq!(r.agent.meter().refreshes, all, "it was paid for all the same");
-    assert!(r.agent.refresh_after.is_some());
+    assert!(r.agent.settings.refresh_after.is_some());
 }
 
 #[tokio::test]
 async fn a_service_that_refuses_refreshes_is_not_asked_again() {
     let mut r = long_command("refresh-refused", 1.0, 300, Some((400, 0))).await;
     assert_eq!(r.mock.refreshes.lock().unwrap().len(), 1);
-    assert!(r.agent.refresh_after.is_none() && r.agent.meter().refreshes == 0);
+    assert!(r.agent.settings.refresh_after.is_none() && r.agent.meter().refreshes == 0);
     assert!(!r.seen().iter().any(|e| matches!(e, Event::Retrying { .. })));
 }
 
@@ -1398,11 +1417,11 @@ async fn openai_says_what_waiting_does_not_help() {
         _ => Answer::Ends(vec![say("Well")], filtered.clone()),
     };
     let mut r = rig("openai-errors", Box::new(script));
-    (r.agent.model, r.agent.retry_after) = (Model::find("luna").unwrap(), Duration::from_millis(1));
+    (r.agent.model, r.agent.settings.retry_after) = (Model::find("luna").unwrap(), Duration::from_millis(1));
     let mut ends = Vec::new();
     for _ in 0..5 {
         ends.push(match r.agent.turn("go").await.unwrap() {
-            End::Stopped(why) => why,
+            End::Stopped { why, .. } => why,
             end => format!("{end:?}"),
         });
     }
@@ -1646,7 +1665,7 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
         };
         now(match n {
             0 => vec![
-                bash("t1", "", "echo begun; until [ -e go ]; do sleep 0.05; done; echo made > file; exit 4"),
+                bash("t1", "", "echo begun; until [ -e go ]; do sleep 0.05; done; sleep 0.3; echo made > file; exit 4"),
                 bash("t2", "", "cat file"),
             ],
             1 => vec![wait("t3", "cat file"), bash("t4", "", "echo never")],
@@ -1655,7 +1674,7 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
         })
     };
     let mut r = rig("long", Box::new(script));
-    r.agent.patience = Duration::from_millis(600);
+    r.agent.settings.patience = Duration::from_millis(1200);
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
 
     let first = results(&r.sent(1));
@@ -1689,7 +1708,7 @@ async fn the_model_goes_on_when_a_command_has_ended_after_its_turn() {
         }])
     };
     let mut r = rig("long-news", Box::new(script));
-    r.agent.patience = Duration::from_millis(600);
+    r.agent.settings.patience = Duration::from_millis(600);
     r.agent.turn("go").await.unwrap();
     let soon = Duration::from_millis(500);
     assert!(tokio::time::timeout(soon, r.agent.next_end()).await.is_err(), "it is not over");
@@ -1751,7 +1770,7 @@ async fn nobody_goes_on_after_a_turn_that_was_stopped() {
         }])
     };
     let mut r = rig("long-stopped", Box::new(script));
-    r.agent.patience = Duration::from_millis(500);
+    r.agent.settings.patience = Duration::from_millis(500);
     let cancel = r.agent.cancel.clone();
     let stop = async {
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -2048,7 +2067,7 @@ async fn a_command_of_the_person_can_be_stopped() {
 #[tokio::test]
 async fn a_command_of_the_person_runs_to_its_end() {
     let mut r = rig("own-long", Box::new(|_, _| now(vec![say("I see.")])));
-    r.agent.patience = Duration::from_millis(100);
+    r.agent.settings.patience = Duration::from_millis(100);
     assert_eq!(r.agent.run_for_person("sleep 0.5; echo over").await.unwrap(), End::Done);
     r.agent.turn("hello").await.unwrap();
     assert!(r.sent(0)["messages"].to_string().contains("over\\n[exit 0, "));

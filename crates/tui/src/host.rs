@@ -1,25 +1,22 @@
-//! The agent, and everything it takes to replace it with one for another session.
+//! The agent, made from the options, and what comes in from it.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use emptiness_core::session::{Past, home};
-use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Search, Session, helpers};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session, helpers};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::format::{ago, tilde};
 use crate::options::Options;
 
-/// Everything a session needs, to open this one and the ones after `/new`.
+/// Everything a session needs.
 pub struct Host {
     pub accounts: Accounts,
     pub cwd: PathBuf,
-    sender: UnboundedSender<Event>,
     pub feed: Feed,
     pub person: Person,
     pub agent: Agent,
-    network: bool,
-    search: Search,
 }
 
 /// What comes in from work under way.
@@ -49,11 +46,11 @@ impl Host {
             sandbox.add(folder)?;
         }
         let accounts = Accounts::new(&home());
-        let agent = Agent::new(accounts.clone(), session, options.model, &options.effort, sandbox, sender.clone());
+        let agent = Agent::new(accounts.clone(), session, options.model, &options.effort, sandbox, sender);
         let mut agent = agent.map_err(|e| e.to_string())?;
-        agent.refresh_after = options.keep_cache;
-        agent.context_limit = options.context_limit;
-        agent.budget = options.budget.map(|dollars| agent.meter().cost + dollars);
+        agent.settings.refresh_after = options.keep_cache;
+        agent.settings.context_limit = options.context_limit;
+        agent.settings.budget = options.budget.map(|dollars| agent.meter().cost + dollars);
         if let Some(limit) = options.time_limit {
             agent.limit_time(limit);
         }
@@ -61,8 +58,7 @@ impl Host {
         if !options.print {
             agent.person = person.clone();
         }
-        let (feed, network, search) = (Feed { events, questions }, options.network, options.search);
-        Ok(Self { accounts, cwd, sender, feed, person, agent, network, search })
+        Ok(Self { accounts, cwd, feed: Feed { events, questions }, person, agent })
     }
 
     /// A new session with the same settings. What was allowed for the old one is over.
@@ -71,14 +67,7 @@ impl Host {
     }
 
     pub fn open_session(&mut self, session: Session) -> io::Result<()> {
-        let old = &self.agent;
-        let mut sandbox = old.sandbox.clone();
-        (sandbox.network, sandbox.search) = (self.network, self.search);
-        sandbox.outside.clear();
-        let mut new = Agent::new(self.accounts.clone(), session, old.model, &old.effort, sandbox, self.sender.clone())?;
-        (new.refresh_after, new.person) = (old.refresh_after, self.person.clone());
-        new.take_jobs(&mut self.agent);
-        self.agent = new;
+        self.agent = self.agent.for_session(session)?;
         Ok(())
     }
 }
