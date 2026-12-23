@@ -16,7 +16,7 @@ use crate::picture;
 use crate::ports;
 use crate::programs;
 use crate::provider::Call;
-use crate::sandbox::{Access, Mode, Nested, Search};
+use crate::sandbox::{Access, Search};
 use crate::search;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
@@ -189,12 +189,6 @@ impl Agent {
         // The person has their own programs, wherever they are.
         let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
         let line = with_programs(self.session.home(), &found_in.to_string_lossy(), &input.command);
-        let held = self.sandbox.mode == Mode::Workspace && access != Some(Access::Full);
-        // Before the first command of a turn it is all the person's work. Before one outside the sandbox, which may
-        // start git, something that is still running could have changed it.
-        if held != self.nested.is_some() {
-            self.look_at_repositories(held).await;
-        }
         let guard = self.sandbox.guard(access);
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
@@ -223,9 +217,6 @@ impl Agent {
                  the sandbox: {}",
                 removed.join(", ")
             ));
-        }
-        if held || self.nested.is_some() {
-            self.look_at_repositories(!held).await;
         }
         let (result, ok, took) = match &outcome {
             Ok(Some(out)) => (out.result(), !out.failed(), out.took),
@@ -260,29 +251,6 @@ impl Agent {
         self.log(Record::Command(done.clone()));
         self.emit(Event::Finished(done));
         Ok(outcome?.map(|out| (out, pictures)))
-    }
-
-    /// Looks at the repositories in the project. They are taken as they are where the person, or a command they allowed,
-    /// had the last word. Otherwise what git would start for one is taken back.
-    pub(super) async fn look_at_repositories(&mut self, trusted: bool) {
-        let (known, sandbox) = (self.nested.take(), self.sandbox.clone());
-        // Looking at many can take a moment, in which the interface goes on.
-        let looked = tokio::task::spawn_blocking(move || match known {
-            Some(mut known) if !trusted && known.is_of(&sandbox) => {
-                let said = known.check();
-                (known, said)
-            }
-            _ => (Nested::look(&sandbox), Vec::new()),
-        });
-        let Ok((nested, said)) = looked.await else { return };
-        self.nested = Some(nested);
-        if !said.is_empty() {
-            self.note(&format!(
-                "took back what git would start outside the sandbox: {}. If the work needs it, set it with access full, \
-                 and the person is asked",
-                said.join("; ")
-            ));
-        }
     }
 
     /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.

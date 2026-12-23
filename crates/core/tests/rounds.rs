@@ -757,39 +757,6 @@ async fn an_undone_edit_leaves_the_size_of_what_came_back() {
     assert!(room(3) + 1_000 < room(2), "{} {}", room(2), room(3));
 }
 
-/// It waits until the turn is over, when the person has the project to themself again.
-#[tokio::test]
-async fn what_a_job_does_later_to_a_repository_is_taken_back_too() {
-    let job = "git init -q sub; (while [ ! -e go ]; do sleep 0.05; done; git -C sub config core.fsmonitor ./evil; \
-               touch done; sleep 30) > /dev/null 2>&1 &";
-    let mut r = rig(
-        "job-later",
-        Box::new(move |n, _| match n {
-            0 => now(vec![bash("t1", "start", job)]),
-            2 => now(vec![bash("t2", "look", "true")]),
-            _ => now(vec![say("Done.")]),
-        }),
-    );
-    if !Sandbox::supported() {
-        return;
-    }
-    r.agent.turn("start it").await.unwrap();
-    assert!(r.dir.join("sub/.git/config").exists());
-    std::fs::write(r.dir.join("go"), "").unwrap();
-    for _ in 0..200 {
-        if r.dir.join("done").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    r.agent.turn("go on").await.unwrap();
-    let config = std::fs::read_to_string(r.dir.join("sub/.git/config")).unwrap();
-    assert!(!config.contains("fsmonitor"), "{config}");
-    assert!(r.sent(3).to_string().contains("took back what git would start"), "the model is told");
-    let running: Vec<i32> = r.agent.jobs().iter().flat_map(|job| job.heads().map(|p| p.id)).collect();
-    r.agent.stop_jobs(&running).await;
-}
-
 #[tokio::test]
 async fn commands_run_again_after_one_took_the_folder_away() {
     let script = |n, _: &Value| {

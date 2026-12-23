@@ -43,13 +43,6 @@ impl Agent {
 
     /// The turn is over: what it changed can be taken back from now on.
     pub(super) async fn finish_turn(&mut self) {
-        // A command may have left something running that did its work later.
-        if self.nested.is_some() {
-            self.look_at_repositories(false).await;
-            if self.jobs().is_empty() {
-                self.nested = None; // from now on, what changes is the person's work
-            }
-        }
         let records = self.aside(Undo::finish).await.unwrap_or_default();
         records.into_iter().chain([Record::Ended]).for_each(|record| self.log(record));
     }
