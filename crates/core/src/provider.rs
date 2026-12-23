@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ask::Person;
 use crate::auth::{Auth, Credential, OAuth, Secret};
@@ -412,6 +413,8 @@ pub struct Request<'a> {
     /// The one at the beginning. With [`Model::effort_inside`] later ones are among the items.
     pub effort: &'a str,
     pub prompt: &'a str,
+    /// The description of the tool, see [`bash::spec`].
+    pub tool: &'a Value,
     pub items: &'a [Raw],
     /// How many messages each of the last requests had.
     pub ends: &'a [usize],

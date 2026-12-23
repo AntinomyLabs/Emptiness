@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::jobs::Job;
 use crate::picture;
@@ -65,6 +66,9 @@ pub struct Told {
     pub prompt: String,
     /// The program's instructions as the model last heard them.
     pub instructions: String,
+    /// The tool, which every request begins with too: as the session began, and as the model last heard of it.
+    pub tool: Value,
+    pub tool_heard: Value,
     /// The effort when the session began. It is at the beginning of every request as well, see
     /// [`crate::provider::Model::effort_inside`].
     pub effort: String,

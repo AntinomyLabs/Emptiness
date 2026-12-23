@@ -8,7 +8,7 @@ use std::{fs, io};
 use serde_json::{Value, json};
 
 use super::long::{Long, enough};
-use super::{Agent, End, Event};
+use super::{Agent, End, Event, RAN};
 use crate::bash;
 use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
@@ -40,7 +40,7 @@ pub(super) enum Outcome {
     GoesOn(String),
     NotRun(String),
     /// The person stopped it, and with it everything after it.
-    Stopped(&'static str),
+    Stopped(String),
 }
 
 impl Agent {
@@ -50,10 +50,11 @@ impl Agent {
         let mut results = Vec::new();
         let (mut stopped, mut goes_on) = (false, false);
         for (i, call) in calls.into_iter().enumerate() {
+            self.call.clone_from(&call.id);
             let outcome = match &call.input {
-                _ if stopped => Outcome::Stopped(INTERRUPTED),
+                _ if stopped => Outcome::Stopped(INTERRUPTED.into()),
                 _ if goes_on => Outcome::NotRun(NOT_YET.into()),
-                Ok(input) => self.run_command(input, i + 1).await,
+                Ok(input) => self.run_call(input, i + 1).await,
                 Err(why) => Outcome::NotRun(why.clone()),
             };
             let news = match outcome {
@@ -84,24 +85,33 @@ impl Agent {
             }
             results.push(result);
         }
+        self.call.clear();
         Ok((results.into(), stopped))
+    }
+
+    /// Runs the command of a call, once what it waits for has ended. What that printed is told whatever comes of the
+    /// command: nobody tells it again.
+    async fn run_call(&mut self, input: &bash::Input, number: usize) -> Outcome {
+        let Some(id) = input.wait else { return self.run_command(input, number).await };
+        let waited = match self.wait_for(id, &input.description).await {
+            Outcome::Ran(text, _) if !input.command.trim().is_empty() => text + "\n",
+            outcome => return outcome,
+        };
+        let mut outcome = self.run_command(input, number).await;
+        let (Outcome::Ran(text, _) | Outcome::GoesOn(text) | Outcome::NotRun(text) | Outcome::Stopped(text)) =
+            &mut outcome;
+        text.insert_str(0, &waited);
+        outcome
     }
 
     /// Runs one command, the `number`th of this round.
     async fn run_command(&mut self, input: &bash::Input, number: usize) -> Outcome {
-        let mut waited = String::new();
-        if let Some(id) = input.wait {
-            match self.wait_for(id, &input.description).await {
-                Outcome::Ran(text, _) if !input.command.trim().is_empty() => waited = text + "\n",
-                outcome => return outcome,
-            }
-        }
         let access = match self.permission(input).await {
             Ok(access) => access,
             Err(outcome) => {
                 let (command, description) = (input.command.clone(), input.description.clone());
-                let result = "not run".into();
-                self.log(Record::Command(Finished { command, description, result, ..Finished::default() }));
+                let (call, result) = (self.call.clone(), "not run".into());
+                self.log(Record::Command(Finished { call, command, description, result, ..Finished::default() }));
                 return outcome;
             }
         };
@@ -113,7 +123,6 @@ impl Agent {
                 if !stopped.is_empty() {
                     out.text = format!("[{}]\n{}", stopped.join("; "), out.text);
                 }
-                out.text.insert_str(0, &waited);
                 let outside = access == Some(Access::Full) && self.sandbox.lacks(Access::Full);
                 let sandboxed = self.sandbox.lacks(Access::Full) && !outside;
                 if input.access == Some(Access::Full) && access.is_none() && out.failed() {
@@ -140,7 +149,7 @@ impl Agent {
                     None => Outcome::Ran(out.text + &left.unwrap_or_default(), pictures),
                 }
             }
-            Ok(None) => Outcome::Stopped("[interrupted by the person before this finished]"),
+            Ok(None) => Outcome::Stopped("[interrupted by the person before this finished]".into()),
             Err(e) => Outcome::NotRun(format!("bash could not be started: {e}")),
         }
     }
@@ -160,7 +169,7 @@ impl Agent {
             Ok(None) => ("[stopped by the person]".into(), End::Interrupted),
             Err(e) => return Ok(End::stopped(format!("bash could not be started: {e}"))),
         };
-        let ran = format!("[harness] before this message the person ran a command themself:\n$ {command}\n{said}");
+        let ran = format!("{RAN}. All it printed is in {}:\n$ {command}\n{said}", for_model(&path));
         self.meta.told.ran.push(ran);
         self.session.save(&self.meta)?;
         Ok(end)
@@ -186,8 +195,10 @@ impl Agent {
         let images = self.session.images();
         let had = picture::in_folder(&images);
         let started = Instant::now();
-        // A command can have moved the folder away, and without one nothing would run any more.
-        let _ = fs::create_dir_all(&self.session.cwd);
+        // A command can have moved these folders away, and without them nothing would run any more.
+        for folder in [Some(&*self.session.cwd), path.parent()].into_iter().flatten() {
+            let _ = fs::create_dir_all(folder);
+        }
         // The person has their own programs, wherever they are.
         let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
         let line = with_programs(self.session.home(), &found_in.to_string_lossy(), &input.command);
@@ -229,6 +240,7 @@ impl Agent {
         let text = outcome.as_ref().ok().and_then(Option::as_ref).map_or("", |out| &out.text);
         let pictures = picture::added(text, &images, &had);
         let done = Finished {
+            call: self.call.clone(),
             command: input.command.clone(),
             description: input.description.clone(),
             result,
@@ -349,7 +361,7 @@ impl Agent {
         let answer = self.keeping_cache(async {
             tokio::select! {
                 answer = question => Ok(answer.unwrap_or_default()),
-                _ = cancel.cancelled() => Err(Outcome::Stopped(INTERRUPTED)),
+                _ = cancel.cancelled() => Err(Outcome::Stopped(INTERRUPTED.into())),
             }
         });
         answer.await
@@ -374,6 +386,11 @@ fn with_programs(home: &Path, path: &str, command: &str) -> String {
     let own = quoted(&home.join("bin").display().to_string());
     let path = if path.is_empty() { String::new() } else { format!("'{}':", quoted(path)) };
     format!("PATH='{own}':{path}$PATH; {command}")
+}
+
+/// The file of an output, as a command of the model finds it.
+pub(super) fn for_model(output: &Path) -> String {
+    format!("$EMPTINESS_SESSION/outputs/{}", output.file_name().unwrap_or_default().to_string_lossy())
 }
 
 /// Whether it has a pkill or pgrep that compares whole command lines.

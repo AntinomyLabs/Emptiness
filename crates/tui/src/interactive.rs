@@ -26,6 +26,11 @@ pub async fn interactive(mut host: Host, options: Options) -> Result<(), String>
         result = run(&mut host, options) => result.map_err(|e| e.to_string()),
         _ = ended() => Ok(()),
     };
+    // After an error nobody has decided about the commands that are running.
+    if result.is_err() {
+        bash::kill_running();
+    }
+    host.agent.leave_turn();
     drop(raw);
     result.and(host.agent.keep_cost().map_err(|e| e.to_string()))
 }

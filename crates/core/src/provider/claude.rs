@@ -16,7 +16,6 @@ use super::{
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
-use crate::bash;
 use crate::transcript::{Raw, effort_in, role};
 
 const ID: &str = "claude";
@@ -224,7 +223,7 @@ fn body<'a>(request: &Request<'a>, max_tokens: u32) -> Body<'a, Conversation<'a>
         true => "updates",
         false => "omitted",
     };
-    let mut tool = bash::spec();
+    let mut tool = request.tool.clone();
     tool["eager_input_streaming"] = true.into();
     Body {
         model: request.model.id,

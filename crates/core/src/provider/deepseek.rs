@@ -13,7 +13,6 @@ use super::{
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key, Secret};
-use crate::bash;
 use crate::transcript::{Raw, effort_in, role};
 
 const ID: &str = "deepseek";
@@ -177,7 +176,7 @@ pub(super) fn body<'a>(request: &Request<'a>, thinking: Value, always: bool) -> 
         max_tokens: request.model.max_tokens,
         stream: true,
         system: request.prompt,
-        tools: [bash::spec()],
+        tools: [request.tool.clone()],
         thinking,
         output_config: json!({"effort": request.effort}),
         cache_control: None, // it caches by itself, for hours

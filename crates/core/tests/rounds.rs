@@ -958,15 +958,19 @@ async fn a_round_that_a_crash_cut_off_is_known_afterwards() {
         "crash",
         Box::new(|n, _| match n {
             0 => now(vec![say("I will wait."), bash("t1", "", "echo hi"), bash("t2", "", "sleep 3")]),
+            1 => now(vec![bash("t3", "", "echo later")]),
             _ => now(vec![say("ok")]),
         }),
     );
     let cut_off = tokio::time::timeout(Duration::from_millis(1500), r.agent.turn("go")).await;
     assert!(cut_off.is_err());
+    let (cost, file) = (r.agent.meter().cost, r.agent.transcript().path().with_file_name("outputs/r0001_1.txt"));
     let mut r = r.restarted("opus", "high");
     assert!(r.agent.session.load().told.prompt.starts_with("You are"));
+    assert!(cost > 0.0 && r.agent.meter().cost == cost, "what it had cost is known too");
     r.agent.turn("what happened?").await.unwrap();
-    let sent = r.sent(1)["messages"].to_string();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "hi\n", "the next round has another number");
+    let sent = r.sent(2)["messages"].to_string();
     assert!(sent.contains("sleep 3") && sent.matches("the program ended during this round").count() == 2, "{sent}");
     let r = r.restarted("opus", "high");
     let items: String = r.agent.transcript().items().iter().map(|m| m.get()).collect();
@@ -1063,10 +1067,13 @@ async fn a_note_never_follows_an_answer() {
 
 #[tokio::test]
 async fn a_newer_program_leaves_the_cache_as_it_is() {
+    let words = |v: &Value| v["tools"][0]["description"].as_str().unwrap().to_string();
     let r = rig("newer", Box::new(|n, _| now(vec![if n == 0 { bash("t1", "", "seq 1 6000") } else { say("ok") }])));
     let old = Session::create(&r.home, &r.dir).unwrap();
     let said = || "Old words.".to_string();
-    let told = Told { provider: "claude".into(), prompt: said(), instructions: said(), ..Told::default() };
+    let tool = serde_json::json!({"name": "bash", "description": "An old tool.", "input_schema": {"type": "object"}});
+    let (provider, tool_heard) = ("claude".into(), tool.clone());
+    let told = Told { provider, prompt: said(), instructions: said(), tool, tool_heard, ..Told::default() };
     old.save(&Meta { told, ..old.load() }).unwrap();
     let (mut before, _events) = agent(&r.home, old.clone(), &r.mock.url, "opus", "high");
     before.turn("one").await.unwrap();
@@ -1078,13 +1085,15 @@ async fn a_newer_program_leaves_the_cache_as_it_is() {
     assert!(r.sent(2)["system"].to_string().contains("Old words.") && r.sent(3)["system"] == r.sent(0)["system"]);
     let told = |n: usize| r.sent(n)["messages"].to_string().matches("this program is newer now").count();
     assert_eq!((told(1), told(2), told(3)), (0, 1, 1), "once, and at the end");
+    assert_eq!((0..4).map(|n| words(&r.sent(n))).collect::<Vec<_>>(), ["An old tool."; 4]);
+    assert!(r.sent(3)["messages"].to_string().contains("Run a command with bash -lc"), "but the model hears of it");
     assert!(after.meter().last.hit_rate().unwrap() > 80.0, "{:?}", after.meter());
     assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Missed(_))));
 
     // With another provider nothing is lost by beginning anew.
     after.model = Model::find("deepseek").unwrap();
     after.turn("four").await.unwrap();
-    assert!(!r.sent(4)["system"].to_string().contains("Old words."));
+    assert!(!r.sent(4)["system"].to_string().contains("Old words.") && words(&r.sent(4)).starts_with("Run a command"));
 }
 
 #[tokio::test]
@@ -1810,6 +1819,52 @@ async fn the_model_hears_of_a_job_it_has_forgotten() {
     assert_eq!(r.agent.stop_jobs(&[id, 1]).await, [format!("stopped {running}"), "1 is not running as a job".into()]);
 }
 
+#[tokio::test]
+async fn a_turn_that_was_taken_back_does_not_go_on_by_itself() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "echo work > made; until [ -e ../go ]; do sleep 0.05; done; echo the result"),
+            1 => say("It is running."),
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("undo-long", Box::new(script));
+    r.agent.settings.patience = Duration::from_millis(600);
+    r.agent.turn("go").await.unwrap();
+    r.agent.run_for_person("echo from me").await.unwrap();
+    r.agent.undo().unwrap().unwrap();
+    std::fs::write(r.dir.join("../go"), "").unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1), r.agent.next_end()).await.is_err());
+    assert_eq!(r.agent.redo().unwrap().unwrap().1.files, [PathBuf::from("made")]);
+    assert!(tokio::time::timeout(Duration::from_millis(300), r.agent.next_end()).await.is_err());
+    r.agent.undo().unwrap().unwrap();
+
+    // What the person ran since then was not part of the turn. It is told with the next message, and so is the end.
+    r.agent.turn("otherwise").await.unwrap();
+    let sent = r.sent(2)["messages"].to_string();
+    assert!(sent.contains("the result\\n[exit 0, ") && sent.matches("$ echo from me").count() == 1, "{sent}");
+    r.agent.undo().unwrap().unwrap();
+    r.agent.redo().unwrap().unwrap();
+    r.agent.turn("next").await.unwrap();
+    assert_eq!(r.sent(3)["messages"].to_string().matches("$ echo from me").count(), 1, "it is told once");
+}
+
+/// The terminal is closed, for example.
+#[tokio::test]
+async fn a_turn_that_the_program_did_not_end_can_be_taken_back() {
+    let script = |_, _: &Value| now(vec![bash("t1", "", "echo two > a; echo new > made; sleep 3")]);
+    let mut r = rig("undo-cut-off", Box::new(script));
+    std::fs::write(r.dir.join("a"), "one\n").unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(1500), r.agent.turn("go")).await.is_err());
+    r.agent.leave_turn();
+    r.agent.leave_turn();
+    let mut r = r.restarted("opus", "high");
+    let (turn, restored) = r.agent.undo().unwrap().unwrap();
+    assert_eq!((turn.unkept, restored.files), (None, vec!["a".into(), PathBuf::from("made")]));
+    assert!(std::fs::read_to_string(r.dir.join("a")).unwrap() == "one\n" && !r.dir.join("made").exists());
+    assert_eq!(r.agent.history().iter().filter(|h| matches!(h, Record::Ended)).count(), 1);
+}
+
 /// The number in `goes on as 4711. …`, which a command that takes long is known by.
 fn number(body: &Value) -> i32 {
     let text = body["messages"].to_string();
@@ -1861,6 +1916,90 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
         [(false, "running"), (true, "running"), (false, "exit 0"), (true, "exit 4"), (false, "exit 0")],
         "{shown:?}"
     );
+}
+
+/// Two of the same command say nothing about which is which, and one that took long ends in other words.
+#[tokio::test]
+async fn an_old_output_is_replaced_by_the_name_of_its_own_file() {
+    let script = |n, body: &Value| {
+        let waiting = |id, command| {
+            let mut call = bash(id, "", command);
+            call["input"]["wait"] = number(body).into();
+            call
+        };
+        let mut slow = bash("t5", "", "seq 1 2000; sleep 9");
+        slow["input"]["timeout_s"] = 1.into();
+        now(match n {
+            0..=2 => vec![bash(&format!("t{n}"), "", "cat f; seq 1 $(($(wc -l < f) + 1)) > g; mv g f")],
+            3 => vec![bash("t3", "", "seq 1 2000; sleep 1.5; seq 3000 5000; exit 1")],
+            4 => vec![waiting("t4", "seq 1 2000")],
+            5 => vec![slow],
+            6..=9 => vec![bash(&format!("u{n}"), "", "seq 1 3000")],
+            _ => vec![say("Done.")],
+        })
+    };
+    let mut r = rig("own-file", Box::new(script));
+    std::fs::write(r.dir.join("f"), "x\n".repeat(900)).unwrap();
+    (r.agent.settings.patience, r.agent.settings.context_limit) = (Duration::from_millis(1200), Some(20_000));
+    r.agent.turn("go").await.unwrap();
+    let mut named = Vec::new();
+    for item in r.agent.transcript().items() {
+        let result = serde_json::from_str::<Value>(item.get()).unwrap()["content"][0].clone();
+        if result["tool_use_id"].as_str().is_some_and(|id| id.starts_with('t')) {
+            let text = result["content"].as_str().unwrap().to_string();
+            let files =
+                text.lines().find(|line| line.contains("was taken out")).expect(&text).split("/outputs/").skip(1);
+            named.push(files.map(|file| file[..7].to_string()).collect::<Vec<_>>());
+        }
+    }
+    let expected = [&["r0001_1"][..], &["r0002_1"], &["r0003_1"], &["r0004_1"], &["r0004_1", "r0005_1"], &["r0006_1"]];
+    assert_eq!(named, expected);
+}
+
+#[tokio::test]
+async fn what_was_waited_for_is_told_whatever_becomes_of_the_command_after_it() {
+    let script = |n, body: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "sleep 30 > /dev/null 2>&1 & sleep 2; echo the result; exit 3"),
+            1 => {
+                let mut call = wants("t2", "full", "echo never");
+                call["input"]["wait"] = number(body).into();
+                call
+            }
+            2 => bash("t3", "", "sleep 31 > /dev/null 2>&1 & sleep 2; echo another"),
+            3 => bash("t4", "", "sleep 1"),
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("waited", Box::new(script));
+    r.agent.settings.patience = Duration::from_millis(1500);
+    r.agent.turn("go").await.unwrap();
+    let ids: Vec<i32> = r.agent.jobs().iter().flat_map(|job| job.processes().iter().map(|p| p.id)).collect();
+    r.agent.stop_jobs(&ids).await;
+    let (refused, news) = (results(&r.sent(2)), results(&r.sent(4)));
+    assert!(refused[0].starts_with("the result\n[exit 3, "), "{refused:?}");
+    assert!(refused[0].contains("[not run: ") || !Sandbox::supported(), "{refused:?}");
+    assert!(news[0].contains("which has ended: sleep 31") && news[0].contains("another\n[exit 0, "), "{news:?}");
+    // What it has left running goes by a number of its own from then on.
+    let named = |text: &str, id: i32| text.contains(&format!("[still running: {id} sleep. "));
+    assert!(ids.len() == 2 && named(&refused[0], ids[0]) && named(&news[0], ids[1]), "{ids:?} {refused:?} {news:?}");
+}
+
+#[tokio::test]
+async fn commands_run_again_after_one_took_the_outputs_away() {
+    let script = |n, _: &Value| {
+        now(vec![match n {
+            0 => bash("t1", "", "rm -r \"$EMPTINESS_SESSION/outputs\"; echo gone"),
+            1 => bash("t2", "", "echo again"),
+            _ => say("Done."),
+        }])
+    };
+    let mut r = rig("no-outputs", Box::new(script));
+    r.agent.sandbox.mode = Mode::Yolo;
+    r.agent.turn("go").await.unwrap();
+    let (first, second) = (results(&r.sent(1)), results(&r.sent(2)));
+    assert!(first[0].starts_with("[what it printed cannot be read: ") && first[0].contains("\n[exit 0, "), "{first:?}");
+    assert!(second[0].starts_with("again\n[exit 0, "), "{second:?}");
 }
 
 #[tokio::test]
@@ -2211,7 +2350,7 @@ async fn the_model_reads_about_a_command_of_the_person_with_the_next_message() {
     assert_eq!(said[0]["text"], "what does that mean?");
     assert_eq!(ran["role"], "user", "what a command prints does not speak for the harness");
     let ran = ran["content"][0]["text"].as_str().unwrap();
-    assert!(ran.contains("ran a command themself:\n$ echo mine") && ran.contains("mine\n1\n2\n"), "{ran}");
+    assert!(ran.contains(".txt:\n$ echo mine") && ran.contains("mine\n1\n2\n"), "{ran}");
     assert!(ran.ends_with("s]") && ran.contains("[exit 3"));
 
     r.agent.turn("and now?").await.unwrap();

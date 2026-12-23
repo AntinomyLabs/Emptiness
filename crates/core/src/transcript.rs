@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -113,8 +114,7 @@ impl Transcript {
             since_good: Vec::new(),
         };
         if t.path.exists() {
-            let raw = fs::read(&t.path)?;
-            t.items = match parse(&raw) {
+            t.items = match read_file(&t.path).map_err(|e| e.to_string()).and_then(|raw| parse(&raw)) {
                 Ok(items) => {
                     // Not the accepted context: an edit that was still waiting for its first request.
                     let good = fs::read(&t.good).ok().and_then(|good| parse(&good).ok());
@@ -273,6 +273,10 @@ impl Transcript {
         }
         out.write_all(b"\n]}\n")?;
         out.flush()?;
+        // A command can have made a folder of that name, which nothing else could take the place of.
+        if fs::symlink_metadata(to).is_ok_and(|there| there.is_dir()) {
+            fs::remove_dir_all(to)?;
+        }
         fs::rename(&tmp, to)?;
         Ok(out.sha.finalize().into())
     }
@@ -309,13 +313,16 @@ impl Transcript {
         let sha = match hash_file(&self.path) {
             Ok(sha) => sha,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Adopted::Unchanged),
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.saved_sha = self.write(&self.items[..self.saved_len], &self.path)?;
+                return Ok(Adopted::Ignored(format!("transcript.json cannot be read: {e}")));
+            }
         };
         if sha == self.saved_sha {
             return Ok(Adopted::Unchanged);
         }
         self.saved_sha = sha; // a file that cannot be used is reported once
-        let mut items = match parse(&fs::read(&self.path)?) {
+        let mut items = match read_file(&self.path).map_err(|e| e.to_string()).and_then(|raw| parse(&raw)) {
             Ok(items) => items,
             Err(why) => return Ok(Adopted::Ignored(why)),
         };
@@ -387,14 +394,15 @@ impl Transcript {
         &mut self,
         share: f64,
         rounds: bool,
-        file: impl Fn(&str, &str) -> Option<PathBuf>,
+        files: impl Fn(&str, &str) -> Vec<PathBuf>,
     ) -> io::Result<Option<&'static str>> {
         let saved = &self.items[..self.saved_len];
         let all = size(saved) as f64;
         let recent = (all * share / 4.0) as usize;
-        let (mut items, mut gone) = (shortened(saved, recent, false, &file), "old outputs, long commands and thoughts");
+        let (mut items, mut gone) =
+            (shortened(saved, recent, false, &files), "old outputs, long commands and thoughts");
         if rounds && size(&items) as f64 > all * share / 2.0 {
-            items = shortened(saved, recent, true, &file);
+            items = shortened(saved, recent, true, &files);
             gone = "old commands and their outputs, which are still in $EMPTINESS_SESSION/outputs,";
         }
         if size(&items) >= size(saved) {
@@ -615,7 +623,19 @@ pub fn parts(m: &RawValue) -> Vec<Part> {
 
 /// The messages in a file as they are now. None when it cannot be read.
 pub fn read(path: &Path) -> Vec<Raw> {
-    fs::read(path).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_default()
+    read_file(path).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_default()
+}
+
+/// Opens what a command may have changed. It can have put a pipe or a device in its place, which would never end.
+fn open_file(path: &Path) -> io::Result<File> {
+    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(io::Error::other("it is not a file")) }
+}
+
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn parse(bytes: &[u8]) -> Result<Vec<Raw>, String> {
@@ -706,7 +726,7 @@ fn weigh_value(v: &Value, size: &mut usize, images: &mut usize) {
 }
 
 fn hash_file(path: &Path) -> io::Result<Sha> {
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0; 16 * 1024];
     loop {
@@ -880,6 +900,28 @@ mod tests {
         let Adopted::Ignored(why) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
         assert!(why.contains("tool_result for a"), "{why}");
         assert_eq!(t.items().len(), 7);
+    }
+
+    #[test]
+    fn what_is_no_file_is_refused_without_waiting_for_it() {
+        for (name, program, how) in
+            [("pipe", "mkfifo", vec![]), ("folder", "mkdir", vec![]), ("device", "ln", vec!["-s", "/dev/zero"])]
+        {
+            let put = |t: &Transcript| {
+                fs::remove_file(t.path()).unwrap();
+                assert!(std::process::Command::new(program).args(&how).arg(t.path()).status().unwrap().success());
+            };
+            let mut t = three_rounds(name);
+            put(&t);
+            let Adopted::Ignored(why) = t.adopt_edit(1000, Thinking::Signed).unwrap() else { panic!() };
+            assert!(why.contains("it is not a file"), "{why}");
+            assert_eq!(t.adopt_edit(1000, Thinking::Signed).unwrap(), Adopted::Unchanged, "it is refused once");
+            put(&t);
+            assert!(read(t.path()).is_empty());
+            let (dir, trace) = (t.path().parent().unwrap(), t.removed.parent().unwrap());
+            assert_eq!(Transcript::open(dir, trace).unwrap().items().len(), 5, "the last good one is still there");
+            assert!(fs::symlink_metadata(t.path()).unwrap().is_file());
+        }
     }
 
     #[test]

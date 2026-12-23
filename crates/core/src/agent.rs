@@ -60,6 +60,10 @@ const SHORTEST: u64 = 1000;
 pub const HARNESS: &str = "[harness] ";
 /// And how the line begins that follows every round.
 pub const STATUS: &str = "[harness] context ";
+/// And how the words begin that stand before what a command printed between two rounds: one that took long, or one of the
+/// person. They name the file that has all of it.
+pub(crate) const ENDED: &str = "[harness] output of ";
+pub(crate) const RAN: &str = "[harness] before this message the person ran a command themself";
 /// How many files the model is told about by name at once.
 const NAMED: usize = 20;
 
@@ -245,6 +249,10 @@ pub struct Agent {
     long: Vec<Long>,
     /// The last turn ended by itself, so the model goes on when one of them has ended.
     goes_on_alone: bool,
+    /// The call whose command is under way. Empty when it is one of the person.
+    call: String,
+    /// A turn is under way, and what it did to files is not written down yet.
+    in_turn: bool,
     /// What questions on the side have cost and is not in `meta` yet.
     spent_aside: Arc<Mutex<f64>>,
     /// The context was edited since the last request.
@@ -289,6 +297,9 @@ impl Agent {
         if meta.told.prompt.is_empty() {
             (meta.told.prompt, meta.told.instructions) = (PROMPT.into(), PROMPT.into());
         }
+        if meta.told.tool.is_null() {
+            (meta.told.tool, meta.told.tool_heard) = (bash::spec(), bash::spec());
+        }
         let wrote = models().into_iter().find(|m| m.provider == meta.told.provider).unwrap_or(model);
         let journal = Journal::open(&session.trace, transcript.items(), wrote.thinking)?;
         Ok(Self {
@@ -319,6 +330,8 @@ impl Agent {
             cache_entry: None,
             long: Vec::new(),
             goes_on_alone: false,
+            call: String::new(),
+            in_turn: false,
             spent_aside: Arc::default(),
             _lock: lock,
             events,
@@ -430,7 +443,7 @@ impl Agent {
             self.note_instructions();
             self.note_limits();
         }
-        // Not among the notes: what a command printed is not for the harness to say.
+        // Not among the notes, which can be messages of the system: what a command printed has no such weight.
         let ended = self.ended_meanwhile().await;
         self.jobs(); // an end that began this turn is told
         for ran in std::mem::take(&mut self.meta.told.ran).into_iter().chain(ended) {
@@ -492,6 +505,7 @@ impl Agent {
 
             if !reply.calls.is_empty() {
                 self.transcript.save_round()?;
+                self.session.save(&self.meta)?; // its cost, and its number, which the files of its outputs have
                 let (results, stopped) = self.run_calls(reply.calls).await?;
                 self.transcript.push(message("user", results));
                 self.adopt_edit(By::Model)?;
@@ -553,20 +567,25 @@ impl Agent {
     fn begin_with_instructions(&mut self) {
         let now = self.instructions();
         (self.meta.told.prompt, self.meta.told.instructions) = (now.into(), now.into());
+        (self.meta.told.tool, self.meta.told.tool_heard) = (bash::spec(), bash::spec());
     }
 
     /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
     fn note_instructions(&mut self) {
-        let (told, now) = (&self.meta.told.instructions, self.instructions());
-        let note = match &**told {
-            // More than one needs who works alone does no harm.
-            PROMPT => return,
-            ALONE if self.alone => return,
-            ALONE => format!("[harness] somebody is there to answer you from now on.\n{PERSON}"),
-            old => newer_instructions(old, now),
-        };
-        self.meta.told.notes.push(note);
-        self.meta.told.instructions = now.into();
+        let (now, tool, told) = (self.instructions(), bash::spec(), &mut self.meta.told);
+        let mut old = now.to_string();
+        // More than one needs who works alone does no harm.
+        if told.instructions != PROMPT {
+            old = std::mem::replace(&mut told.instructions, old);
+        }
+        if old == ALONE && !self.alone {
+            told.notes.push(format!("[harness] somebody is there to answer you from now on.\n{PERSON}"));
+            old = now.into();
+        }
+        let heard = std::mem::replace(&mut told.tool_heard, tool.clone());
+        if old != now || heard != tool {
+            told.notes.push(newer_instructions(&format!("{old}\n{heard:#}"), &format!("{now}\n{tool:#}")));
+        }
     }
 
     /// Where a change of the effort can be said inside the conversation it is, and what came before stays in the cache.
@@ -829,6 +848,7 @@ impl Agent {
             model: Model { max_tokens: self.longest_reply(), ..self.model },
             effort: self.first_effort(),
             prompt: &self.meta.told.prompt,
+            tool: &self.meta.told.tool,
             items: self.transcript.items(),
             ends: &self.ends,
             session: self.session.name(),

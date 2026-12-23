@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use super::messages::{Pictures, cache_points, parse, used_up};
 use super::{Failure, Request};
-use crate::bash;
 use crate::transcript::{Raw, effort_in, role};
 
 #[derive(Serialize)]
@@ -28,7 +27,7 @@ pub struct Body<'a> {
 
 /// With `summaries` the service sums up what the model thinks.
 pub fn body<'a>(request: &Request<'a>, summaries: bool) -> Body<'a> {
-    let mut tool = bash::spec();
+    let mut tool = request.tool.clone();
     let mut reasoning = json!({"effort": request.effort, "context": "all_turns"});
     if summaries {
         reasoning["summary"] = "auto".into();

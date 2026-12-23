@@ -71,6 +71,7 @@ impl Agent {
             model: self.model,
             effort: self.first_effort(),
             prompt: &self.meta.told.prompt,
+            tool: &self.meta.told.tool,
             items: &self.transcript.items()[..cache_entry.sent],
             ends: &cache_entry.ends,
             session: self.session.name(),

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use tokio::time::sleep;
 
-use super::commands::Outcome;
-use super::{Agent, Event, HARNESS, Inbox};
+use super::commands::{Outcome, for_model};
+use super::{Agent, ENDED, Event, HARNESS, Inbox};
 use crate::bash::{Running, Waited};
 use crate::jobs::Job;
 use crate::journal::{Finished, Record};
@@ -56,7 +56,7 @@ impl Agent {
         let (outcome, result) = match self.keeping_cache(waiting).await {
             Ok(Waited::Cancelled(running)) => {
                 self.long.push(Long { command: command.clone(), running });
-                (Outcome::Stopped(INTERRUPTED), "stopped".into())
+                (Outcome::Stopped(INTERRUPTED.into()), "stopped".into())
             }
             Ok(Waited::For(mut out)) => {
                 let result = out.result();
@@ -65,7 +65,10 @@ impl Agent {
                         self.long.push(Long { command: command.clone(), running });
                         (Outcome::GoesOn(out.text), result)
                     }
-                    None => (Outcome::Ran(out.text, Vec::new()), result),
+                    None => {
+                        let left = self.remember_job(&command, out.session).await;
+                        (Outcome::Ran(out.text + &left.unwrap_or_default(), Vec::new()), result)
+                    }
                 }
             }
             Err(e) => (Outcome::NotRun(format!("[{id} could not be waited for: {e}]")), "unknown".into()),
@@ -86,7 +89,7 @@ impl Agent {
             tokio::select! {
                 biased;
                 _ = over => (Outcome::Ran(format!("[{id} has ended]"), Vec::new()), "over"),
-                _ = cancel.cancelled() => (Outcome::Stopped(INTERRUPTED), "stopped"),
+                _ = cancel.cancelled() => (Outcome::Stopped(INTERRUPTED.into()), "stopped"),
                 _ = enough => (Outcome::GoesOn(format!("[{id} is not over yet, and goes on]")), "running"),
             }
         };
@@ -116,9 +119,10 @@ impl Agent {
         let mut news = Vec::new();
         while let Some(at) = self.long.iter().position(|long| long.running.is_over()) {
             let Long { command, running } = self.long.remove(at);
-            let id = running.session;
+            let (id, file) = (running.session, for_model(&running.output));
             if let Ok(Waited::For(out)) = running.wait(pending(), &self.cancel).await {
-                news.push(format!("[output of {id}, which has ended: {}]\n{}", first_line(&command), out.text));
+                let (left, line) = (self.remember_job(&command, id).await.unwrap_or_default(), first_line(&command));
+                news.push(format!("{ENDED}{id} (all of it in {file}), which has ended: {line}\n{}{left}", out.text));
             }
         }
         if !news.is_empty() {
@@ -142,6 +146,7 @@ impl Agent {
         output: Option<PathBuf>,
     ) {
         let done = Finished {
+            call: self.call.clone(),
             command: format!("wait {id} # {}", first_line(command)),
             description: description.into(),
             result: result.into(),

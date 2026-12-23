@@ -136,6 +136,9 @@ pub struct Miss {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Finished {
+    /// The call it belongs to, by the name the model gave it. Empty when the person ran it, and in older journals.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub call: String,
     pub command: String,
     pub description: String,
     /// How it ended, such as `exit 0`. Empty when that is not known.

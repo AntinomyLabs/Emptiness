@@ -68,8 +68,10 @@ impl Agent {
         said
     }
 
-    /// Remembers what a command has left running. Returns a word about it for the model.
+    /// Remembers what a command has left running, or a long one that goes on itself, and looks anew once that has ended.
+    /// Returns a word about it for the model.
     pub(super) async fn remember_job(&mut self, command: &str, session: i32) -> Option<String> {
+        self.meta.jobs.retain(|job| job.session() != session);
         let job = Job::left_by(command, session).await?;
         let named = job.named();
         self.meta.jobs.push(job);

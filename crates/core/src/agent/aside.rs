@@ -5,8 +5,11 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde_json::Value;
+
 use super::Agent;
 use crate::auth::Accounts;
+use crate::bash;
 use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Usage};
 use crate::session::name_of;
 use crate::transcript::{Raw, from_person, handed_over, read, said};
@@ -22,6 +25,7 @@ pub struct Aside {
     model: Model,
     effort: String,
     prompt: String,
+    tool: Value,
     ends: Vec<usize>,
     transcript: PathBuf,
     /// How many messages at its beginning may be another provider's, with what only that one can read.
@@ -53,6 +57,7 @@ impl Agent {
             model: Model { max_tokens: self.longest_reply(), ..self.model },
             effort: effort.to_string(),
             prompt: if anew { self.instructions().into() } else { told.prompt.clone() },
+            tool: if anew { bash::spec() } else { told.tool.clone() },
             ends: self.ends.clone(),
             transcript: self.transcript.path().to_path_buf(),
             foreign: if anew { self.transcript.items().len() } else { 0 },
@@ -117,8 +122,8 @@ impl Aside {
         items.extend(own);
         items.extend(talk);
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
-        let (model, effort, prompt, ends) = (self.model, &self.effort, &self.prompt, &self.ends);
-        let request = Request { model, effort, prompt, items: &items, ends, session, thoughts: false, spent };
+        let (model, effort, prompt, tool, ends) = (self.model, &self.effort, &self.prompt, &self.tool, &self.ends);
+        let request = Request { model, effort, prompt, tool, items: &items, ends, session, thoughts: false, spent };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
         provider.send(&auth, request, on).await

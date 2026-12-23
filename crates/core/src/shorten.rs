@@ -8,7 +8,7 @@ use std::slice::from_ref;
 
 use serde_json::{Value, json};
 
-use crate::agent::{HARNESS, STATUS};
+use crate::agent::{ENDED, HARNESS, RAN, STATUS};
 use crate::transcript::{Raw, effort_in, message, raw, role, size, text_in};
 
 /// In characters. What is shorter stays as it is.
@@ -58,10 +58,10 @@ fn of_person(item: &Raw) -> Option<Raw> {
     }
 }
 
-/// The messages without what can be found again, except the last of them, see [`old`]. `file` knows where everything is
-/// that a command printed, by the command and what the model saw of it. With `rounds` old commands go altogether, and
-/// only what was said is left of that time.
-pub fn shortened(items: &[Raw], recent: usize, rounds: bool, file: impl Fn(&str, &str) -> Option<PathBuf>) -> Vec<Raw> {
+/// The messages without what can be found again, except the last of them, see [`old`]. `files` knows where everything is
+/// that a call printed, by its name and its command. With `rounds` old commands go altogether, and only what was said is
+/// left of that time.
+pub fn shortened(items: &[Raw], recent: usize, rounds: bool, files: impl Fn(&str, &str) -> Vec<PathBuf>) -> Vec<Raw> {
     let old = old(items, recent);
     let mut commands: HashMap<String, String> = HashMap::new(); // by the name of the call
     let mut kept = Vec::with_capacity(items.len());
@@ -89,9 +89,18 @@ pub fn shortened(items: &[Raw], recent: usize, rounds: bool, file: impl Fn(&str,
                 !rounds
             }
             "tool_result" => {
-                let command = block["tool_use_id"].as_str().and_then(|id| commands.get(id));
+                let id = block["tool_use_id"].as_str().unwrap_or_default();
+                let files = commands.get(id).map(|command| files(id, command)).unwrap_or_default();
                 let text = text_in(&block["content"]);
-                shorten_result(block, &text, command.and_then(|command| file(command, &text)));
+                shorten_result(block, &text, &files);
+                !rounds
+            }
+            // The output of a command as well, only that no call has asked for it.
+            "text" if block["text"].as_str().is_some_and(|text| text.starts_with(ENDED) || text.starts_with(RAN)) => {
+                let text = block["text"].as_str().unwrap_or_default();
+                if text.chars().count() > SHORT {
+                    block["text"] = without_middle(text, &[]).into();
+                }
                 !rounds
             }
             "text" if rounds => match block["text"].as_str().filter(|t| t.starts_with(STATUS)) {
@@ -125,22 +134,31 @@ fn beginning(text: &str) -> String {
     format!("{some}\n{HARNESS}the rest was taken out: {} bytes", text.len() - some.len())
 }
 
-fn shorten_result(block: &mut Value, text: &str, file: Option<PathBuf>) {
+/// What is left of a long output: where all of it is, or how it began, and how it ended.
+fn without_middle(text: &str, files: &[PathBuf]) -> String {
+    let mut left = beginning(text);
+    if !files.is_empty() {
+        let names: Vec<String> = files.iter().map(|file| file.display().to_string()).collect();
+        left = format!("{HARNESS}the output was taken out, {} bytes: {}", text.len(), names.join(", "));
+        // That of others which ended meanwhile is in here too, each after a line that names its file.
+        for line in text.lines().filter(|line| line.starts_with(ENDED)) {
+            left.extend(['\n'].into_iter().chain(line.chars().take(BEGINNING)));
+        }
+    }
+    // How it ended is in the last line.
+    if let Some(end) = text.trim_end().lines().last().filter(|line| line.starts_with('[') && line.len() < SHORT) {
+        left += &format!("\n{end}");
+    }
+    left
+}
+
+fn shorten_result(block: &mut Value, text: &str, files: &[PathBuf]) {
     let pictures = block["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"));
     let long = text.chars().count() > SHORT;
     if !pictures && !long {
         return;
     }
-    // How it ended is in the last line.
-    let end = text.trim_end().lines().last().filter(|line| line.starts_with('[') && line.len() < SHORT);
-    let mut left = match (long, file) {
-        (false, _) => text.to_string(),
-        (_, None) => beginning(text),
-        (_, Some(file)) => format!("{HARNESS}the output was taken out, {} bytes: {}", text.len(), file.display()),
-    };
-    if let Some(end) = end.filter(|_| long) {
-        left += &format!("\n{end}");
-    }
+    let mut left = if long { without_middle(text, files) } else { text.to_string() };
     if pictures {
         left += &format!("\n{HARNESS}the image was taken out");
     }
@@ -189,13 +207,21 @@ mod tests {
     #[test]
     fn what_can_be_found_again_goes_and_what_was_said_stays() {
         let items = conversation();
-        let file = |command: &str, _: &str| command.starts_with("cat").then(|| PathBuf::from("/s/outputs/r1.txt"));
+        let file = |id: &str, command: &str| match command.starts_with("cat") {
+            true => vec![PathBuf::from(format!("/s/outputs/{id}.txt")), PathBuf::from("/s/outputs/other.txt")],
+            false => Vec::new(),
+        };
         let short = shortened(&items, 5000, false, file);
         assert_eq!(short.len(), items.len());
         assert_eq!(all(&short[9..]), all(&items[9..]), "the last rounds are as they were");
         let text = all(&short);
         assert!(text.contains(&"a wish ".repeat(200)) && text.contains("I see.") && text.contains("go on"));
-        assert!(text.contains("the output was taken out, 4015 bytes: /s/outputs/r1.txt\\n[exit 1, 0.2s]"), "{text}");
+        assert!(
+            text.contains(
+                "the output was taken out, 4015 bytes: /s/outputs/a.txt, /s/outputs/other.txt\\n[exit 1, 0.2s]"
+            ),
+            "{text}"
+        );
         assert!(text.contains("cat > notes.md") && text.contains("the rest was taken out: "), "{text}");
         assert!(text.contains("[exit 0, 0.1s]\\n[harness] the image was taken out") && !text.contains("AAAA"));
         assert!(text.contains("\"short\"") && text.matches("Hm.").count() == 2);
@@ -205,12 +231,42 @@ mod tests {
     #[test]
     fn without_old_rounds_only_words_are_left() {
         let items = conversation();
-        let short = shortened(&items, 5000, true, |_, _| None);
+        let short = shortened(&items, 5000, true, |_, _| Vec::new());
         let text = all(&short);
         let roles: Vec<String> = short.iter().map(|m| role(m)).collect();
         assert_eq!(roles, ["user", "user", "assistant", "user", "assistant", "user", "assistant", "user", "system"]);
         assert!(text.contains("a wish") && text.contains("sandbox: open") && !text.contains("context 1,000"), "{text}");
         assert!(!text.contains("look a.png") && text.contains("seq 1 900"));
+    }
+
+    #[test]
+    fn what_a_command_printed_between_two_rounds_is_an_output_like_any_other() {
+        let text = |text: String| message("user", json!([{"type": "text", "text": text}]));
+        let long = "x\n".repeat(400);
+        let ended = format!("{ENDED}7 (all of it in /s/7.txt), which has ended: make\n{long}[exit 0, 130.0s]");
+        let items = [
+            vec![text("a wish".into()), text(ended.clone())],
+            vec![text(format!("{RAN}. All it printed is in /s/p.txt:\n$ ls\n{long}[exit 1, 0.1s]"))],
+            vec![call("a", "cat b"), result("a", format!("{long}[exit 0, 0.1s]\n\n{ended}").into())],
+            conversation(),
+        ]
+        .concat();
+        let short = all(&shortened(&items, 0, false, |id, _| vec![PathBuf::from(format!("/s/{id}.txt"))]));
+        assert!(short.contains("a wish") && !short.contains(&"x\\n".repeat(300)), "{short}");
+        assert_eq!(
+            short.matches("(all of it in /s/7.txt), which has ended: make\\n").count(),
+            2,
+            "its file is named: {short}"
+        );
+        assert!(
+            short.contains("All it printed is in /s/p.txt:\\n$ ls\\nx") && short.contains("[exit 1, 0.1s]"),
+            "{short}"
+        );
+        assert!(short.contains("bytes: /s/a.txt\\n[harness] output of 7"), "{short}");
+        for words in [shortened(&items, 0, true, |_, _| Vec::new()), summarized(&items, 0, "[harness] all fine")] {
+            let words = all(&words);
+            assert!(words.contains("a wish") && !words.contains("which has ended") && !words.contains(RAN), "{words}");
+        }
     }
 
     #[test]
@@ -236,7 +292,7 @@ mod tests {
     fn the_last_round_stays_however_large_it_is() {
         let items = conversation();
         for rounds in [false, true] {
-            let short = shortened(&items, 0, rounds, |_, _| None);
+            let short = shortened(&items, 0, rounds, |_, _| Vec::new());
             assert_eq!(all(&short[short.len() - 3..]), all(&items[11..]));
         }
     }
@@ -246,7 +302,7 @@ mod tests {
         let items = conversation();
         for recent in (0..20_000).step_by(97) {
             for rounds in [false, true] {
-                let text = all(&shortened(&items, recent, rounds, |_, _| None));
+                let text = all(&shortened(&items, recent, rounds, |_, _| Vec::new()));
                 for id in ["a", "b", "c", "d"] {
                     let (call, result) = (format!("\"id\":\"{id}\""), format!("\"tool_use_id\":\"{id}\""));
                     assert_eq!(text.contains(&call), text.contains(&result), "{id} with {recent}: {text}");

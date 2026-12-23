@@ -226,7 +226,7 @@ All of a context is paid for in every round, and most of it was needed only once
 
 In a smaller window each step comes at the same share of it. `EMPTINESS_CONTEXT` sets another number of tokens for the second step, and the model is asked at a half and at three quarters of that.
 
-What you said stays word for word in all of them. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. The second step follows a rule and asks no model: in the place of an older output is the name of the file that has all of it. The third step is like the one of Claude Code. The summary is asked for right after the conversation, which comes from the cache. If there is none, because the request fails or does not fit, old commands go by rule. `/compact` takes this step whenever you want.
+What you said stays word for word in all of them. The last commands and their outputs stay too, about a quarter of what the second step allows and never less than the last round. The second step follows a rule and asks no model: in the place of an older output is the name of the file that has all of it. The third step is like the one of Claude Code. The summary is asked for right after the conversation, which comes from the cache. If there is none, because the request fails or does not fit, old commands go by rule. `/compact` asks for such a summary whenever you want: then at most 20,000 tokens of the last rounds stay, and without a summary the context stays as it is.
 
 After a pause so long that nothing is in the cache any more, the next request pays for the whole context whatever is in it. If that is 256,000 tokens or more, the second step comes then already, because it costs nothing extra.
 
@@ -235,7 +235,7 @@ After a pause so long that nothing is in the cache any more, the next request pa
 - If the API rejects an edited context, the last accepted version is restored.
 - Removed messages are kept in `~/.emptiness/trace`. When the model removes something you said, the interface names it.
 
-Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, note from the harness and request that had to be sent again, and for every round and every summary the tokens, the cost and who answered. `/history` shows it, and `emptiness -c` prints it again. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox can neither read nor change it.
+Because the context is the model's to change, what happened is recorded separately: every message, thought, command with its result, change to a file as a patch, edit of the context, note from the harness and request that had to be sent again, and for every round and every summary the tokens, the cost and who answered. `/history` shows it, except for the notes and the requests that were sent again, and `emptiness -c` prints the part since your last 50 messages. The file is `~/.emptiness/trace/<session>/journal.jsonl`; commands in the sandbox can neither read nor change it.
 
 What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; the model is told how many rounds it takes until that pays off. Messages that are only added, such as an image, leave the cache as it is, and so does updating Emptiness in the middle of a session.
 

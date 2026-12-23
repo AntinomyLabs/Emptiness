@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::{Agent, By, listed};
-use crate::bash;
 use crate::journal::Record;
 use crate::session::Told;
-use crate::transcript::Raw;
+use crate::transcript::{Raw, text_of};
 use crate::undo::{Restored, Turn, Undo, turns};
 
 /// Stands for files that a turn may have changed, and that nobody knows.
@@ -30,8 +29,9 @@ impl Agent {
     pub(super) async fn begin_turn(&mut self) -> io::Result<()> {
         let context = self.context()?;
         let context = self.aside(move |undo| undo.begin(&context)).await.flatten();
-        let tool = self.transcript.is_empty().then(bash::spec);
+        let tool = self.transcript.is_empty().then(|| self.meta.told.tool.clone());
         self.log(Record::Began { context, tool });
+        self.in_turn = true;
         Ok(())
     }
 
@@ -44,7 +44,22 @@ impl Agent {
     /// The turn is over: what it changed can be taken back from now on.
     pub(super) async fn finish_turn(&mut self) {
         let records = self.aside(Undo::finish).await.unwrap_or_default();
+        self.write_down(records);
+    }
+
+    fn write_down(&mut self, records: Vec<Record>) {
         records.into_iter().chain([Record::Ended]).for_each(|record| self.log(record));
+        self.in_turn = false;
+    }
+
+    /// The program ends, maybe in the middle of a turn, whose commands are over by now. What it changed until then can be
+    /// taken back like that of any other.
+    pub fn leave_turn(&mut self) {
+        // While `aside` was at work, what is known of the files is not here.
+        if self.in_turn && !self.undo.git.as_os_str().is_empty() {
+            let records = self.undo.finish();
+            self.write_down(records);
+        }
     }
 
     /// Looking at many files can take a moment, in which the interface goes on.
@@ -96,7 +111,13 @@ impl Agent {
         if let Some(kept) = kept {
             // The model does not know of the turn any more, or knows of it again. These files do not fit to that.
             let mut stale = if after { Vec::new() } else { std::mem::take(&mut self.meta.told.stale) };
+            let ran = self.meta.told.ran.clone();
             self.set_context(&kept)?;
+            // What the person ran since then is not taken back. A turn that is brought back may know of it.
+            let items = self.transcript.items();
+            let new = ran.into_iter().filter(|ran| !(after && items.iter().any(|item| text_of(item) == *ran)));
+            let new: Vec<String> = new.filter(|ran| !self.meta.told.ran.contains(ran)).collect();
+            self.meta.told.ran.extend(new);
             stale.extend(self.meta.told.stale.drain(..).chain(names(&restored.kept)));
             stale.extend(turn.unkept.iter().filter(|_| !after).map(|_| UNKNOWN.to_string()));
             let fits = names(&restored.files);
@@ -108,6 +129,7 @@ impl Agent {
             let what = if after { "brought your changes back in" } else { "took back what you changed in" };
             self.note(&format!("the person {what}: {}", listed(names(&restored.files))));
         }
+        self.goes_on_alone = false; // nothing begins now but what the person wants
         self.note_jobs();
         self.session.save(&self.meta)?;
         Ok(restored)
@@ -124,7 +146,11 @@ impl Agent {
 
     /// Goes on with another context. What it begins with is in the cache still, as far as the two are the same.
     fn set_context(&mut self, kept: &[u8]) -> io::Result<()> {
-        let Kept { told, messages, pending } = serde_json::from_slice(kept)?;
+        let Kept { mut told, messages, pending } = serde_json::from_slice(kept)?;
+        if told.tool.is_null() {
+            // From before it was kept: then it was the same.
+            (told.tool, told.tool_heard) = (self.meta.told.tool.clone(), self.meta.told.tool_heard.clone());
+        }
         self.ends.retain(|end| *end <= messages.len());
         (self.edited, self.cache_entry) = (pending, None);
         self.meta.told = told;

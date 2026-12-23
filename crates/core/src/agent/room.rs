@@ -74,17 +74,18 @@ impl Agent {
     pub(super) fn shorten(&mut self, rounds: bool) -> io::Result<bool> {
         let (context, limit) = (self.meta.told.context.max(1), self.limit());
         let records = self.journal.read();
-        // The same command may have run before: how it ended and how long it took tell which one it was.
-        let file = |command: &str, seen: &str| {
-            records.iter().rev().find_map(|record| match record {
-                Record::Command(ran) if ran.command == command => {
-                    let end = format!("[{}, {:.1}s]", ran.result, ran.seconds);
-                    ran.output.clone().filter(|_| seen.contains(&end))
-                }
+        // One call can have two: that of its command, and that of another which it waited for first. The command is
+        // compared as well, as not every server gives each call a name of its own.
+        let files = |call: &str, command: &str| {
+            let ran = records.iter().filter_map(|record| match record {
+                Record::Command(ran) if ran.call == call => Some(ran),
                 _ => None,
-            })
+            });
+            let ran =
+                ran.filter(|ran| !call.is_empty() && (ran.command == command || ran.command.starts_with("wait ")));
+            ran.filter_map(|ran| ran.output.clone()).collect()
         };
-        let gone = self.transcript.shorten((limit as f64 / context as f64).min(1.0), rounds, file)?;
+        let gone = self.transcript.shorten((limit as f64 / context as f64).min(1.0), rounds, files)?;
         if let Some(gone) = gone {
             self.adopt_edit(By::Rule(gone))?;
         }

@@ -89,7 +89,8 @@ pub fn unfinished(json: &str) -> String {
     }
 }
 
-/// The tool as the model sees it. Every request begins with it: a change here costs each session its cache once.
+/// The tool as the model sees it. Every request begins with it, so a session keeps the one it began with, and a field
+/// that was in here once has to be understood from then on.
 pub fn spec() -> Value {
     let (patience, shown) = (PATIENCE.as_secs(), SHOWN_BYTES);
     json!({
@@ -265,7 +266,9 @@ impl Running {
             _ = enough => None,
         };
         let session = self.session;
-        let (mut text, shown) = read_shown(&self.output, self.shown)?;
+        // It ran all the same, and how it ended is worth more than nothing.
+        let unread = |e| (format!("[what it printed cannot be read: {e}]"), self.shown);
+        let (mut text, shown) = read_shown(&self.output, self.shown).unwrap_or_else(unread);
         self.shown = shown;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
