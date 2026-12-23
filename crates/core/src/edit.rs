@@ -145,7 +145,9 @@ fn replace(text: &str, Block { old, new }: &Block) -> Result<(String, usize), St
     };
     let (before, rest) = lines.split_at(at);
     let (replaced, after) = rest.split_at(old.len());
-    let ending = if replaced[0].ends_with("\r\n") { "\r\n" } else { "\n" };
+    // The last line may have none, and then the one before it tells.
+    let ended = lines[..=at].iter().rfind(|line| line.ends_with('\n'));
+    let ending = if ended.is_some_and(|line| line.ends_with("\r\n")) { "\r\n" } else { "\n" };
     let mut middle: String = new.iter().flat_map(|line| [*line, ending]).collect();
     if !new.is_empty() && !replaced[old.len() - 1].ends_with('\n') {
         middle.truncate(middle.len() - ending.len());
@@ -184,6 +186,7 @@ mod tests {
         assert_eq!(edit("a\nb\nc\nd\ne", blocks).unwrap(), "a\nB\nB2\nc\ne");
         assert_eq!(edit("a\r\nb\r\nd\r\n", blocks).unwrap(), "a\r\nB\r\nB2\r\n");
         assert_eq!(edit("a\nb", "<<<<<<<\nb\n=======\nc\n>>>>>>>").unwrap(), "a\nc", "no line end was there before");
+        assert_eq!(edit("a\r\nb", "<<<<<<<\nb\n=======\nB\nB2\n>>>>>>>").unwrap(), "a\r\nB\r\nB2");
     }
 
     #[test]

@@ -52,8 +52,9 @@ pub fn split(text: &str) -> Vec<(&str, Option<PathBuf>)> {
     let mut start = 0;
     for (at, _) in text.match_indices(BEGIN) {
         let after = &text[at + BEGIN.len()..];
-        // Anything else in brackets is only text.
-        if let Some((path, next)) = after.split_once(']').filter(|(path, _)| path.starts_with('/')) {
+        // Anything else in brackets is only text, and so is a name whose end was cut off before the next one.
+        let whole = |(path, _): &(&str, &str)| path.starts_with('/') && !path.contains(BEGIN);
+        if let Some((path, next)) = after.split_once(']').filter(whole) {
             pieces.push((&text[start..at], Some(PathBuf::from(path))));
             start = text.len() - next.len();
         }
@@ -146,6 +147,8 @@ pub fn add(file: &Path, folder: &Path) -> Result<Added, String> {
 pub fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
+    // A few bytes can claim to be a picture that no memory holds.
+    image::Limits::default().reserve(image::ImageDecoder::total_bytes(&decoder)).ok()?;
     let turn = image::ImageDecoder::orientation(&mut decoder).ok();
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
     turn.into_iter().for_each(|turn| picture.apply_orientation(turn));
@@ -244,6 +247,8 @@ mod tests {
             (blocks(&said, &sessions), shown(&said)),
             (vec![block(&mine)], "the [image of a cat] and the [image [Image 1]".into())
         );
+        let cut_off = format!("see [image /tmp/1.p\nand {}", name(&mine));
+        assert_eq!((named_in(&cut_off), shown(&cut_off)), (vec![mine], "see [image /tmp/1.p\nand [Image 1]".into()));
     }
 
     #[test]
@@ -261,6 +266,10 @@ mod tests {
     fn what_never_ends_is_not_read() {
         assert!(read(Path::new("/dev/zero")).is_err() && read(&std::env::temp_dir()).is_err());
         assert!(load(Path::new("/dev/zero")).is_none());
+        // A PNG of 100,000 x 2,147,483,647 pixels, by its own account.
+        let huge =
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\x01\x86\xa0\x7f\xff\xff\xff\x08\x06\0\0\0\xe9\x81\x2e\x6e\0\0\0\x08IDAT";
+        assert!(decode(huge).is_none());
     }
 
     #[test]
