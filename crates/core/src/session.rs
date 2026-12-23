@@ -94,10 +94,11 @@ pub struct Past {
     pub used: SystemTime,
 }
 
-/// `$EMPTINESS_HOME`, or ~/.emptiness.
+/// `$EMPTINESS_HOME`, or ~/.emptiness. Never a relative path: commands use it from other folders.
 pub fn home() -> PathBuf {
     let set = std::env::var_os("EMPTINESS_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
-    set.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".emptiness"))
+    let home = set.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".emptiness"));
+    std::path::absolute(&home).unwrap_or(home)
 }
 
 impl Session {

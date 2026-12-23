@@ -9,7 +9,8 @@ use emptiness_core::session::home;
 use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, Search, models};
 use futures_util::future::join_all;
 
-use crate::settings;
+use crate::headless::print_out;
+use crate::{arguments, settings};
 
 const USAGE: &str = "\
 Emptiness: a coding agent that works through bash and manages its own context
@@ -18,7 +19,8 @@ usage: emptiness [options] [message]
 
   -c, --continue        resume the last session in this directory
   -r, --resume          choose an earlier session of this directory
-  -p, --print           print the answer to the message (or standard input) and exit
+  -p, --print           print the answer to the message and exit; what comes through a
+                        pipe is added to it, and with - or no message it is the message
       --model NAME      opus (default), sonnet, fable, deepseek, gpt, or a full model ID
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
@@ -30,7 +32,8 @@ usage: emptiness [options] [message]
                         cannot do that otherwise
       --add-dir DIR     another folder that commands may write in; can be repeated
       --time-limit TIME how long the work may take, such as 15m or 900s: the
-                        model is told, and hears it when little is left
+                        model is told, and hears it when little is left, but
+                        nothing ends the work then
       --budget DOLLARS  with --print: ends the work when it has cost that much
   -h, --help
   -V, --version
@@ -74,18 +77,18 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
     let mut search = Search::Ask;
     let (mut time_limit, mut budget) = (None, None);
-    let mut args = std::env::args().skip(1);
+    let mut args = arguments()?.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("{USAGE}");
+                print_out(USAGE)?;
                 return Ok(None);
             }
             "-V" | "--version" => {
                 // The commit it was built from, where the build names one.
                 let commit = option_env!("EMPTINESS_COMMIT").map_or_else(String::new, |commit| format!("+{commit}"));
-                println!("emptiness {}{commit}", env!("CARGO_PKG_VERSION"));
+                print_out(&format!("emptiness {}{commit}", env!("CARGO_PKG_VERSION")))?;
                 return Ok(None);
             }
             "-c" | "--continue" => resume = true,

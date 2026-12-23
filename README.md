@@ -68,6 +68,8 @@ emptiness -r                         # choose an earlier session
 emptiness -p "explain this repo"     # print the answer and exit
 ```
 
+With `-p`, what comes through a pipe or from a file is added to the message, as in `git diff | emptiness -p "review this"`, and `-p -` takes it as the message. In a shell loop that reads its lines from a file, add `< /dev/null`, or the first run takes the rest of them.
+
 | Option | |
 |---|---|
 | `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017` |
@@ -77,7 +79,7 @@ emptiness -p "explain this repo"     # print the answer and exit
 | `--network` | Let sandboxed commands use the network |
 | `--search` | Let the model search the web without asking; with `-p` it cannot do that otherwise |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
-| `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left |
+| `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left, but nothing ends the work then |
 | `--budget DOLLARS` | With `--print`: end the work when it has cost that much |
 
 Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort`, `/sandbox`, `/workspace` and `/resume` open a list.

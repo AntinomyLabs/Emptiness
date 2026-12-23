@@ -28,7 +28,8 @@ mod thumbnail;
 mod ui;
 mod window;
 
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use emptiness_core::{bash, helpers, variables};
@@ -39,9 +40,9 @@ use host::Host;
 use interactive::interactive;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args();
-    if let Some(run) = args.next().and_then(|name| helpers::called(&name)) {
-        return help(run(&args.collect::<Vec<_>>()));
+    let name = std::env::args_os().next().unwrap_or_default();
+    if let Some(run) = helpers::called(&name.to_string_lossy()) {
+        return help(arguments().and_then(|args| run(&args)));
     }
     // SAFETY: there is no other thread yet.
     unsafe { variables::hide_sign_ins() };
@@ -50,7 +51,12 @@ fn main() -> ExitCode {
         let result = runtime.block_on(async {
             let Some(options) = options::parse().await? else { return Ok(()) };
             let host = Host::new(&options)?;
-            if options.print { headless(host, options.message).await } else { interactive(host, options).await }
+            let done =
+                if options.print { headless(host, options.message).await } else { interactive(host, options).await };
+            if done.is_err() {
+                bash::kill_running(); // nobody waits for it any more
+            }
+            done
         });
         runtime.shutdown_background(); // the thread that reads keys may be waiting for one
         result
@@ -65,30 +71,52 @@ fn main() -> ExitCode {
 fn help(outcome: Result<String, String>) -> ExitCode {
     match outcome {
         Ok(done) => {
-            let _ = writeln!(std::io::stdout(), "{done}"); // whoever reads it may have enough
+            let _ = writeln!(io::stdout(), "{done}"); // whoever reads it may have enough
             ExitCode::SUCCESS
         }
         Err(why) => {
-            eprintln!("{why}");
+            say(&why);
             ExitCode::FAILURE
         }
     }
 }
 
 fn fail(why: &str) -> ExitCode {
-    eprintln!("emptiness: {why}");
+    say(&format!("emptiness: {why}"));
     ExitCode::FAILURE
+}
+
+/// A line beside the answer, on the standard error. Nobody may be there to read it.
+fn say(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+/// What follows the name of the program.
+fn arguments() -> Result<Vec<String>, String> {
+    let text = |arg: OsString| arg.into_string().map_err(|arg| format!("{} is not UTF-8", arg.display()));
+    std::env::args_os().skip(1).map(text).collect()
 }
 
 /// Resolves when the process is asked to end. The running command has to be ended with it.
 async fn ended() {
-    let on = |kind| signal(kind).expect("signal handlers can be installed");
-    let (mut hangup, mut term, mut int) =
-        (on(SignalKind::hangup()), on(SignalKind::terminate()), on(SignalKind::interrupt()));
     tokio::select! {
-        _ = hangup.recv() => {}
-        _ = term.recv() => {}
-        _ = int.recv() => {}
+        _ = asked(SignalKind::hangup()) => {}
+        _ = asked(SignalKind::terminate()) => {}
+        _ = asked(SignalKind::interrupt()) => {}
     }
     bash::kill_running();
+}
+
+/// Resolves with a signal. Never if it was ignored from the start, as after `nohup`: then it is not meant for this one.
+async fn asked(kind: SignalKind) {
+    // SAFETY: all zeros is a valid `sigaction`, and without a new one the call only fills it in.
+    let before = unsafe {
+        let mut before: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), &mut before);
+        before.sa_sigaction
+    };
+    if before == libc::SIG_IGN {
+        return std::future::pending().await;
+    }
+    signal(kind).expect("signal handlers can be installed").recv().await;
 }

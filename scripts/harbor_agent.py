@@ -117,7 +117,8 @@ class Emptiness(BaseInstalledAgent):
         return self._get_env(f"{self.owner()}_BASE_URL") or SERVERS[self.owner()]
 
     def populate_context_post_run(self, context):
-        journals = [path.read_text().splitlines() for path in self.logs_dir.glob("trace/*/journal.jsonl")]
+        # Not `splitlines`: it also splits at characters such as U+2028, which stand in the JSON as they are.
+        journals = [path.read_text().split("\n") for path in self.logs_dir.glob("trace/*/journal.jsonl")]
         records = [json.loads(line) for journal in journals for line in journal if line.endswith("}")]
         rounds = [record for record in records if record["kind"] == "round"]
         # Every request that was answered: the rounds, and the summaries the harness asked for when the context was full.
