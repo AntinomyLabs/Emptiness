@@ -34,7 +34,9 @@ impl Stream {
         // A line that is still being written can look like something else: the first `|` of a table row, for one.
         let lines = self.rest.rfind('\n').map_or(0, |i| i + 1);
         let Some(last) = last_block(&self.rest[..lines]) else { return out };
-        if !self.rest[..last.start].trim().is_empty() {
+        if self.rest[..last.start].trim().is_empty() {
+            self.rest.drain(..last.start); // the empty lines an answer may begin with
+        } else {
             out = self.cut(last.start, width);
             self.gap = true;
         }
@@ -169,7 +171,18 @@ pub fn render(source: &str, width: usize, ink: Ink, gap: bool) -> Vec<Line> {
         gap,
         out: Vec::new(),
     };
-    Parser::new_ext(source, options()).for_each(|event| r.event(event));
+    let parser = Parser::new_ext(source, options());
+    // The parser passes over addresses that stand apart from their links, and the links may be printed already.
+    let mut addresses: Vec<_> = parser.reference_definitions().iter().map(|(_, link)| link.span.clone()).collect();
+    addresses.sort_by_key(|span| span.start);
+    parser.for_each(|event| r.event(event));
+    if !addresses.is_empty() {
+        r.open();
+    }
+    for span in addresses {
+        r.text.push(&source[span], Ink::Dim.into());
+        r.flush();
+    }
     r.flush();
     r.out
 }
@@ -512,20 +525,33 @@ mod tests {
     /// However the text is cut into pieces, what is printed is what the whole text gives.
     #[test]
     fn streaming_prints_the_same_lines() {
-        let expected = whole(SAMPLE, 60);
-        for size in [1, 2, 3, 7, 40] {
-            let (mut stream, mut printed) = (Stream::new(Ink::Full), Vec::new());
-            let chars: Vec<char> = SAMPLE.chars().collect();
-            for piece in chars.chunks(size) {
-                stream.push(&piece.iter().collect::<String>());
-                printed.extend(stream.settle(60));
-                let mut now = printed.clone();
-                now.extend(stream.tail(60));
-                assert!(now.len() <= expected.len() + 3, "size {size}");
+        // An answer may begin with empty lines.
+        for source in [SAMPLE, "\n\n- 中文一\n- 二\n- 三\n", "\n```py\n# a\nb = c * d * e\n```\nend"] {
+            let expected = whole(source, 60);
+            for size in [1, 2, 3, 7, 40] {
+                let (mut stream, mut printed) = (Stream::new(Ink::Full), Vec::new());
+                let chars: Vec<char> = source.chars().collect();
+                for piece in chars.chunks(size) {
+                    stream.push(&piece.iter().collect::<String>());
+                    printed.extend(stream.settle(60));
+                    let mut now = printed.clone();
+                    now.extend(stream.tail(60));
+                    assert!(now.len() <= expected.len() + 3, "size {size}");
+                }
+                printed.extend(stream.finish(60));
+                assert_eq!(text(&printed), expected, "size {size}");
             }
-            printed.extend(stream.finish(60));
-            assert_eq!(text(&printed), expected, "size {size}");
         }
+    }
+
+    #[test]
+    fn an_address_that_comes_after_its_link_is_shown() {
+        let mut stream = Stream::new(Ink::Full);
+        stream.push("See [the docs][1].\n\n## Sources\n\n[1]: https://x.y/docs\n[2]: https://x.y/more\n");
+        let mut printed = stream.settle(60);
+        printed.extend(stream.finish(60));
+        let sources = ["■ Sources", "", "  [1]: https://x.y/docs", "  [2]: https://x.y/more"];
+        assert_eq!(text(&printed)[2..], sources);
     }
 
     #[test]

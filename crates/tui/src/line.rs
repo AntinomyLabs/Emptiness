@@ -8,6 +8,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::thumbnail::Thumbnail;
 
+/// What stands in the place of a tab.
+pub const TAB: &str = "    ";
+
 /// One colour at different strengths, and beside it four hues of the same strength: each says one thing wherever it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Ink {
@@ -134,7 +137,7 @@ impl Line {
         let to = &mut self.spans.last_mut().unwrap().text;
         for c in text.chars() {
             match c {
-                '\t' => to.push_str("    "),
+                '\t' => to.push_str(TAB),
                 c if c.is_control() => {}
                 c => to.push(c),
             }
@@ -269,9 +272,20 @@ impl Line {
 
     /// Breaks the line at spaces and between wide characters. `first` and `rest` are put before the lines.
     pub fn wrap(&self, width: usize, first: &Line, rest: &Line) -> Vec<Line> {
-        let cells: Vec<(&str, usize, Style)> =
-            self.spans.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, g.width(), s.style))).collect();
         let room = width.saturating_sub(first.width().max(rest.width())).max(2);
+        let mut cells: Vec<(&str, usize, Style)> = Vec::new();
+        for (text, style) in self.spans.iter().flat_map(|s| s.text.graphemes(true).map(|g| (g, s.style))) {
+            let width = text.width();
+            if width <= room {
+                cells.push((text, width, style));
+                continue;
+            }
+            // In some scripts what counts as one character can be as long as a row. Its parts stand alone then.
+            for part in text.split_inclusive(|_| true) {
+                let part = if part.width() <= room { part } else { "…" };
+                cells.push((part, part.width(), style));
+            }
+        }
         let mut out: Vec<Line> = Vec::new();
         let (mut start, mut spaces) = (0, 0);
         while start < cells.len() || out.is_empty() {
@@ -330,6 +344,16 @@ mod tests {
         assert_eq!(wrap("色即是空，空即是色。", 8), ["色即是", "空，空即", "是色。"]);
         assert_eq!(wrap("修复 parse_item 函数", 12), ["修复", "parse_item", "函数"]);
         assert_eq!(wrap("", 8), [""]);
+    }
+
+    #[test]
+    fn what_is_wider_than_a_row_is_taken_apart() {
+        for text in ["ᄀ".repeat(40), "ा".repeat(80), "र्त्स्न्य".to_string()] {
+            let rows = wrap(&text, 4);
+            assert_eq!(rows.concat(), text, "nothing is lost");
+            assert!(rows.iter().all(|row| row.width() <= 4), "{rows:?}");
+        }
+        assert_eq!(wrap("a \u{17d8} b", 2), ["a", "…", "b"], "a single one of three columns");
     }
 
     #[test]
