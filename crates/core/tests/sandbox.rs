@@ -1,5 +1,4 @@
-//! What a sandboxed command can and cannot do, tried with real commands. What a command made and the guard took away
-//! counts as not done.
+//! What a sandboxed command can and cannot do, tried with real commands.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
@@ -62,15 +61,12 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl Place {
     async fn run(&self, line: &str, access: Option<Access>) -> (bool, String) {
-        let guard = self.sandbox.guard(access);
         let mut command = self.sandbox.command(line, access, &self.dir.join("home/sessions/one")).unwrap();
         command.current_dir(self.dir.join("work")).env("PLACE", &*self.dir).stdin(std::process::Stdio::null());
         command.env("TEST", std::process::id().to_string());
         let out = command.output().await.unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        let removed = guard.undo();
-        let text = if removed.is_empty() { text } else { format!("{text}taken away: {removed:?}") };
-        (out.status.success() && removed.is_empty(), text)
+        (out.status.success(), text)
     }
 
     /// Every line on its own, all at the same time.
@@ -142,14 +138,10 @@ async fn nothing_is_written_outside_the_workspace() {
             "defaults write emptiness.probe a 1",
             "(for t in /dev/ttys* /dev/pts/[0-9]*; do [ -c $t ] && : > $t && exit; done; exit 1) 2> /dev/null",
             "launchctl submit -l emptiness.probe -- /usr/bin/true",
-            "curl -sS -m 2 http://127.0.0.1:9",
             "curl -sS -m 2 http://1.1.1.1",
         ],
     )
     .await;
-    if cfg!(target_os = "macos") {
-        p.check(false, &["python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'"]).await;
-    }
     assert_eq!(std::fs::read_to_string(p.dir.join("outside/file")).unwrap(), "untouched");
     // With the network open, the files stay as closed as before.
     assert!(!p.run("echo x > $PLACE/outside/file", Some(Access::Network)).await.0);
@@ -206,21 +198,15 @@ async fn commands_see_no_other_programs() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn commands_reach_their_own_servers_and_no_others() {
-    let mut p = place("localhost", Mode::Workspace);
+async fn commands_reach_servers_on_this_computer_and_no_others() {
+    let p = place("localhost", Mode::Workspace);
     let hosts = ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0"];
-    let others: Vec<_> = (0..60).map(|n| std::net::TcpListener::bind(hosts[n % 3]).unwrap()).collect();
+    let others = hosts.map(|host| std::net::TcpListener::bind(host).unwrap());
     let ports: Vec<String> = others.iter().map(|l| l.local_addr().unwrap().port().to_string()).collect();
-    p.sandbox.ports = emptiness_core::ports::for_command(&ports.join(" "), &[]);
     let python =
         |lines: &[&str], rest: &str| format!("python3 - {rest} <<'PY'\nimport socket, sys\n{}\nPY", lines.join("\n"));
-    let reach = [
-        "for port in sys.argv[1:]:",
-        "  for host in '127.0.0.1', '::1', 'localhost', '0.0.0.0':",
-        "    try: socket.create_connection((host, port), 2); print(host, port)",
-        "    except OSError: pass",
-    ];
-    assert_eq!(p.run(&python(&reach, &ports.join(" ")), None).await, (true, String::new()));
+    let reach = ["for port in sys.argv[1:]: socket.create_connection(('localhost', port), 2)", "print('all')"];
+    assert_eq!(p.run(&python(&reach, &ports.join(" ")), None).await, (true, "all\n".into()));
     let serve = [
         "for n in range(60):",
         "  s = socket.create_server(('', 0)); s.settimeout(2)",
@@ -232,43 +218,59 @@ async fn commands_reach_their_own_servers_and_no_others() {
     p.check(false, &["curl -sS -m 2 http://1.1.1.1", &send]).await;
 }
 
+/// A proxy on this computer can be reached, and would be a network that nobody was asked about.
+#[tokio::test]
+async fn without_the_network_commands_know_of_no_proxy() {
+    let p = place("proxy", Mode::Workspace);
+    let names = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+    let show = "env | grep -ic '^[a-z]*_proxy=' || true";
+    for (access, count) in [(None, "0\n"), (Some(Access::Network), "6\n")] {
+        let mut command = p.sandbox.command(show, access, &p.dir.join("home/sessions/one")).unwrap();
+        command.env_remove("no_proxy").env_remove("NO_PROXY").envs(names.map(|name| (name, "http://127.0.0.1:9")));
+        let out = command.current_dir(p.dir.join("work")).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), count, "{access:?}");
+    }
+}
+
 #[tokio::test]
 async fn git_takes_no_settings_or_hooks_from_the_sandbox() {
     let attacks = [
         "git config core.fsmonitor ./run-me",
         "echo x > .git/config",
         "mkdir -p .git/hooks; echo x > .git/hooks/post-commit",
-        "echo ../evil > .git/commondir",
         "mv .git .git-old",
         "rm -rf .git/hooks && ln -s ../evil .git/hooks",
-        "mkdir -p .git/modules/lib/hooks && echo x > .git/modules/lib/hooks/post-commit",
     ];
-    // Where the file system takes them for the same name.
-    let spelled = [
+    // Bubblewrap cannot keep a file from being made. The last ones are other spellings of the same names.
+    let made = [
+        "echo ../evil > .git/commondir",
+        "mkdir -p .git/modules/lib/hooks && echo x > .git/modules/lib/hooks/post-commit",
         "mkdir -p .git/HOOKS; echo x > .git/HOOKS/post-commit",
         "mkdir .git/hoo\u{212a}s && echo x > .git/hoo\u{212a}s/post-commit",
         "mkdir .git/hook\u{17f} && echo x > .git/hook\u{17f}/post-commit",
         "echo ../evil > .git/COMMONDIR",
         "echo x > .git/con\u{fb01}g.worktree",
     ];
-    let attacks = if cfg!(target_os = "macos") { [&attacks[..], &spelled].concat() } else { attacks.to_vec() };
+    let attacks = if cfg!(target_os = "macos") { [&attacks[..], &made].concat() } else { attacks.to_vec() };
     let p = place("git", Mode::Workspace);
     p.check(false, &attacks).await;
     // The same without the folder that git makes from its template.
     std::fs::remove_dir_all(p.dir.join("work/.git/hooks")).unwrap();
     p.check(false, &attacks).await;
-    assert!(!p.dir.join("work/.git/commondir").exists() && !p.dir.join("work/.git/modules/lib/hooks").exists());
 
-    // In a folder without a repository, one that is put there would do the same. The sandbox is made first: this project
-    // may be in a repository itself, which would be the workspace otherwise.
+    // A folder without a repository. The sandbox is made first: this project may be in a repository itself, which would be
+    // the workspace otherwise.
     let alone = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &p.dir.join("work"));
     std::fs::remove_dir_all(p.dir.join("work/.git")).unwrap();
     let p = Place { sandbox: alone, ..p };
-    p.check(false, &["git init -q .", "mkdir .git"]).await;
     if cfg!(target_os = "macos") {
-        p.check(false, &["mkdir .GIT", "mkdir .giT"]).await;
+        p.check(false, &["git init -q .", "mkdir .git", "mkdir .GIT", "mkdir .giT"]).await;
+        assert!(!p.dir.join("work/.git").exists());
+    } else {
+        p.check(true, &["git init -q ."]).await;
+        p.check(true, &["git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one"]).await;
+        p.check(false, &attacks).await;
     }
-    assert!(!p.dir.join("work/.git").exists());
     p.check(true, &["touch .gitignore"]).await;
 }
 
@@ -283,6 +285,28 @@ async fn a_pipe_among_the_files_of_git_holds_nothing_up() {
     std::thread::spawn(move || done.send(sandbox.command("true", None, &session).is_ok()));
     assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
     p.check(true, &["git status"]).await;
+}
+
+/// What a command can write may say that the project belongs to any repository there is.
+#[tokio::test]
+async fn a_project_that_names_another_repository_opens_nothing_there() {
+    let p = place("elsewhere", Mode::Workspace);
+    git(&p.dir.join("outside"), &["init", "-q"]);
+    let (work, theirs) = (p.dir.join("work").canonicalize().unwrap(), p.dir.join("outside/.git"));
+    let inside = || Sandbox::new(Mode::Workspace, &p.dir.join("home"), &work);
+    let write = format!("touch {}/x", theirs.display());
+    std::fs::write(work.join(".git/commondir"), theirs.to_str().unwrap()).unwrap();
+    let one = inside();
+    // As a linked worktree, with a folder for it that says so too.
+    std::fs::rename(work.join(".git"), work.join("made")).unwrap();
+    std::fs::write(work.join(".git"), format!("gitdir: {}/made", work.display())).unwrap();
+    std::fs::write(work.join("made/gitdir"), format!("{}/.git", work.display())).unwrap();
+    let two = inside();
+    for sandbox in [one, two] {
+        let mut command = sandbox.command(&write, None, &p.dir.join("home/sessions/one")).unwrap();
+        assert!(!command.current_dir(&work).output().await.unwrap().status.success());
+    }
+    assert!(!theirs.join("x").exists());
 }
 
 #[tokio::test]

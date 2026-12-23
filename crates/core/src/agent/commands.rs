@@ -13,7 +13,6 @@ use crate::bash;
 use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
 use crate::picture;
-use crate::ports;
 use crate::programs;
 use crate::provider::Call;
 use crate::sandbox::{Access, Search};
@@ -108,7 +107,6 @@ impl Agent {
         };
         let stopped = self.end_jobs(&input.stop).await;
         self.keep_files(&input.command).await;
-        self.look_at_ports(&input.command).await;
         let path = bash::output_path(&self.session.dir, self.meta.round, number);
         match self.execute(input, access, &path, &stopped, false).await {
             Ok(Some((mut out, pictures))) => {
@@ -193,7 +191,6 @@ impl Agent {
         // The person has their own programs, wherever they are.
         let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
         let line = with_programs(self.session.home(), &found_in.to_string_lossy(), &input.command);
-        let guard = self.sandbox.guard(access);
         let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
             Ok(mut command) => {
                 command
@@ -214,14 +211,6 @@ impl Agent {
             }
             Err(e) => Err(e),
         };
-        let removed: Vec<String> = guard.undo().iter().map(|path| path.display().to_string()).collect();
-        if !removed.is_empty() {
-            self.note(&format!(
-                "removed what commands may not leave behind, as git would take settings or programs from it outside \
-                 the sandbox: {}",
-                removed.join(", ")
-            ));
-        }
         let (result, ok, took) = match &outcome {
             Ok(Some(out)) => (out.result(), !out.failed(), out.took),
             Ok(None) => ("stopped".into(), false, started.elapsed()),
@@ -259,21 +248,12 @@ impl Agent {
 
     /// What in the sandbox may have made a command fail, with what to do about it. Only a hint for the model.
     fn why_blocked(&self, command: &str, output: &str) -> String {
-        let sandbox = &self.sandbox;
-        let closed = |port: &u16| *port >= 1024 && !sandbox.network && !sandbox.ports.contains(port);
-        let refused = output.contains("onnect") && ports::numbers(&format!("{command} {output}")).any(|p| closed(&p));
-        if refused && cfg!(target_os = "linux") {
+        let here = |text: &str| ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| text.contains(name));
+        let refused = output.contains("onnect") && (here(command) || here(output));
+        if refused && !self.sandbox.network && cfg!(target_os = "linux") {
             return "\n[commands share a localhost of their own: they reach the servers that commands started, and none of \
                     this computer's. If the command needs one of those, ask with access network]"
                 .into();
-        }
-        if output.contains("onnect")
-            && let Some(port) = ports::numbers(&format!("{command} {output}")).find(closed)
-        {
-            return format!(
-                "\n[commands reach only their own servers, and port {port} is none they are expected at, or in use by \
-                 another program; if the command needs it, ask with access network]"
-            );
         }
         let hint = "\n[the sandbox may have stopped this; if the command needs it, ask with access]";
         if looks_blocked(output) { hint.into() } else { String::new() }

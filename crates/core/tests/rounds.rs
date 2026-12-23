@@ -1256,9 +1256,9 @@ async fn a_program_that_was_let_out_takes_nothing_else_with_it() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_network_opens_for_the_session_and_the_model_is_told() {
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let reach = format!("nc -z 127.0.0.1 {} && echo reached", server.local_addr().unwrap().port());
-    let calls = vec![bash("t1", "", &reach), wants("t2", "network", &reach), bash("t3", "", &reach)];
+    // No server is needed to send this, and only connections to servers on this computer are open without the network.
+    let reach = r#"python3 -c 'import socket; socket.socket(2, 2).sendto(b"x", ("127.0.0.1", 9))' && echo reached"#;
+    let calls = vec![bash("t1", "", reach), wants("t2", "network", reach), bash("t3", "", reach)];
     let (r, seen) = asked("ask-network", calls, "a").await;
     assert_eq!(seen.len(), 1);
     let result = |n: usize| {

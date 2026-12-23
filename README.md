@@ -159,7 +159,7 @@ The workspace is the git repository you start in, or the current directory if th
 | Write anywhere else | Asks first |
 | Search the web and read pages with `search` | Asks once in a session |
 | Start servers and connect to them on this computer | Allowed |
-| Use the network, or connect to what other programs run on this computer | Asks first |
+| Use the network | Asks first |
 | Change git config or hooks | Asks first |
 
 When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. For more work in another repository, the agent asks you to open it first, with `/workspace add DIR`. With `-p` there is nobody to ask, so those commands are not run.
@@ -182,10 +182,10 @@ Good to know:
 - A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.
 - Git config and hooks are protected in the workspace and in repositories directly inside it. Repositories nested deeper, or created by the agent, are not covered, and neither are hooks that `core.hooksPath` keeps among the files of the project, as Husky does.
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
-- On this computer, commands reach the servers that commands started, on the ports usual for development, on ports named in the command, and on those the system picks. Ports that other programs use when a command begins, such as a proxy or a database, are closed to it.
+- On macOS, commands reach every server on your computer, also those of your other programs, such as a database. If one of these is a proxy, a command that names it gets to the network without asking. The usual variables for a proxy, such as `HTTPS_PROXY`, are only passed on once the network is open.
 - A server that listens on every address can also be reached by others in your local network, as when you start it yourself.
 - Docker does not work inside the sandbox.
-- On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. What bubblewrap cannot keep a command from making, a new repository or submodule in the workspace or a `commondir` that points git elsewhere, is removed after the command, and the agent is told. A job that is still running could make one later, which stays until the next command.
+- On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. Bubblewrap cannot keep a command from making files that are not there yet: a repository where the workspace has none, a submodule, or a `commondir` that points git elsewhere. Git would take settings from those.
 
 ## Editing files
 
@@ -282,7 +282,6 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do, with [Seatbelt](crates/core/src/sandbox/macos.rs) or [bubblewrap](crates/core/src/sandbox/linux.rs) |
 | [`jobs.rs`](crates/core/src/jobs.rs) | What commands leave running, and how it ends |
-| [`ports.rs`](crates/core/src/ports.rs) | Which ports belong to other programs |
 | [`programs.rs`](crates/core/src/programs.rs) | Which program of a command could be let out of it |
 | [`changes.rs`](crates/core/src/changes.rs) | Which files a command changed |
 | [`undo.rs`](crates/core/src/undo.rs) | Taking back what a turn changed |

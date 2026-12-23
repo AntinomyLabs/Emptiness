@@ -3,10 +3,10 @@
 //! the network a network of their own, with nothing but localhost.
 //!
 //! Seccomp keeps commands from opening Unix sockets, through which tmux, Docker or the session bus would run things
-//! outside. A mount can close a file that is there, but cannot keep one from being made. What a command must not leave
-//! behind is looked for after it, by [`Guard`].
+//! outside. A mount can close a file that is there, but cannot keep one from being made: a command can make a repository
+//! where there was none.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use tokio::process::Command;
 
-use super::{Mode, Repository, Sandbox, projects};
+use super::{Mode, Repository, Sandbox};
 use crate::programs;
 
 /// By its full path: one found through PATH could be anything.
@@ -255,7 +255,7 @@ fn protect(
 ) -> io::Result<()> {
     let entry = &repository.entry;
     if !entry.exists() || entry.is_symlink() {
-        return Ok(()); // a `.git` that is made is for the guard
+        return Ok(());
     }
     let writable = |dir: &Path| open.iter().any(|o| dir.starts_with(o));
     if entry.is_file() {
@@ -323,75 +323,6 @@ impl Mounts {
     }
 }
 
-/// What a command must not leave behind, as git outside the sandbox would take settings or programs from it: a
-/// repository in a folder of the workspace that had none, a submodule in one, and a `commondir`, which sends git
-/// elsewhere. Git never makes the last one in a repository of its own.
-#[derive(Debug, Default)]
-pub struct Guard {
-    folders: Vec<PathBuf>,
-    /// The repositories, with those of their submodules.
-    repositories: Vec<PathBuf>,
-    there: HashSet<PathBuf>,
-    /// What was taken away before the command: something that an earlier one left running made it.
-    removed: Vec<PathBuf>,
-}
-
-impl Guard {
-    pub(super) fn before(sandbox: &Sandbox) -> Self {
-        let folders: Vec<PathBuf> = sandbox.workspace().into_iter().map(Path::to_path_buf).collect();
-        let around = folders.iter().filter(|f| !f.join(".git").exists()).flat_map(|f| projects(f));
-        let entries: Vec<PathBuf> = folders.iter().cloned().chain(around).map(|f| f.join(".git")).collect();
-        let repositories = entries.iter().filter(|g| g.is_dir() && !g.is_symlink()).flat_map(|g| with_modules(g));
-        let mut guard = Self { folders, repositories: repositories.collect(), ..Self::default() };
-        // What is there now stays, but for a `commondir`.
-        guard.there = guard.made().into_iter().collect();
-        guard.removed = guard.take_away();
-        guard
-    }
-
-    /// Takes away what the command left behind, and says what that was.
-    pub fn undo(mut self) -> Vec<PathBuf> {
-        let mut removed = std::mem::take(&mut self.removed);
-        removed.extend(self.take_away());
-        removed
-    }
-
-    fn take_away(&self) -> Vec<PathBuf> {
-        let planted = self.repositories.iter().map(|g| g.join("commondir"));
-        let mut made: Vec<PathBuf> = self.made().into_iter().filter(|m| !self.there.contains(m)).collect();
-        made.sort(); // a folder before what is in it, which goes with it
-        made.dedup_by(|inner, outer| inner.starts_with(outer));
-        let gone = |path: &PathBuf| match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(path).is_ok(),
-            Ok(_) => fs::remove_file(path).is_ok(),
-            Err(_) => false,
-        };
-        planted.chain(made).filter(gone).collect()
-    }
-
-    /// Where a repository can be made: `.git` in the folders, and the folders of submodules.
-    fn made(&self) -> Vec<PathBuf> {
-        let entries = self.folders.iter().map(|f| f.join(".git")).filter(|g| g.symlink_metadata().is_ok());
-        let mut next: Vec<(PathBuf, usize)> = self.repositories.iter().map(|g| (g.join("modules"), 0)).collect();
-        let mut made: Vec<PathBuf> = entries.collect();
-        while let Some((folder, depth)) = next.pop() {
-            if folder.symlink_metadata().is_err() {
-                continue;
-            }
-            made.push(folder.clone());
-            for sub in inside(&folder) {
-                if !sub.is_symlink() && sub.join("HEAD").is_file() {
-                    made.push(sub.clone());
-                    next.push((sub.join("modules"), 0));
-                } else if depth < 4 {
-                    next.push((sub, depth + 1));
-                }
-            }
-        }
-        made
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -412,15 +343,6 @@ mod tests {
         let mut found = with_modules(&git);
         found.sort();
         assert_eq!(found, [git.clone(), git.join("modules/a/two"), git.join("modules/one")]);
-
-        // What is behind a link is nothing that a command left behind. The link is, when it is new.
-        let guard = Guard { folders: vec![dir.join("work")], repositories: found, ..Guard::default() };
-        let there = guard.made().into_iter().filter(|made| !made.ends_with("repository")).collect();
-        fs::create_dir_all(outside.join("new")).unwrap();
-        fs::write(outside.join("new/HEAD"), "").unwrap();
-        let removed = Guard { there, ..guard }.undo();
-        assert_eq!(removed, [git.join("modules/repository")]);
-        assert!(outside.join("new/HEAD").exists() && outside.join("theirs/HEAD").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

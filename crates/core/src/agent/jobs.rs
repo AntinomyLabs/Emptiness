@@ -1,12 +1,10 @@
-//! What commands leave running, and the part of localhost that is theirs.
+//! What commands leave running.
 
 use super::commands::looks_blocked;
 use super::{Agent, Event};
 use crate::bash::Output;
 use crate::jobs::{Job, Process};
-use crate::ports;
 use crate::programs::kills_others;
-use crate::sandbox::Mode;
 
 impl Agent {
     /// What commands have left running and is still there.
@@ -107,16 +105,5 @@ impl Agent {
     pub(super) fn show_jobs(&mut self) {
         let jobs = self.jobs().to_vec();
         self.emit(Event::Jobs(jobs));
-    }
-
-    /// Finds out where `command` may connect to on this computer.
-    pub(super) async fn look_at_ports(&mut self, command: &str) {
-        // Only Seatbelt opens ports one by one. On Linux a command has a localhost of its own.
-        if cfg!(target_os = "macos") && self.sandbox.mode != Mode::Yolo && !self.sandbox.network {
-            let own: Vec<i32> = self.jobs().iter().flat_map(Job::processes).map(|p| p.id).collect();
-            let command = command.to_string();
-            let ports = tokio::task::spawn_blocking(move || ports::for_command(&command, &own));
-            self.sandbox.ports = ports.await.unwrap_or_default();
-        }
     }
 }

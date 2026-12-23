@@ -17,8 +17,9 @@ const NETWORK: &str = r#"
 (allow mach-lookup (global-name "com.apple.trustd.agent"))
 "#;
 
-/// Servers on this computer. They can listen on every address, as many do unasked.
+/// Servers on this computer, whoever started them. They can listen on every address, as many do unasked.
 const LOCALHOST: &str = r#"
+(allow network-outbound (remote tcp "localhost:*"))
 (allow network-bind (local tcp "*:*"))
 (allow network-inbound (local tcp "localhost:*"))
 "#;
@@ -41,13 +42,7 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, network: bool) -> Comma
 /// The rest of the policy. The last rule that matches decides, so the exceptions come last.
 fn rules(sandbox: &Sandbox, session: &Path, network: bool) -> Rules {
     let mut r = Rules { text: POLICY.to_string(), paths: Vec::new() };
-    if network {
-        r.text += NETWORK;
-    } else if !sandbox.ports.is_empty() {
-        let each = |port: &u16| format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
-        r.text += LOCALHOST;
-        r.text.extend(sandbox.ports.iter().map(each));
-    }
+    r.text += if network { NETWORK } else { LOCALHOST };
     let (open, repositories) = sandbox.open();
     for dir in &open {
         r.add("allow file-write*", &[("subpath", dir)]);

@@ -24,7 +24,6 @@ mod jobs;
 mod journal;
 mod look;
 #[doc(hidden)]
-pub mod ports;
 #[doc(hidden)]
 pub mod search;
 mod shorten;
