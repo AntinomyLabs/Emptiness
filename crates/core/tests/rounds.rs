@@ -1680,6 +1680,38 @@ async fn a_job_can_be_ended_by_a_later_call() {
 }
 
 #[tokio::test]
+async fn a_server_can_be_started_again_at_its_port() {
+    // Neither a usual port for servers nor one that the system gives out.
+    let port = 20_000 + std::process::id() % 10_000;
+    let serve = format!("nohup python3 -m http.server {port} --bind 127.0.0.1 > log 2>&1 &");
+    let ask = format!(
+        "curl -s -o /dev/null -w 'got %{{http_code}}' --retry 20 --retry-delay 1 --retry-max-time 10 \
+                       --retry-connrefused http://127.0.0.1:{port}/"
+    );
+    let script = move |n, body: &Value| {
+        let text = body["messages"].to_string();
+        let job = || text.split("still running: ").nth(1).unwrap().split(' ').next().unwrap().parse::<i32>().unwrap();
+        let mut again = bash("t1", "", &format!("{serve}\n{ask}"));
+        now(vec![match n {
+            0 => again,
+            1 => {
+                again["id"] = "t2".into();
+                again["input"]["stop"] = vec![job()].into();
+                again
+            }
+            _ => say("ok"),
+        }])
+    };
+    let mut r = rig("job-again", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let ids: Vec<i32> = r.agent.jobs().iter().map(|job| job.number()).collect();
+    r.agent.stop_jobs(&ids).await;
+    let (first, second) = (results(&r.sent(1)), results(&r.sent(2)));
+    assert!(first[0].contains("got 200"), "{first:?}");
+    assert!(second[0].starts_with("[stopped ") && second[0].contains("got 200"), "{second:?}");
+}
+
+#[tokio::test]
 async fn the_model_hears_of_a_job_it_has_forgotten() {
     let script =
         |n, _: &Value| now(vec![if n == 0 { bash("t", "", "sleep 35 > /dev/null 2>&1 &") } else { say("ok") }]);

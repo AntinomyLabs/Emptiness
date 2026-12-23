@@ -6,6 +6,7 @@
 //! seconds for every command.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::net::TcpListener;
 use std::ops::RangeInclusive;
 
@@ -63,27 +64,86 @@ fn listening(processes: &[i32]) -> Vec<u16> {
 /// Whether no program uses a port. The system does not say, not even through `netstat`, which lists nothing for a
 /// program like this one. But it gives no port out twice, so the port is bound for a moment, which nobody notices.
 fn is_free(port: u16) -> bool {
-    // SAFETY: structures of numbers, for which zero is a value like any other. As an address it stands for all.
-    let (mut v4, mut v6): (libc::sockaddr_in, libc::sockaddr_in6) = unsafe { std::mem::zeroed() };
-    (v4.sin_family, v4.sin_port) = (libc::AF_INET as _, port.to_be());
-    (v6.sin6_family, v6.sin6_port) = (libc::AF_INET6 as _, port.to_be());
-    binds(libc::AF_INET, &v4) && binds(libc::AF_INET6, &v6)
+    ANY.iter().all(|address| binds(address, port, false)) || is_kept_back(port)
 }
 
-/// Whether a socket can have this address. Not through the standard library, which asks for addresses to be shared.
-fn binds<T>(family: i32, address: &T) -> bool {
+/// Whether only the system still holds a port. It does for half a minute after a server that had connections, but gives
+/// it to the next one that is ready to share, as servers are. That fails only if a program has the very same address, so
+/// each one of this computer has to be tried.
+fn is_kept_back(port: u16) -> bool {
+    addresses().is_ok_and(|own| ANY.iter().chain(&own).all(|address| binds(address, port, true)))
+}
+
+/// An address without a port. One of IPv6 can hold for a single network, which has a number.
+#[derive(Debug, Clone, Copy)]
+enum Address {
+    V4(libc::in_addr),
+    V6(libc::in6_addr, u32),
+}
+
+/// These stand for all addresses.
+const ANY: [Address; 2] =
+    [Address::V4(libc::in_addr { s_addr: 0 }), Address::V6(libc::in6_addr { s6_addr: [0; 16] }, 0)];
+
+/// The addresses of this computer.
+fn addresses() -> io::Result<Vec<Address>> {
+    let (mut first, mut found) = (std::ptr::null_mut(), Vec::new());
+    // SAFETY: the system makes a list, whose addresses are what their family says, and which is given back at the end.
+    unsafe {
+        if libc::getifaddrs(&mut first) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut next = first;
+        while let Some(entry) = next.as_ref() {
+            match entry.ifa_addr.as_ref().map(|address| i32::from(address.sa_family)) {
+                Some(libc::AF_INET) => {
+                    found.push(Address::V4(entry.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned().sin_addr));
+                }
+                Some(libc::AF_INET6) => {
+                    let address = entry.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned();
+                    found.push(Address::V6(address.sin6_addr, address.sin6_scope_id));
+                }
+                _ => {}
+            }
+            next = entry.ifa_next;
+        }
+        libc::freeifaddrs(first);
+    }
+    Ok(found)
+}
+
+/// Whether a socket can have this address and port, if it is ready to `share` them or not. The standard library always
+/// is, and would listen as well.
+fn binds(address: &Address, port: u16, share: bool) -> bool {
+    // SAFETY: structures of numbers, for which zero is a value like any other.
+    let (mut v4, mut v6): (libc::sockaddr_in, libc::sockaddr_in6) = unsafe { std::mem::zeroed() };
+    let (family, place, size) = match *address {
+        Address::V4(ip) => {
+            (v4.sin_family, v4.sin_port, v4.sin_addr) = (libc::AF_INET as _, port.to_be(), ip);
+            (libc::AF_INET, (&raw const v4).cast(), size_of_val(&v4))
+        }
+        Address::V6(ip, network) => {
+            (v6.sin6_family, v6.sin6_port, v6.sin6_addr) = (libc::AF_INET6 as _, port.to_be(), ip);
+            v6.sin6_scope_id = network;
+            (libc::AF_INET6, (&raw const v6).cast(), size_of_val(&v6))
+        }
+    };
     // SAFETY: plain system calls, with the size of what they are given. The socket is closed before this returns.
     unsafe {
         let socket = libc::socket(family, libc::SOCK_STREAM, 0);
         if socket < 0 {
             // Where there is no IPv6, nothing listens on it.
-            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EAFNOSUPPORT);
+            return io::Error::last_os_error().raw_os_error() == Some(libc::EAFNOSUPPORT);
         }
+        let on: i32 = 1;
+        let turn_on = |level, option| libc::setsockopt(socket, level, option, (&raw const on).cast(), 4);
         if family == libc::AF_INET6 {
-            let on: i32 = 1;
-            libc::setsockopt(socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, (&raw const on).cast(), 4);
+            turn_on(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY);
         }
-        let bound = libc::bind(socket, (&raw const *address).cast(), size_of::<T>() as u32) == 0;
+        if share {
+            turn_on(libc::SOL_SOCKET, libc::SO_REUSEADDR);
+        }
+        let bound = libc::bind(socket, place, size as u32) == 0;
         libc::close(socket);
         bound
     }
@@ -91,6 +151,8 @@ fn binds<T>(family: i32, address: &T) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpStream};
     use std::sync::{Mutex, PoisonError};
 
     use super::*;
@@ -108,6 +170,44 @@ mod tests {
         assert!(ports.iter().all(|port| !allowed.contains(port)), "{ports:?}");
         assert!(allowed.contains(&23456) && !allowed.contains(&22));
         assert!(allowed.len() > NEXT && allowed.len() < 1500, "{}", allowed.len());
+    }
+
+    /// A server that had a connection and has ended. Returns its port.
+    fn ended_server(host: &str) -> u16 {
+        let server = TcpListener::bind(format!("{host}:0")).unwrap();
+        let place = server.local_addr().unwrap();
+        let mut client = TcpStream::connect(place).unwrap();
+        // Whoever ends a connection first is the one for whom the system keeps the port.
+        drop(server.accept().unwrap());
+        client.read_to_end(&mut Vec::new()).unwrap();
+        place.port()
+    }
+
+    #[test]
+    fn the_port_of_a_server_that_has_just_ended_is_allowed() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        for host in ["127.0.0.1", "[::1]"] {
+            let port = ended_server(host);
+            assert!(!ANY.iter().all(|address| binds(address, port, false)), "the system still keeps it");
+            assert!(for_command(&format!("serve --port {port}"), &[]).contains(&port), "{host}");
+            let _next = TcpListener::bind(format!("{host}:{port}")).unwrap();
+            assert!(!for_command(&format!("curl localhost:{port}"), &[]).contains(&port), "another program has it now");
+        }
+    }
+
+    #[test]
+    fn a_server_is_found_at_each_address_of_this_computer() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = addresses().unwrap();
+        assert!(own.len() > 1, "{own:?}");
+        for address in own {
+            let place: SocketAddr = match address {
+                Address::V4(ip) => (Ipv4Addr::from(ip.s_addr.to_ne_bytes()), 0).into(),
+                Address::V6(ip, network) => SocketAddrV6::new(ip.s6_addr.into(), 0, 0, network).into(),
+            };
+            let server = TcpListener::bind(place).unwrap();
+            assert!(!is_free(server.local_addr().unwrap().port()), "{place}");
+        }
     }
 
     #[cfg(target_os = "macos")]
