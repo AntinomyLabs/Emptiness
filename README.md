@@ -92,6 +92,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/copy` | Copy the last answer |
 | `/btw QUESTION` | Talk on the side, also while the agent works. It opens a small window with an input of its own, and `/btw` alone brings the last talk back |
 | `/recap` | Say in a sentence or two where things stand; `/recap off` and `/recap on` choose whether that also comes by itself |
+| `/guess` | Switch the guess of your next message off, or on again |
 | `/mouse` | Take the mouse from the terminal: what you mark is copied, the wheel scrolls, and a click opens a thought or an output, chooses from a list or puts the cursor in the input; remembered for next time |
 | `/undo`, `/redo` | Take back the last turn, what was said and what changed in files, or bring it back |
 | `/jobs` | Show what commands left running, such as a server, and end it |
@@ -113,6 +114,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Ctrl+G | Write the message in your editor |
 | Ctrl+T | Show or hide what the model thinks (DeepSeek, and OpenAI in summary), since your last message |
 | Ctrl+O | Show long commands, outputs and changes whole, or shorten them |
+| Tab, → | Take the guess that stands in the empty input; Esc takes it away. While the window of `/btw` is open, Tab goes there and only → takes the guess |
 | Esc | Stop; twice to clear the input |
 | Ctrl+C | Stop; twice to quit |
 | `?` | Show all keys |
@@ -128,6 +130,8 @@ Every change to a file counts, whether a command named the file or not. A file t
 A long text that you paste is shown as `[Pasted 120 lines]` and sent whole.
 
 If you leave for more than four minutes after a turn, a line sums up what you wanted, how far that is and what comes next. The model is asked for it on the side, once after each turn and only while the conversation is still in the cache, so it costs little: for what was said before, a tenth of the usual price or less. Claude keeps a conversation for five minutes from the beginning of a request, so there is no such line after a reply that took about a minute or more. Nothing of it stays in the context. `/recap off` ends it.
+
+After a turn the model also guesses what you may want to say next, such as to fix what it found or to commit. The guess stands in the empty input in grey: Tab puts it there to be changed or sent, and nothing is sent by itself. It is asked for on the side as well, only while the conversation is in the cache, and costs about as much as a short answer. When the model has no good guess, the input stays as it is. `/guess off` ends it.
 
 When the agent finishes or has a question while you are in another window, the terminal notifies you. The title of the tab says how it stands: `●` while it works, `?` when it has a question, `○` when it is your turn.
 

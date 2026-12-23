@@ -51,7 +51,7 @@ const AWAY: Duration = Duration::from_secs(240);
 /// The request for it has to be there before the cache is gone.
 const ON_ITS_WAY: Duration = Duration::from_secs(5);
 /// The most rows a list takes.
-const MAX_LIST_ROWS: usize = 21;
+const MAX_LIST_ROWS: usize = 22;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -88,6 +88,20 @@ pub struct LookBack {
     wanted: bool,
     images: PathBuf,
     turn: usize,
+}
+
+/// What the person may want to say next, see [`crate::guess`].
+enum Guess {
+    Nothing,
+    /// Since then.
+    Asked(Instant),
+    There(String),
+}
+
+/// Where and when one was asked for.
+pub struct Guessing {
+    images: PathBuf,
+    pub at: Instant,
 }
 
 /// Something that was printed and can be opened or closed by itself.
@@ -155,6 +169,7 @@ pub struct App<W: Write> {
     turns: usize,
     /// Since when the last turn is over, until someone was told where things stand.
     rests: Option<Instant>,
+    guess: Guess,
     hint: Option<String>,
     /// When the hint goes away by itself, if it does.
     hint_ends: Option<Instant>,
@@ -198,6 +213,7 @@ impl<W: Write> App<W> {
             agent,
             turns: 0,
             rests: None,
+            guess: Guess::Nothing,
             hint: None,
             hint_ends: None,
             press_again: None,
@@ -212,7 +228,7 @@ impl<W: Write> App<W> {
         if before.images != self.agent.images {
             self.side.forget(); // another session
         }
-        self.dirty = true;
+        (self.guess, self.dirty) = (Guess::Nothing, true);
     }
 
     /// Messages from earlier starts, to go through with the arrow keys.
@@ -266,6 +282,7 @@ impl<W: Write> App<W> {
         self.begin_message();
         self.print_user_message(text);
         (self.work, self.rests) = (Some(Work::new(self.agent.meter.cost)), None);
+        self.guess = Guess::Nothing;
     }
 
     /// The person runs a command themself.
@@ -333,6 +350,40 @@ impl<W: Write> App<W> {
             (self.hint, self.dirty) = (Some("Looking back…".into()), true);
         }
         LookBack { wanted, images: self.agent.images.clone(), turn: self.turns }
+    }
+
+    /// Whether to ask now what the person may want to say next: not while they say it, and only as long as the context is in
+    /// the cache.
+    pub fn guess_begins(&mut self) -> Option<Guessing> {
+        let is_cached = self.agent.cached_until.is_none_or(|end| SystemTime::now() + ON_ITS_WAY < end);
+        let at = (is_cached && self.input.is_empty()).then(Instant::now)?;
+        self.guess = Guess::Asked(at);
+        Some(Guessing { images: self.agent.images.clone(), at })
+    }
+
+    /// The model has answered, if only that it has no good guess. It costs the same when nobody waits for it any more, as
+    /// after the next message.
+    pub fn guess_ends(&mut self, guess: Option<String>, cost: f64, asked: &Guessing) {
+        if asked.images != self.agent.images {
+            return; // of another session
+        }
+        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + cost, true);
+        if matches!(self.guess, Guess::Asked(at) if at == asked.at) {
+            self.guess = guess.map_or(Guess::Nothing, Guess::There);
+        }
+    }
+
+    /// Nobody wants the one that is there, or on its way.
+    pub fn forget_guess(&mut self) {
+        self.guess = Guess::Nothing;
+    }
+
+    /// The guess, as long as it is in the place of the message.
+    fn guessed(&self) -> Option<&str> {
+        match &self.guess {
+            Guess::There(text) if self.input.is_empty() && self.work.is_none() => Some(text),
+            _ => None,
+        }
     }
 
     /// Messages that were waiting when the person stopped the turn go back where they were written.

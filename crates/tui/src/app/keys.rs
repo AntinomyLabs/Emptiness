@@ -17,7 +17,7 @@ use crate::images;
 use crate::input::Input;
 use crate::menu::Item;
 
-pub const KEYS: [(&str, &str); 17] = [
+pub const KEYS: [(&str, &str); 18] = [
     ("enter", "send; while it works, send when the command is done"),
     ("shift+enter", "new line (alt+enter and ctrl+j too)"),
     ("/", "commands"),
@@ -30,7 +30,8 @@ pub const KEYS: [(&str, &str); 17] = [
     ("ctrl+g", "write in your editor"),
     ("ctrl+t", "show or hide what the model thinks"),
     ("ctrl+o", "show or shorten long commands, outputs and changes"),
-    ("tab", "go to the talk on the side, and back"),
+    ("tab, right", "take the guess in the empty input; esc takes it away"),
+    ("tab", "go to the talk on the side if there is one, and back"),
     ("esc", "stop; twice to clear the input"),
     ("ctrl+l", "clear the window"),
     ("ctrl+z", "suspend; fg comes back"),
@@ -106,6 +107,12 @@ impl<W: Write> App<W> {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Tab goes to the talk on the side while there is one.
+        let takes = key.code == KeyCode::Right || key.code == KeyCode::Tab && !self.side.open;
+        if takes && let Some(guess) = self.guessed().map(str::to_string) {
+            self.input.set(&guess);
+            return None;
+        }
         let input = &mut self.input;
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -133,6 +140,8 @@ impl<W: Write> App<W> {
                     self.hint = Some("Press esc again to clear the input".into());
                 } else if self.side.open {
                     self.close_side();
+                } else {
+                    self.forget_guess();
                 }
             }
             KeyCode::Tab if self.side.open => self.side.focused = true,

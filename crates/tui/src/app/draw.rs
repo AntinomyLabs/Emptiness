@@ -174,11 +174,15 @@ impl<W: Write> App<W> {
                 (vec![line], (0, column))
             }
             _ => {
-                let placeholder = match self.work {
-                    Some(_) => "Add a message while it works",
-                    None => "Describe a task   / commands   @ files   ! run   ? keys",
+                // Tab goes to the talk on the side while there is one.
+                let take_it = if self.side.open { "   (→)" } else { "   (TAB)" };
+                let room = self.width.saturating_sub(INDENT + take_it.chars().count());
+                let placeholder = match (&self.work, self.guessed()) {
+                    (Some(_), _) => "Add a message while it works".into(),
+                    (None, Some(guess)) => Line::of(guess, Ink::Dim).cut(room).text() + take_it,
+                    (None, None) => "Describe a task   / commands   @ files   ! run   ? keys".into(),
                 };
-                let (mut input, at) = self.input.view(self.width, ROWS, placeholder);
+                let (mut input, at) = self.input.view(self.width, ROWS, &placeholder);
                 if self.side.focused {
                     color_prompt(&mut input, Ink::Dim);
                 }

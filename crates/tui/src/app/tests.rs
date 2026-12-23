@@ -492,7 +492,7 @@ fn an_idle_screen_is_not_drawn() {
 
 #[test]
 fn the_first_screen_moves_until_something_is_said() {
-    let mut r = rig("opening", 37, 58);
+    let mut r = rig("opening", 38, 58);
     let note = "Edits files in this folder.".to_string();
     r.app.animated = true;
     r.app.show_opening("~/project", std::slice::from_ref(&note));
@@ -507,7 +507,7 @@ fn the_first_screen_moves_until_something_is_said() {
 
     r.write("/");
     let shown = r.shown();
-    assert!(shown.len() <= 37 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
+    assert!(shown.len() <= 38 && COMMANDS.iter().all(|c| shown.iter().any(|l| l.ends_with(c.1))), "{shown:#?}");
     assert!(shown.iter().any(|l| l.contains(&note)));
 
     r.app.animated = false;
@@ -1473,4 +1473,79 @@ fn it_is_said_how_fast_the_model_writes() {
     let shown = r.shown();
     assert_eq!(speed(&shown), Some(now), "{shown:#?}");
     assert!(shown.iter().any(|l| l.starts_with("  0S   ") && l.ends_with(" TOK/S   $0.00")), "{shown:#?}");
+}
+
+#[test]
+fn a_guess_stands_in_the_empty_input_until_it_is_taken() {
+    let mut r = rig("guess", 30, 60);
+    let input = |r: &mut Rig| r.shown().into_iter().rfind(|l| l.starts_with('›')).unwrap();
+    let (empty, taken) = ("› Describe a task   / commands   @ files   ! run   ? keys", "› 提交吧");
+    let guess = |r: &mut Rig, text: &str| {
+        r.app.begin_turn("go");
+        r.app.end_turn(End::Done);
+        let asked = r.app.guess_begins().unwrap();
+        r.app.guess_ends(Some(text.into()), 0.5, &asked);
+    };
+    assert!(r.app.guess_begins().is_none(), "nothing is in the cache");
+    r.app.agent.cached_until = None;
+    let cost = r.app.agent.meter.cost;
+    guess(&mut r, "提交吧");
+    assert_eq!((input(&mut r).as_str(), r.app.agent.meter.cost), ("› 提交吧   (TAB)", cost + 0.5));
+    // Nothing is sent, and what one writes takes its place.
+    assert!(r.press(KeyCode::Enter).is_none());
+    r.write("no");
+    assert_eq!(input(&mut r), "› no");
+    r.app.input.clear();
+    assert!(r.press(KeyCode::Tab).is_none());
+    assert_eq!((input(&mut r).as_str(), r.app.draft().as_str()), (taken, "提交吧"));
+    assert!(matches!(r.press(KeyCode::Enter), Some(Action::Send(text)) if text == "提交吧"));
+
+    guess(&mut r, "again");
+    r.press(KeyCode::Esc);
+    assert_eq!(input(&mut r), empty);
+    guess(&mut r, &"long ".repeat(30));
+    let long = input(&mut r);
+    assert!(long.ends_with("…   (TAB)") && long.chars().count() <= 60, "{long}");
+    r.app.begin_turn("something else");
+    assert_eq!(input(&mut r), "› Add a message while it works");
+    r.press(KeyCode::Right);
+    assert!(r.app.input.is_empty(), "it is not there any more");
+    r.app.end_turn(End::Done);
+
+    // One that comes too late is paid for all the same, also when the next one is on its way.
+    let (cost, late) = (r.app.agent.meter.cost, r.app.guess_begins().unwrap());
+    r.app.begin_turn("more");
+    r.app.end_turn(End::Done);
+    let asked = r.app.guess_begins().unwrap();
+    r.app.guess_ends(Some("late".into()), 0.5, &late);
+    assert_eq!((input(&mut r).as_str(), r.app.agent.meter.cost), (empty, cost + 0.5));
+    r.app.guess_ends(Some("in time".into()), 0.5, &asked);
+    assert_eq!(input(&mut r), "› in time   (TAB)");
+    r.app.forget_guess();
+    assert_eq!(input(&mut r), empty);
+    r.write("x");
+    assert!(r.app.guess_begins().is_none(), "they are writing already");
+}
+
+/// Tab goes on there, as it says itself.
+#[test]
+fn a_guess_leaves_the_keys_to_the_talk_on_the_side() {
+    let mut r = rig("guess-side", 40, 120);
+    r.app.agent.cached_until = None;
+    r.app.ask_beside("why?");
+    r.app.end_beside(Answer { question: "why?".into(), text: Ok("So.".into()), remedy: None, cost: 0.0 });
+    r.press(KeyCode::Tab);
+    let asked = r.app.guess_begins().unwrap();
+    r.app.guess_ends(Some("commit it".into()), 0.0, &asked);
+    assert!(r.shown().iter().any(|l| l.contains("commit it   (→)")), "{:#?}", r.shown());
+    r.press(KeyCode::Tab);
+    assert!(r.app.side.focused && r.app.input.is_empty());
+    r.press(KeyCode::Tab);
+    r.press(KeyCode::Right);
+    assert_eq!(r.app.draft(), "commit it");
+    r.app.input.clear();
+    r.press(KeyCode::Esc);
+    assert!(!r.app.side.open && r.app.guessed().is_some(), "one press closes it");
+    r.press(KeyCode::Esc);
+    assert!(r.app.guessed().is_none());
 }

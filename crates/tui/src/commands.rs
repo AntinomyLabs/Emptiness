@@ -21,9 +21,9 @@ use crate::menu::Item;
 use crate::options::{ask_for_models, pick_effort, pick_mode, pick_model};
 use crate::screen::Screen;
 use crate::ui::Ui;
-use crate::{clipboard, editor, files, recap, settings};
+use crate::{clipboard, editor, files, guess, recap, settings};
 
-pub const COMMANDS: [(&str, &str); 21] = [
+pub const COMMANDS: [(&str, &str); 22] = [
     ("/new", "start a new session"),
     ("/resume", "go back to an earlier session"),
     ("/model", "choose the model"),
@@ -34,6 +34,7 @@ pub const COMMANDS: [(&str, &str); 21] = [
     ("/copy", "copy the last answer"),
     ("/btw", "talk on the side, even while it works"),
     ("/recap", "say where things stand; off keeps it quiet"),
+    ("/guess", "guess your next message; off ends it"),
     ("/mouse", "copy what you mark; again to end it"),
     ("/undo", "take back the last turn, files too"),
     ("/redo", "bring it back"),
@@ -71,6 +72,7 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
         "/copy" => copy_answer(ui, host),
         "/btw" => ui.ask_beside(host.agent.on_the_side(), rest),
         "/recap" => look_back(ui, host, rest),
+        "/guess" => switch_guess(ui, rest),
         "/mouse" => switch_mouse(ui, host)?,
         "/undo" | "/redo" => take_back(ui, host, name == "/redo"),
         "/jobs" => end_job(ui, host, rest).await,
@@ -156,6 +158,24 @@ fn look_back(ui: &mut Ui, host: &Host, rest: &str) {
         "" => recap::ask(ui, host.agent.on_the_side(), true),
         _ => ui.app.notice("recap", "/recap, or /recap on or off"),
     }
+}
+
+/// Whether the model guesses after a turn what the person says next.
+fn switch_guess(ui: &mut Ui, rest: &str) {
+    let on = if rest.is_empty() { !guess::is_on() } else { rest == "on" };
+    if !matches!(rest, "" | "on" | "off") {
+        return ui.app.notice("guess", "/guess on or off");
+    }
+    guess::turn(on);
+    if !on {
+        ui.app.forget_guess();
+    }
+    let text = if on {
+        "After a turn the model is asked what you may want to say next. Tab puts that into the input."
+    } else {
+        "The input stays empty after a turn."
+    };
+    ui.app.notice("guess", text);
 }
 
 fn show_help(ui: &mut Ui) {

@@ -9,7 +9,7 @@ use crate::app::Action;
 use crate::host::Host;
 use crate::options::Options;
 use crate::ui::{Raw, Ui};
-use crate::{commands, editor, ended};
+use crate::{commands, editor, ended, guess};
 
 pub async fn interactive(mut host: Host, options: Options) -> Result<(), String> {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
@@ -56,8 +56,11 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
             Action::Quit if commands::leave_jobs(&mut ui, host).await? => break,
             Action::Quit => {}
             Action::Send(text) => {
-                run_turn(&mut ui, host, &text).await?;
+                let done = run_turn(&mut ui, host, &text).await?;
                 message = waiting(host);
+                if done && message.is_none() && guess::is_on() {
+                    guess::ask(&mut ui, host.agent.on_the_side());
+                }
             }
             Action::Run(command) => {
                 run_command(&mut ui, host, &command).await?;
@@ -105,7 +108,8 @@ async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<
     Ok(())
 }
 
-async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<()> {
+/// Says whether the model has come to an end by itself.
+async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<bool> {
     ui.app.begin_turn(text);
     ui.aside = Some(host.agent.on_the_side());
     let cancel = host.agent.cancel.clone();
@@ -118,6 +122,7 @@ async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<()> {
     if matches!(end, End::Done | End::Interrupted) {
         ui.app.rest();
     }
+    let done = end == End::Done;
     ui.app.end_turn(end);
-    Ok(())
+    Ok(done)
 }

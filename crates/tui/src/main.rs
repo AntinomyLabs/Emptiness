@@ -6,6 +6,7 @@ mod editor;
 mod files;
 mod format;
 mod graphics;
+mod guess;
 mod headless;
 mod highlight;
 mod host;
