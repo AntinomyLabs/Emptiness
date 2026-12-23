@@ -8,7 +8,7 @@ use emptiness_core::picture;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::line::{Click, Ink, Line};
+use crate::line::{Click, Ink, Line, TAB};
 
 const PROMPT: &str = "› ";
 /// The columns the prompt takes. The other rows of the text begin there too.
@@ -109,7 +109,8 @@ impl Input {
     fn columns(&self, text: &str) -> usize {
         let folded = text.chars().filter_map(|c| self.fold_of(c)).map(|f| f.0.width());
         let marks: usize = text.chars().filter(|c| self.fold_of(*c).is_some()).map(|c| c.to_string().width()).sum();
-        folded.sum::<usize>() + text.width() - marks
+        let tabs = text.matches('\t').count() * (TAB.len() - 1);
+        folded.sum::<usize>() + text.width() + tabs - marks
     }
 
     pub fn is_empty(&self) -> bool {
@@ -121,8 +122,7 @@ impl Input {
         (self.text, self.cursor) = (String::new(), 0);
         self.folds.clear();
         for (text, picture) in picture::split(text) {
-            self.text.push_str(text);
-            self.cursor = self.text.len();
+            self.insert(text);
             picture.iter().for_each(|path| self.insert_picture(path));
         }
     }
@@ -196,13 +196,7 @@ impl Input {
     }
 
     pub fn insert(&mut self, text: &str) {
-        let clean: String = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "    ")
-            .chars()
-            .filter(|c| stays(*c))
-            .collect();
+        let clean: String = text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| stays(*c)).collect();
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
     }
@@ -398,7 +392,7 @@ impl Input {
 
 /// Whether a character may be in the text. The others do not show.
 fn stays(c: char) -> bool {
-    c == '\n' || !(c.is_control() || c as u32 >= FOLD)
+    matches!(c, '\n' | '\t') || !(c.is_control() || c as u32 >= FOLD)
 }
 
 #[cfg(test)]
@@ -427,6 +421,18 @@ mod tests {
         assert_eq!(i.text(), "色即空");
         i.home();
         assert_eq!(shown(&mut i, 10).1, (0, 2));
+    }
+
+    #[test]
+    fn tabs_are_kept_and_take_their_columns() {
+        let code = "all:\n\tcc a.c";
+        let mut i = input(code, 40);
+        assert_eq!((i.whole().as_str(), shown(&mut i, 40).1), (code, (1, 12)));
+        i.point(1, 5);
+        assert_eq!(shown(&mut i, 40).1, (1, 2), "a click on a tab goes before it");
+        i.set("\t\tone two three");
+        let (lines, at) = shown(&mut i, 20);
+        assert_eq!((lines[0].as_str(), lines.len(), at), ("›         one two t", 2, (1, 6)));
     }
 
     #[test]

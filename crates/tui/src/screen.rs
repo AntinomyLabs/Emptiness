@@ -85,6 +85,8 @@ impl<W: Write> Screen<W> {
             cursor = pane.cursor.map_or(cursor, |at| (live.len() + at.0, at.1));
             live.extend(pane.rows);
         }
+        // The terminal would break a line that is too long, and every row below it would be somewhere else.
+        live = live.into_iter().map(|line| line.cut(self.width)).collect();
         self.buf.clear();
         self.buf.extend(b"\x1b[?2026h\x1b[?25l\r");
         let replace = std::mem::take(&mut self.replace);
@@ -479,6 +481,15 @@ mod tests {
         r.draw(&[], &["uno"], (0, 3));
         assert_eq!(r.shown(), ["kept", "uno"]);
         assert_eq!(r.term.screen().cursor_position(), (1, 3));
+    }
+
+    #[test]
+    fn a_live_line_that_is_too_long_leaves_nothing_behind() {
+        let mut r = Rig::new(6, 10);
+        for second in ["1", "2", "3"] {
+            r.draw(&[], &[second, "0123456789abc", "in"], (2, 0));
+        }
+        assert_eq!(r.shown(), ["3", "012345678…", "in"]);
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! A small version of an image for the terminal: as a PNG for those that show images, and in points for all others. A
 //! point is half of a character.
 
+use std::io::Cursor;
 use std::path::Path;
 use std::rc::Rc;
 
 use emptiness_core::picture::{decode, read};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
 
 use crate::line::{Ink, Line, Picture, Style};
 
@@ -15,6 +16,8 @@ pub const MARGIN: usize = 2;
 /// The most room it takes.
 const COLUMNS: usize = 64;
 const ROWS: usize = 16;
+/// An image with more pixels takes longer than half a second to make small, and nothing else happens meanwhile.
+const MOST_PIXELS: u64 = 25_000_000;
 /// The pixels of a character where the terminal does not tell.
 const CHARACTER: (u32, u32) = (16, 32);
 
@@ -49,9 +52,15 @@ pub struct Place {
 }
 
 impl Thumbnail {
-    /// `None` when there is no image in that file.
+    /// `None` when there is no image in that file, or one that is too large.
     pub fn of(file: &Path, place: &Place) -> Option<Self> {
-        let image = decode(&read(file).ok()?)?;
+        let bytes = read(file).ok()?;
+        let (width, height) =
+            ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+        if u64::from(width) * u64::from(height) > MOST_PIXELS {
+            return None;
+        }
+        let image = decode(&bytes)?;
         let (width, height) = place.character.filter(|c| c.0 > 0 && c.1 > 0).unwrap_or(CHARACTER);
         let room = (place.columns.saturating_sub(2 * MARGIN).min(COLUMNS), (place.rows / 2).min(ROWS));
         let most = (room.0.max(1) as u32 * width, room.1.max(1) as u32 * height);
@@ -63,7 +72,7 @@ impl Thumbnail {
         let mut png = Vec::new();
         if place.sharp {
             let sharp = opaque(&image.resize_exact(columns * width, rows * height, FilterType::Triangle), place.ground);
-            sharp.write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png).ok()?;
+            sharp.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
         }
         let points = (0..rows).map(|row| row_of(&points, row)).collect();
         Some(Self { columns: columns as usize, rows: rows as usize, png, points })
@@ -120,5 +129,11 @@ mod tests {
         assert_eq!((narrow.columns, narrow.rows, narrow.png.len()), (8, 4, 0));
         std::fs::write(&file, "text").unwrap();
         assert!(Thumbnail::of(&file, &place(80, 40, true)).is_none());
+        // A few bytes that say they are 12,000 pixels wide and high.
+        let mut huge = b"GIF89a\xe0\x2e\xe0\x2e\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0".to_vec();
+        huge.extend(b"\x02\x02\x44\x01\0;");
+        std::fs::write(&file, huge).unwrap();
+        assert!(Thumbnail::of(&file, &place(80, 40, true)).is_none());
+        std::fs::remove_file(file).unwrap();
     }
 }

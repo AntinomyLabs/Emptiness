@@ -333,6 +333,21 @@ fn a_long_menu_scrolls_on_a_small_screen() {
 }
 
 #[test]
+fn a_long_message_leaves_room_in_a_low_terminal() {
+    let mut r = rig("low", 10, 60);
+    for i in 0..9 {
+        r.write(&format!("line {i}\n"));
+        r.draw();
+    }
+    r.enter("end");
+    let shown = r.shown();
+    assert!(shown[1].starts_with("───") && shown[2] == "  line 4" && shown[7] == "  end", "{shown:#?}");
+    assert!(shown[8].contains("WORKSPACE"), "{shown:#?}");
+    r.term.screen_mut().set_scrollback(1000);
+    assert_eq!(r.term.screen().scrollback(), 0, "no row was left behind");
+}
+
+#[test]
 fn going_through_the_history_does_not_stop_at_a_command() {
     let mut r = rig("past", 20, 60);
     for text in ["first", "/new is not enough", "/tmp"] {

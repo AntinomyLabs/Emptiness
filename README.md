@@ -198,7 +198,7 @@ There is no tool for it: the model writes files with `bash`. For changes to a pa
 
 ## Images
 
-Images are shown where they come up: those you add, those the model looks at, and those it has for you, such as a chart it drew. kitty, Ghostty, WezTerm, iTerm2 and the terminal of VS Code show them as they are. Others show them in coarse coloured points, and so does tmux.
+Images are shown where they come up: those you add, those the model looks at, and those it has for you, such as a chart it drew. kitty, Ghostty, WezTerm, iTerm2 and the terminal of VS Code show them as they are. Others show them in coarse coloured points, and so does tmux. One with more than 25 million pixels is only named.
 
 There is no tool for images either. To look at one, the model runs a small program, `look`, and the image comes to it with the output of the command. To show you one, it names the file in its answer, in Markdown.
 

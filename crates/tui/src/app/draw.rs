@@ -194,8 +194,8 @@ impl<W: Write> App<W> {
                     (None, Some(guess)) => Line::of(guess, Ink::Dim).cut(room).text() + take_it,
                     (None, None) => "Describe a task   / commands   @ files   ! run   ? keys".into(),
                 };
-                // A question needs the room.
-                let most = if self.question.is_some() { 1 } else { ROWS };
+                // A question needs the room, and in a low terminal the line above it and the one below stay in sight.
+                let most = if self.question.is_some() { 1 } else { ROWS.min(self.height.saturating_sub(4)).max(1) };
                 let (mut input, at) = self.input.view(self.width, most, &placeholder);
                 if self.side.focused {
                     color_prompt(&mut input, Ink::Dim);
