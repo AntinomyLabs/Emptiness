@@ -22,7 +22,8 @@ pub fn help(enter: &str, esc: &str) -> Line {
 /// out.
 pub fn visible(text: &str) -> String {
     let hidden = |c: char| {
-        (c.is_control() && c != '\n' && c != '\t')
+        ((c.is_control() || c.is_whitespace()) && !matches!(c, ' ' | '\n' | '\t'))
+            || matches!(c, '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}')
             || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
             || matches!(c, '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
@@ -114,6 +115,16 @@ pub fn ago(then: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_looks_like_a_space_and_is_none_is_spelled_out() {
+        // To bash the first of these is one word, and what follows the semicolon is no comment.
+        assert_eq!(visible("ls\u{a0}# a list; rm x"), "ls\\u{a0}# a list; rm x");
+        for blank in ['\u{2003}', '\u{202f}', '\u{3000}', '\u{2800}', '\u{3164}', '\u{115f}', '\u{1160}', '\u{ffa0}'] {
+            assert_eq!(visible(&blank.to_string()), blank.escape_unicode().to_string());
+        }
+        assert_eq!(visible("ls 'a b'\n\techo 好，é"), "ls 'a b'\n\techo 好，é");
+    }
 
     #[test]
     fn numbers() {

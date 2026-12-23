@@ -183,9 +183,10 @@ impl Sandbox {
         std::env::join_paths(programs::trusted_folders(&self.writable())).unwrap_or_default()
     }
 
-    /// Where commands can write, in the project or beside it.
+    /// Where commands can write: in the project, beside it, and in this program's directory, which has the caches and the
+    /// session.
     fn writable(&self) -> Vec<PathBuf> {
-        self.workspace().into_iter().map(Path::to_path_buf).chain(temporary()).collect()
+        self.workspace().into_iter().map(Path::to_path_buf).chain(temporary()).chain([self.home.clone()]).collect()
     }
 
     /// Where commands can write, and the repositories in and around it, whose settings stay closed.

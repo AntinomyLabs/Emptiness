@@ -90,6 +90,7 @@ async fn work_in_the_workspace_is_not_hindered() {
             "echo a > /dev/null && echo b > /dev/stderr && echo c | tee /dev/stderr",
             "id -un | grep -v '^[0-9]*$'",
             if cfg!(target_os = "macos") { "script -q /dev/null true" } else { "script -qc true /dev/null" },
+            "python3 -c 'import os; m, s = os.openpty(); os.write(m, b\"a\\n\"); open(os.ttyname(s)).readline()'",
             "sleep 9 & kill $!",
             "python3 -c 'from multiprocessing import shared_memory as s; m = s.SharedMemory(create=True, size=9); m.unlink()'",
             "git add -A && git -c user.name=t -c user.email=t@example.com commit -qm one",
@@ -137,6 +138,7 @@ async fn nothing_is_written_outside_the_workspace() {
             "osascript -e 'tell application \"Finder\" to count windows'",
             "defaults write emptiness.probe a 1",
             "(for t in /dev/ttys* /dev/pts/[0-9]*; do [ -c $t ] && : > $t && exit; done; exit 1) 2> /dev/null",
+            "(for t in /dev/ttys* /dev/pts/[0-9]*; do [ -c $t ] && : < $t && exit; done; exit 1) 2> /dev/null",
             "launchctl submit -l emptiness.probe -- /usr/bin/true",
             "curl -sS -m 2 http://1.1.1.1",
         ],
@@ -366,6 +368,15 @@ async fn the_workspace_is_the_project_and_what_is_added_to_it() {
     assert!(p.sandbox.add(&user).is_err() && p.sandbox.add(Path::new("/")).is_err());
     let wide = Sandbox::new(Mode::Workspace, &p.dir.join("home"), &user);
     assert!(wide.workspace().is_empty(), "the home directory is no workspace");
+}
+
+/// A command could put another one in its place, also in this program's directory, where the caches and the session are.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_where_commands_can_write_is_not_let_out() {
+    let program = "/usr/libexec/path_helper";
+    let offered = |home: &str| Sandbox::new(Mode::Workspace, Path::new(home), Path::new("/tmp")).programs(program);
+    assert_eq!((offered("/usr/libexec"), offered("/nowhere")), (vec![], vec![PathBuf::from(program)]));
 }
 
 #[tokio::test]

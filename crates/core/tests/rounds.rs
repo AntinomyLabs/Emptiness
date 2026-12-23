@@ -1294,6 +1294,21 @@ async fn a_command_leaves_the_sandbox_only_when_the_person_agrees() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn in_read_only_mode_no_command_is_allowed_for_good() {
+    let out = |id| wants(id, "full", "echo out");
+    let (mut r, seen) = asked("ask-read-only", vec![out("t1"), out("t2"), say("ok"), out("t3")], "a").await;
+    assert_eq!(seen.len(), 1);
+    r.agent.sandbox.mode = Mode::ReadOnly;
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    r.agent.person = Person::at(tx);
+    let keys = tokio::spawn(async move { questions.recv().await.map(|q| q.choices.iter().map(|c| c.0).collect()) });
+    r.agent.turn("again").await.unwrap();
+    r.agent.person = Person::default();
+    assert_eq!(keys.await.unwrap(), Some(vec!['y', 'n']), "it is asked about, and once is all there is");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn a_program_that_was_let_out_takes_nothing_else_with_it() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("let-out-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("an app")).unwrap();

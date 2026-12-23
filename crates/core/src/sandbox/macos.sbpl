@@ -23,9 +23,10 @@
 (allow ipc-posix-shm* (ipc-posix-name-regex #"^/psm_"))
 
 ; New terminals for `script` or Python's pty. The extension marks those the command opened: someone else's terminal, where
-; text could be typed for them, stays closed.
+; text could be typed for them, or taken from what they type, stays closed.
 (allow pseudo-tty)
-(allow file-write* file-ioctl (literal "/dev/ptmx") (extension "com.apple.sandbox.pty"))
+(deny file-read-data (regex #"^/dev/ttys"))
+(allow file-read-data file-write* file-ioctl (literal "/dev/ptmx") (extension "com.apple.sandbox.pty"))
 
 ; Names of users and groups, for `id`, `ls -l` and Node's os.userInfo(). No other service: launchd or the Finder would
 ; start programs outside the sandbox.

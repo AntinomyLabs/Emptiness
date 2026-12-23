@@ -159,7 +159,7 @@ The workspace is the git repository you start in, or the current directory if th
 
 | In `workspace` mode | |
 |---|---|
-| Read files | Allowed, except stored sign-ins and Emptiness's own records |
+| Read files | Allowed, except Emptiness's sign-ins, the macOS Keychain and the journals of sessions |
 | Write in the workspace and temporary folders | Allowed |
 | Write anywhere else | Asks first |
 | Search the web and read pages with `search` | Asks once in a session |
@@ -167,11 +167,11 @@ The workspace is the git repository you start in, or the current directory if th
 | Use the network | Asks first |
 | Change git config or hooks | Asks first |
 
-When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. For more work in another repository, the agent asks you to open it first, with `/workspace add DIR`. With `-p` there is nobody to ask, so those commands are not run.
+When a command needs more, you see the full command and the reason, and can allow it once, allow it for the session, or refuse. In `read-only` mode a command that leaves the sandbox is asked about every time. If it needs to leave the sandbox for a program such as a browser, you can let out only that program for the session: the rest of the command stays inside. For more work in another repository, the agent asks you to open it first, with `/workspace add DIR`. With `-p` there is nobody to ask, so those commands are not run.
 
-A command can leave something running, such as a development server: later commands can use it, and the agent can end it when it is no longer needed. The status line counts these jobs, `/jobs` lists and ends them, and when you quit you are asked whether they should go on.
+A command can leave something running, such as a development server: later commands can use it, and the agent can end it when it is no longer needed. The status line counts these jobs, `/jobs` lists and ends them, and when you quit you are asked whether they should go on. A program that makes itself a daemon is not among them: it goes on until someone ends it.
 
-A command that takes longer than two minutes does not hold anything up: it goes on, and the agent sees what it has printed so far and decides whether to wait, to do something else or to end it. If you send a message while a command runs, the agent reads it after a few seconds and the command goes on. The agent can also end its turn in the meantime. It continues by itself when the command is over.
+A command that takes longer than two minutes does not hold anything up: it goes on, and the agent sees what it has printed so far and decides whether to wait, to do something else or to end it. If you send a message while a command runs, the agent reads it after a few seconds and the command goes on. The agent can also end its turn in the meantime. It continues by itself when the command is over. A command that has printed more than a gigabyte is ended.
 
 In `yolo` mode there is no sandbox and nothing is asked. Use it only where nothing can be lost, such as in a virtual machine. It ends when you type `/yolo` again or leave the program.
 
@@ -181,7 +181,7 @@ Limits are enforced by the system for the command and everything it starts: Seat
 
 Good to know:
 
-- Commands can read files outside the workspace. Once the network is open, they can also send what they read. What the model searches for, and the addresses it opens, leave your computer too once you have allowed that.
+- Commands can read files outside the workspace, also what earlier sessions left in `~/.emptiness`, such as your messages. Once the network is open, they can also send what they read. What the model searches for, and the addresses it opens, leave your computer too once you have allowed that.
 - No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `OPENAI_`, `AI_GATEWAY_`, `PARALLEL_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.

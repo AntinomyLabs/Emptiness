@@ -15,7 +15,7 @@ use crate::journal::{Finished, Record};
 use crate::picture;
 use crate::programs;
 use crate::provider::Call;
-use crate::sandbox::{Access, Search};
+use crate::sandbox::{Access, Mode, Search};
 use crate::search;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
@@ -290,7 +290,7 @@ impl Agent {
         let programs = if access == Access::Full { self.sandbox.programs(&input.command) } else { Vec::new() };
         let held = programs.iter().find(|p| !self.sandbox.outside.contains(p)).cloned();
         if access == Access::Full {
-            if self.allowed.contains(&input.command) {
+            if self.sandbox.mode != Mode::ReadOnly && self.allowed.contains(&input.command) {
                 return Ok(Some(access));
             }
             // All it names is out already. Only when that was not enough the person is asked, the next time.
@@ -309,6 +309,9 @@ impl Agent {
         let name = held.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
         let program = format!("let only {name} out, whenever it runs in this session");
         let mut choices = vec![('y', "allow once"), ('a', session), ('n', "no")];
+        if access == Access::Full && self.sandbox.mode == Mode::ReadOnly {
+            choices.remove(1); // it would not hold
+        }
         if held.is_some() {
             choices.insert(1, ('p', &program));
         }
