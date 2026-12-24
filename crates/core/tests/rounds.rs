@@ -2063,6 +2063,38 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
     );
 }
 
+/// They are told to stop it by its number, and many leave the command empty then.
+#[tokio::test]
+async fn a_call_can_be_there_only_to_stop_something() {
+    let script = |n, body: &Value| {
+        let text = body["messages"].to_string();
+        let number = |rest: &str| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+        let going: Vec<i32> = text.split("goes on as ").skip(1).map(number).collect();
+        let mut call = bash("t9", "", "");
+        now(match n {
+            0 => vec![bash("t1", "", "sleep 300")],
+            1 => {
+                call["input"]["stop"] = going.into();
+                vec![call]
+            }
+            2 => vec![bash("t2", "", "sleep 301")],
+            3 => vec![bash("t3", "", "until [ -e go ]; do sleep 0.05; done; sleep 0.3; echo built")],
+            4 => {
+                (call["input"]["wait"], call["input"]["stop"]) = (going[2].into(), vec![going[1]].into());
+                vec![bash("t4", "", "touch go"), call]
+            }
+            _ => vec![say("Done.")],
+        })
+    };
+    let mut r = rig("only-stop", Box::new(script));
+    r.agent.settings.patience = Duration::from_millis(800);
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let (one, both) = (&results(&r.sent(2))[0], &results(&r.sent(5))[1]);
+    assert!(one.starts_with("[stopped ") && one.contains("[exit 0, "), "{one}");
+    assert!(both.starts_with("built\n[exit 0, ") && both.contains("\n[stopped "), "first it waits: {both}");
+    assert!(r.agent.jobs().is_empty());
+}
+
 /// Many models set a time limit out of habit, and a command that is only slow must not be lost for it.
 #[tokio::test]
 async fn a_time_limit_ends_the_waiting_and_not_the_command() {

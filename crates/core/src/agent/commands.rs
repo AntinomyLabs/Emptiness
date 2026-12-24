@@ -101,7 +101,7 @@ impl Agent {
     async fn run_call(&mut self, input: &bash::Input, number: usize) -> Outcome {
         let Some(id) = input.wait else { return self.run_command(input, number).await };
         let waited = match self.wait_for(id, input).await {
-            Outcome::Ran(text, _) if !input.command.trim().is_empty() => text + "\n",
+            Outcome::Ran(text, _) if !(input.has_no_command() && input.stop.is_empty()) => text + "\n",
             outcome => return outcome,
         };
         let mut outcome = self.run_command(input, number).await;

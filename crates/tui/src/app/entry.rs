@@ -217,8 +217,12 @@ pub(super) fn command_head(command: &str, description: &str, mark: Line, right: 
         let room = width.saturating_sub(right.width() + 2);
         return vec![code(mark, Ink::Mute, room).and_right(right, width)];
     }
-    let purpose = mark.with(description.trim(), PURPOSE).and_right(right, width);
-    vec![purpose, code(Line::of("  ", Ink::Full), Ink::Dim, width)]
+    let mut lines = vec![mark.with(description.trim(), PURPOSE).and_right(right, width)];
+    // A call can be there only to end what an earlier one left running.
+    if !first.is_empty() {
+        lines.push(code(Line::of("  ", Ink::Full), Ink::Dim, width));
+    }
+    lines
 }
 
 /// Between what is said, which is brighter, and the rest.

@@ -725,6 +725,22 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     assert!(answer.try_recv().is_err() && r.app.agent.cancel.is_cancelled() && r.app.question.is_none());
 }
 
+#[test]
+fn a_call_without_a_command_has_no_empty_row() {
+    let mut r = rig("only-stop", 60, 30);
+    let (command, description) = (String::new(), "Stop the build".to_string());
+    r.app.handle_event(Event::Started {
+        command: command.clone(),
+        description: description.clone(),
+        output: "".into(),
+    });
+    let stopped = vec!["stopped 4711 sleep".into()];
+    r.app.handle_event(Event::Finished(Finished { command, description, stopped, ..finished(true) }));
+    let shown = r.shown();
+    let at = shown.iter().position(|l| l.contains("Stop the build")).unwrap();
+    assert_eq!(shown[at + 1].trim(), "stopped 4711 sleep", "{shown:#?}");
+}
+
 /// What is of no use any more goes away, however it is drawn. The conversation stays, and a line on what has changed.
 #[test]
 fn what_was_only_to_be_read_once_goes_away() {

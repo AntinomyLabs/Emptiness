@@ -64,9 +64,16 @@ impl Input {
             Some(t) if !(1..=MAX_TIMEOUT_S).contains(&t) => {
                 Err(format!("bash: timeout_s must be between 1 and {MAX_TIMEOUT_S}; the command was not run"))
             }
-            _ if input.command.trim().is_empty() && input.wait.is_none() => Err("bash: there is no command".into()),
+            _ if input.has_no_command() && input.wait.is_none() && input.stop.is_empty() => {
+                Err("bash: there is no command".into())
+            }
             _ => Ok(input),
         }
+    }
+
+    /// It is only to wait for something, or to end it.
+    pub fn has_no_command(&self) -> bool {
+        self.command.trim().is_empty()
     }
 }
 
@@ -656,6 +663,8 @@ mod tests {
         assert!(Input::parse(r#"{"command": "ls"#).is_err());
         assert!(Input::parse(r#"{"command": " ", "description": "none"}"#).is_err());
         assert_eq!(Input::parse(r#"{"command": "", "wait": 7}"#).unwrap().wait, Some(7));
+        assert_eq!(Input::parse(r#"{"command": "", "stop": [7]}"#).unwrap().stop, [7]);
+        assert!(Input::parse(r#"{"command": "", "stop": []}"#).is_err());
         assert!(Input::parse(r#"{"command": "ls", "timeout_s": 0}"#).is_err());
         assert!(Input::parse(r#"{"command": "ls", "timeout": 5}"#).is_err());
         assert_eq!(Input::parse(r#"{"command": "ls", "access": "full"}"#).unwrap().access, Some(Access::Full));
