@@ -27,7 +27,7 @@ use emptiness_core::agent::from_harness;
 use emptiness_core::{Agent, End, Event};
 
 use crate::files::Files;
-use crate::format::{indented, seconds};
+use crate::format::indented;
 use crate::input::Input;
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
@@ -135,8 +135,6 @@ pub struct App<W: Write> {
     size: (usize, usize),
     width: usize,
     height: usize,
-    /// Whether it says that a request is made again.
-    retrying: bool,
     /// What is finished and not printed yet.
     pending: Vec<Entry>,
     /// What was printed since the person's last message, and how many rows of the window above the live lines it has.
@@ -191,7 +189,6 @@ impl<W: Write> App<W> {
             size,
             width: size.0,
             height: size.1,
-            retrying: false,
             pending: Vec::new(),
             printed: Vec::new(),
             printed_rows: 0,
@@ -357,7 +354,6 @@ impl<W: Write> App<W> {
     }
 
     pub fn end_turn(&mut self, end: End) {
-        self.end_retry();
         self.end_stream();
         self.end_thought(Block::Other);
         let work = self.work.take();
@@ -451,7 +447,6 @@ impl<W: Write> App<W> {
         };
         if let Event::Text(_) | Event::Update(_) | Event::Thought(_) | Event::Writing(_) = &event {
             self.work.iter_mut().for_each(Work::hear);
-            self.end_retry();
         }
         match event {
             Event::Thinking => {
@@ -500,10 +495,18 @@ impl<W: Write> App<W> {
             Event::Edited { edit, by_person } => self.print_edit(&edit, by_person),
             Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Missed(miss) => self.print_miss(&miss),
+            Event::Alive => self.work.iter_mut().for_each(Work::hear_nothing_new),
             Event::Retrying { why, wait } => {
-                self.begin_again(format!("↳ Retrying in {}", seconds(wait).to_lowercase()), &why, false)
+                // Half a text that stands there needs a word that lasts.
+                let twice = self.stream.is_some();
+                if twice {
+                    self.begin_again("↳ Broken off", &why);
+                }
+                if let Some(work) = &mut self.work {
+                    work.wait_to_retry(wait, if twice { String::new() } else { why });
+                }
             }
-            Event::Declined(why) => self.begin_again("↳ Asking another model".into(), &why, true),
+            Event::Declined(why) => self.begin_again("↳ Asking another model", &why),
             Event::Delivered(text) => {
                 self.input.keep(&text);
                 self.print_user_message(&text);
@@ -519,27 +522,12 @@ impl<W: Write> App<W> {
         }
     }
 
-    /// There is a reply, or no hope of one: nobody has to know any more what it took.
-    fn end_retry(&mut self) {
-        if std::mem::take(&mut self.retrying) {
-            self.clear();
-        }
-    }
-
     /// The reply so far counts for nothing, and another one is to come.
-    fn begin_again(&mut self, text: String, why: &str, lasts: bool) {
-        self.end_retry();
-        let twice = self.stream.is_some();
-        let note = if twice { "  the reply starts over" } else { "" };
+    fn begin_again(&mut self, text: &str, why: &str) {
+        let note = if self.stream.is_some() { "  the reply starts over" } else { "" };
         let mut lines = vec![Line::of(text, Ink::Ochre).with(note, Ink::Dim)];
         lines.extend(indented(why, Ink::Dim, self.width));
-        // Only what explains a text that stands there twice, or who answers, is of use later.
-        self.retrying = !(twice || lasts);
-        if self.retrying {
-            self.show(lines)
-        } else {
-            self.print(lines)
-        }
+        self.print(lines);
         if let Some(work) = &mut self.work {
             work.start_over(Some("WAITING"));
         }

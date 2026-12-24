@@ -347,7 +347,12 @@ pub enum Delta {
     Thought(String),
     /// A piece of the command it writes, as JSON. An empty one begins the command.
     Command(String),
+    /// The service says that it is there, and nothing else.
+    Alive,
 }
+
+/// How long a reply may stand still in the middle of a text. Models write without a pause there, slow ones too.
+pub const LULL: Duration = Duration::from_secs(90);
 
 /// What the person can do about a failure. How that is done here, the interface says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +446,9 @@ pub struct Request<'a> {
     /// Gets what the reply has cost so far, from its first word on. So it is known too when the reply never ends, or
     /// nobody waits for it any more. Until the end, what the model wrote is estimated.
     pub spent: &'a Cell<Option<Usage>>,
+    /// When the reply stands still for so long in the middle of a text, the connection is taken for lost. Where there are
+    /// reasons for a pause it may take longer.
+    pub lull: Duration,
 }
 
 #[cfg(test)]

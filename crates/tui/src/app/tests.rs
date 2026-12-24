@@ -761,7 +761,8 @@ fn what_was_only_to_be_read_once_goes_away() {
 
         r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(1) });
         r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(2) });
-        let retries = |r: &mut Rig| r.shown().iter().filter(|l| l.contains("Retrying") || l.contains("over")).count();
+        let retries =
+            |r: &mut Rig| r.shown().iter().filter(|l| l.contains("RETRYING IN") || l.contains("overloaded")).count();
         assert_eq!(retries(&mut r), 2, "only the last one");
         r.app.handle_event(Event::Text("All green.".into()));
         r.app.end_turn(End::Done);
@@ -891,7 +892,7 @@ fn what_is_to_go_away_goes_before_something_else_has_the_terminal() {
     r.draw();
     r.app.handle_event(Event::Declined("declined by a safety classifier".into()));
     let shown = r.shown().join("\n");
-    assert!(!shown.contains("Retrying") && shown.contains("Asking another model"), "{shown}");
+    assert!(!shown.contains("RETRYING") && shown.contains("Asking another model"), "{shown}");
 }
 
 /// The rows that the terminal has scrolled away are its own.

@@ -25,8 +25,12 @@ pub enum Answer {
     Away,
     /// Starts to stream these words and drops the connection.
     Cut(&'static str),
-    /// Streams these words and then nothing more.
+    /// Streams these words and then nothing more, in the middle of a sentence.
     Hang(&'static str),
+    /// Says for so long only that the request waits for its turn, and then these words.
+    Queued(Duration, &'static str),
+    /// Says nothing at all for so long, and then these words.
+    Slow(Duration, &'static str),
     /// Gives up with an error that has no type, as DeepSeek does when it is too busy to begin.
     GivesUp(&'static str),
 }
@@ -226,6 +230,20 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
             (blocks, Duration::ZERO, end)
         }
         Answer::Ends(blocks, stop) => (blocks, Duration::ZERO, Some(stop)),
+        Answer::Slow(time, text) => {
+            std::thread::sleep(time);
+            (vec![say(text)], Duration::ZERO, whole(&[]))
+        }
+        Answer::Queued(time, text) => {
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
+            for _ in 0..time.as_millis() / 20 {
+                s.write_all(b": keep-alive\n\n")?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            events(&mut s, &[say(text)], Duration::ZERO, usage, true)?;
+            event(&mut s, json!({"type": "message_delta", "delta": whole(&[]), "usage": {"output_tokens": 9}}))?;
+            return event(&mut s, json!({"type": "message_stop"}));
+        }
         Answer::Away => return Ok(()),
         Answer::GivesUp(why) => {
             let error = json!({"error": {"message": why}});
@@ -235,12 +253,12 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
         Answer::Cut(text) | Answer::Hang(text) if text.is_empty() => (vec![], Duration::ZERO, None),
         Answer::Cut(text) => (vec![say(text)], Duration::ZERO, None),
         Answer::Hang(text) => {
-            stream(&mut s, &[say(text)], Duration::ZERO, usage)?;
+            stream(&mut s, &[say(text)], Duration::ZERO, usage, false)?;
             std::thread::sleep(Duration::from_secs(30));
             return Ok(());
         }
     };
-    stream(&mut s, &blocks, pause, usage)?;
+    stream(&mut s, &blocks, pause, usage, true)?;
     if let Some(stop) = end {
         let output = if blocks.is_empty() { 0 } else { 50 };
         event(&mut s, json!({"type": "message_delta", "delta": stop, "usage": {"output_tokens": output}}))?;
@@ -302,8 +320,13 @@ fn respond(mut s: TcpStream, answer: Answer) -> std::io::Result<()> {
     event(&mut s, json!({"type": kind, "response": response}))
 }
 
-fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value) -> std::io::Result<()> {
+/// `whole` says that the last block comes to its end.
+fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value, whole: bool) -> std::io::Result<()> {
     s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
+    events(s, blocks, pause, usage, whole)
+}
+
+fn events(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value, whole: bool) -> std::io::Result<()> {
     event(s, json!({"type": "message_start", "message": {"model": "mock", "usage": usage}}))?;
     for (i, block) in blocks.iter().enumerate() {
         let (empty, pieces) = match block["type"].as_str().unwrap() {
@@ -328,7 +351,9 @@ fn stream(s: &mut TcpStream, blocks: &[Value], pause: Duration, usage: Value) ->
             event(s, json!({"type": "content_block_delta", "index": i, "delta": piece}))?;
             std::thread::sleep(pause);
         }
-        event(s, json!({"type": "content_block_stop", "index": i}))?;
+        if whole || i + 1 < blocks.len() {
+            event(s, json!({"type": "content_block_stop", "index": i}))?;
+        }
     }
     Ok(())
 }

@@ -690,6 +690,55 @@ async fn a_budget_pays_for_what_is_sent_too() {
     assert!(r.mock.requests.lock().unwrap().is_empty());
 }
 
+fn retries(seen: &[Event]) -> Vec<&str> {
+    seen.iter().filter_map(|e| if let Event::Retrying { why, .. } = e { Some(why.as_str()) } else { None }).collect()
+}
+
+/// As behind a proxy that keeps the connection open when the one behind it is gone.
+#[tokio::test]
+async fn a_reply_that_stands_still_is_asked_for_again() {
+    let script = |n, _: &Value| match n {
+        0 => Answer::Slow(Duration::from_secs(20), "Nobody waits for this."),
+        1 => Answer::Hang("The answer is"),
+        _ => now(vec![say("It is 4.")]),
+    };
+    let mut r = rig("lull", Box::new(script));
+    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(100));
+    let started = Instant::now();
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(400) && took < Duration::from_secs(15), "twice as long each time: {took:?}");
+    assert_eq!((r.mock.requests.lock().unwrap().len(), r.agent.last_answer().as_deref()), (3, Some("It is 4.")));
+    let seen = r.seen();
+    let whys = retries(&seen);
+    assert!(whys.len() == 2 && whys.iter().all(|why| why.contains("nothing has come")), "{whys:?}");
+    assert!(!r.sent(2)["messages"].to_string().contains("The answer is"), "half of a reply is not kept");
+}
+
+#[tokio::test]
+async fn a_request_that_waits_for_its_turn_is_not_taken_for_lost() {
+    let mut r = rig("queued", Box::new(|_, _| Answer::Queued(Duration::from_millis(900), "At last.")));
+    r.agent.settings.lull = Duration::from_millis(100);
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let seen = r.seen();
+    assert_eq!((retries(&seen).len(), r.agent.last_answer().as_deref()), (0, Some("At last.")));
+    assert!(seen.iter().any(|e| matches!(e, Event::Alive)), "the person sees that it is there");
+}
+
+#[tokio::test]
+async fn a_slow_service_gets_the_time_it_needs() {
+    let script = |_, body: &Value| match body["messages"].as_array().unwrap().last().unwrap().to_string() {
+        last if last.contains("quick") => now(vec![say("At once.")]),
+        _ => Answer::Slow(Duration::from_millis(800), "Slowly."),
+    };
+    let mut r = rig("slow", Box::new(script));
+    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(300));
+    for (question, tries) in [("one", 1), ("two", 0), ("quick", 0), ("three", 1)] {
+        assert_eq!(r.agent.turn(question).await.unwrap(), End::Done);
+        assert_eq!(retries(&r.seen()).len(), tries, "{question}: it is learned once, until the service is quick again");
+    }
+}
+
 #[tokio::test]
 async fn replies_that_break_off_are_paid_for_and_not_asked_for_forever() {
     let mut r = rig("cut-off", Box::new(|_, _: &Value| Answer::Cut("Much was said before the connection was lost.")));

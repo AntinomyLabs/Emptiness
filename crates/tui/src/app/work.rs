@@ -17,6 +17,9 @@ const WRITING_ROWS: usize = 8;
 const THOUGHT_ROWS: usize = 12;
 /// No more of a thought than this is laid out to show its end, in bytes.
 const THOUGHT_TAIL: usize = 4000;
+/// After how long without a sign of the model it is said that it is waited for.
+const SILENT: Duration = Duration::from_secs(20);
+const ALMOST_A_SECOND: Duration = Duration::from_millis(999);
 /// How often the output of a command is looked at.
 const LOOK: Duration = Duration::from_millis(200);
 
@@ -28,11 +31,15 @@ pub(super) struct Work {
     asked: Instant,
     /// When the first piece of the reply came.
     first: Option<Instant>,
+    /// When the service was last heard, as long as a reply is waited for.
+    heard: Option<Instant>,
     pub(super) speed: Speed,
     thought: String,
     /// The person opened or closed the thought under way, and with it those that follow in this turn. When it is over it
     /// is folded like the others.
     pub(super) open: Option<bool>,
+    /// When the last request failed: when the next one goes out, and why.
+    retry: Option<(Instant, String)>,
     /// Another word for thinking each time.
     seed: usize,
     /// The command as far as it is written: its input, as JSON.
@@ -68,9 +75,11 @@ impl Work {
             since: now,
             asked: now,
             first: None,
+            heard: None,
             speed: Speed::default(),
             thought: String::new(),
             open: None,
+            retry: None,
             seed: motion::seed(),
             writing: String::new(),
             running: None,
@@ -87,20 +96,36 @@ impl Work {
     /// A new request. What is left of the last one belongs to a reply that failed.
     pub(super) fn start_over(&mut self, label: Option<&'static str>) {
         (self.label, self.asked, self.seed) = (label, Instant::now(), motion::seed());
+        self.retry.take_if(|_| label.is_some());
         self.first = None;
+        self.heard = label.is_none().then(Instant::now);
         self.thought.clear();
         self.writing.clear();
+    }
+
+    /// The request failed. The person sees the time run down, and `why` until something of a reply comes.
+    pub(super) fn wait_to_retry(&mut self, wait: Duration, why: String) {
+        self.start_over(Some("WAITING"));
+        self.retry = Some((Instant::now() + wait, why));
     }
 
     /// A piece of the reply is there.
     pub(super) fn hear(&mut self) {
         self.first.get_or_insert_with(Instant::now);
+        self.retry = None;
+        self.hear_nothing_new();
+    }
+
+    /// The service is there, and says nothing else.
+    pub(super) fn hear_nothing_new(&mut self) {
+        self.heard = Some(Instant::now());
     }
 
     /// The reply is there, with so many tokens. `all_seen` says that its thoughts were among the pieces.
     pub(super) fn end_reply(&mut self, tokens: u64, all_seen: bool) {
         let written = self.first.take().filter(|_| all_seen).map(|first| first.elapsed());
         self.speed.count(tokens, written, self.asked.elapsed());
+        (self.heard, self.retry) = (None, None);
     }
 
     pub(super) fn add_thought(&mut self, text: &str) {
@@ -134,10 +159,19 @@ impl Work {
             lines.extend(printed.map(|l| Line::of(format!("  {l}"), Ink::Mute).cut(width)));
             return lines;
         }
-        let word = self.label.unwrap_or_else(|| motion::word(self.seed, self.asked.elapsed()));
+        let left = self.retry.as_ref().map(|(at, _)| at.saturating_duration_since(Instant::now()));
+        let word = match (left, self.label) {
+            // To the next whole second, so that it ends with 1.
+            (Some(left), _) if !left.is_zero() => format!("RETRYING IN {}", seconds(left + ALMOST_A_SECOND)),
+            // The connection may be lost, which nothing else shows.
+            _ if self.heard.is_some_and(|heard| heard.elapsed() >= SILENT) => "WAITING FOR THE MODEL".into(),
+            (_, Some(label)) => label.into(),
+            (Some(_), None) => "TRYING AGAIN".into(),
+            (None, None) => motion::word(self.seed, self.asked.elapsed()).into(),
+        };
         let head = if moves {
             let mut head = motion::circle(time).with(" ", Ink::Full);
-            head.append(motion::lit(word, time));
+            head.append(motion::lit(&word, time));
             head
         } else {
             // Full and empty in turn.
@@ -147,6 +181,9 @@ impl Work {
         let mut right = self.speed.of_last().map(|speed| speed.with("   ", Ink::Dim)).unwrap_or_default();
         right.append(stop(self.since));
         let mut lines = vec![head.and_right(right, width)];
+        if let Some((_, why)) = self.retry.as_ref().filter(|(_, why)| !why.is_empty()) {
+            lines.extend(indented(why, Ink::Dim, width));
+        }
         if !self.writing.is_empty() {
             let code = highlight::command(&bash::unfinished(&self.writing), Ink::Mute);
             let first = code.len().saturating_sub(WRITING_ROWS);
@@ -171,5 +208,46 @@ impl Work {
             lines.iter_mut().for_each(|line| line.click = Some(Click::Thinking));
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_says_that_it_waits_when_nothing_comes() {
+        let mut work = Work::new(0.0);
+        let head = |work: &mut Work| {
+            work.heard = work.heard.map(|heard| heard - Duration::from_secs(25));
+            work.lines(false, false, 60)[0].text()
+        };
+        assert!(!head(&mut work).contains("THE MODEL"), "there was no request yet");
+        work.start_over(None);
+        assert!(head(&mut work).contains("WAITING FOR THE MODEL"));
+        work.hear();
+        assert!(!work.lines(false, false, 60)[0].text().contains("THE MODEL"));
+        assert!(head(&mut work).contains("WAITING FOR THE MODEL"), "it can stop in the middle");
+        work.hear_nothing_new();
+        assert!(!work.lines(false, false, 60)[0].text().contains("THE MODEL"), "it thinks, and says that it is there");
+        work.end_reply(100, true);
+        assert!(!head(&mut work).contains("THE MODEL"), "commands have their turn");
+        work.start_over(Some("WAITING"));
+        assert!(!head(&mut work).contains("THE MODEL"), "nobody was asked");
+    }
+
+    #[test]
+    fn the_time_until_the_next_try_runs_down() {
+        let mut work = Work::new(0.0);
+        let shown = |work: &Work| work.lines(false, false, 60).iter().map(Line::text).collect::<Vec<_>>().join("\n");
+        work.wait_to_retry(Duration::from_secs(8), "no way there".into());
+        assert!(shown(&work).contains("RETRYING IN 8S") && shown(&work).contains("  no way there"), "{}", shown(&work));
+        work.retry.as_mut().unwrap().0 -= Duration::from_millis(7500);
+        assert!(shown(&work).contains("RETRYING IN 1S"), "{}", shown(&work));
+        work.retry.as_mut().unwrap().0 -= Duration::from_millis(600);
+        work.start_over(None);
+        assert!(shown(&work).contains("TRYING AGAIN") && shown(&work).contains("no way there"), "{}", shown(&work));
+        work.hear();
+        assert!(!shown(&work).contains("TRYING") && !shown(&work).contains("no way"), "{}", shown(&work));
     }
 }

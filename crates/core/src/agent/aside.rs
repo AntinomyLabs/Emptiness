@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -80,6 +81,7 @@ pub struct Aside {
     prompt: String,
     tool: Value,
     ends: Vec<usize>,
+    lull: Duration,
     transcript: PathBuf,
     /// How many messages at its beginning may be another provider's, with what only that one can read.
     foreign: usize,
@@ -114,6 +116,7 @@ impl Agent {
             prompt: if anew { self.instructions().into() } else { told.prompt.clone() },
             tool: if anew { bash::spec() } else { told.tool.clone() },
             ends: self.ends.clone(),
+            lull: self.lull(),
             transcript: self.transcript.path().to_path_buf(),
             foreign: if anew { self.transcript.items().len() } else { 0 },
             sending: self.sending(),
@@ -244,7 +247,8 @@ impl Aside {
     ) -> Result<Reply, Failure> {
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, tool, ends) = (self.model, &self.effort, &self.prompt, &self.tool, &self.ends);
-        let request = Request { model, effort, prompt, tool, items, ends, session, thoughts: false, spent };
+        let (thoughts, lull) = (false, self.lull);
+        let request = Request { model, effort, prompt, tool, items, ends, session, thoughts, spent, lull };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;
         provider.send(&auth, request, on).await

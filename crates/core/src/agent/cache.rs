@@ -88,6 +88,7 @@ impl Agent {
             session: self.session.name(),
             thoughts: self.alone,
             spent: &Default::default(),
+            lull: self.lull(),
         };
         let provider = self.accounts.provider(&self.model);
         let outcome = match self.accounts.auth(&*provider).await {

@@ -29,7 +29,7 @@ use crate::bash;
 use crate::jobs::Job;
 use crate::journal::{self, Finished, Journal, Miss, Record};
 use crate::picture;
-use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Stop, Thinking, Usage, models};
+use crate::provider::{Delta, Failure, LULL, Model, Remedy, Reply, Request, Stop, Thinking, Usage, models};
 use crate::sandbox::{Sandbox, Search};
 use crate::search::Searches;
 use crate::session::{Meta, Session};
@@ -120,6 +120,8 @@ pub enum Event {
     Delivered(String),
     Meter(Meter),
     Missed(Miss),
+    /// The service says that it is there, and nothing else.
+    Alive,
     /// What commands have left running, whenever that changes.
     Jobs(Vec<Job>),
 }
@@ -194,6 +196,8 @@ pub struct Settings {
     pub refresh_after: Option<Duration>,
     /// The wait before a failed request is tried again. It doubles each time, five times at most.
     pub retry_after: Duration,
+    /// How long a reply may stand still in the middle of a text before it is asked for again.
+    pub lull: Duration,
     /// How long a call waits for a command before it returns, and the command goes on.
     pub patience: Duration,
     /// The work ends when the session has cost so many dollars.
@@ -207,6 +211,7 @@ impl Default for Settings {
         Self {
             refresh_after: Some(REFRESH_AFTER),
             retry_after: Duration::from_secs(1),
+            lull: LULL,
             patience: bash::PATIENCE,
             budget: None,
             context_limit: None,
@@ -248,6 +253,9 @@ pub struct Agent {
     meta: Meta,
     ends: Vec<usize>,
     cache_entry: Option<CacheEntry>,
+    /// How often in a row nothing came of a reply for too long. The next one gets twice the time, as the service may only
+    /// be slow.
+    stalls: u32,
     /// Commands that took longer than their call.
     long: Vec<Long>,
     /// The last turn ended by itself, so the model goes on when one of them has ended.
@@ -335,6 +343,7 @@ impl Agent {
             undo,
             ends: Vec::new(),
             cache_entry: None,
+            stalls: 0,
             long: Vec::new(),
             goes_on_alone: false,
             call: String::new(),
@@ -768,7 +777,10 @@ impl Agent {
                 return Ok(Err(End::stopped(why)));
             }
             self.emit(Event::Thinking);
-            let failure = match self.send().await {
+            let started = Instant::now();
+            let outcome = self.send().await;
+            self.learn_pace(started.elapsed(), matches!(outcome, Some(Ok(_))));
+            let failure = match outcome {
                 Some(Ok(reply)) => {
                     self.transcript.accepted()?;
                     return Ok(Ok(reply));
@@ -817,6 +829,20 @@ impl Agent {
         }
     }
 
+    /// How long the next reply may stand still.
+    fn lull(&self) -> Duration {
+        self.settings.lull * (1 << self.stalls)
+    }
+
+    /// A reply took so long, and it came or not. Without a long wait there is no reason to be patient any more.
+    fn learn_pace(&mut self, took: Duration, came: bool) {
+        if !came && took >= self.lull() {
+            self.stalls = (self.stalls + 1).min(3);
+        } else if came && took < self.settings.lull {
+            self.stalls = 0;
+        }
+    }
+
     /// How long a reply may be now. Many services refuse a request if the context and the longest reply together do not
     /// fit into the window. A twentieth of it is left for what came since the context was counted.
     fn longest_reply(&self) -> u32 {
@@ -861,6 +887,7 @@ impl Agent {
                     Event::Thought(t)
                 }
                 Delta::Command(t) => Event::Writing(t),
+                Delta::Alive => Event::Alive,
             });
         };
         let request = Request {
@@ -873,6 +900,7 @@ impl Agent {
             session: self.session.name(),
             thoughts,
             spent: &spent,
+            lull: self.lull(),
         };
         let reply = async {
             let provider = self.accounts.provider(&self.model);

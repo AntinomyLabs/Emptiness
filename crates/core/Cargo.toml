@@ -9,6 +9,7 @@ description = "The agent loop of Emptiness: one tool, and a context the model ed
 
 [dependencies]
 anthropic.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

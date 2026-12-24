@@ -12,6 +12,7 @@ repository = "https://github.com/AntinomyLabs/Emptiness"
 [workspace.dependencies]
 emptiness-core = { path = "crates/core" }
 anthropic = { version = "0.3", default-features = false, features = ["rustls"] }
+futures-util = { version = "0.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

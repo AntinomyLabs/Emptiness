@@ -283,11 +283,13 @@ mod tests {
         first.save(&Meta { cwd: a.clone(), told, ..Meta::default() }).unwrap();
         let past = Session::past(&home, &a);
         assert_eq!(past.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["fix it"]);
-        // Going back to an older session makes it the last one.
+        // Going back to an older session makes it the last one. Linux keeps the time of a file to some milliseconds only.
+        let later = || std::thread::sleep(std::time::Duration::from_millis(20));
         let second = Session::create(&home, &a).unwrap();
+        later();
         fs::write(second.dir.join("transcript.json"), "{}").unwrap();
         assert_eq!(Session::last(&home, &a).unwrap().dir, second.dir);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        later();
         fs::write(first.dir.join("transcript.json"), old).unwrap();
         assert_eq!(Session::last(&home, &a).unwrap().dir, first.dir);
         assert!(first.environment(&Sandbox::new(Mode::Yolo, &home, &first.cwd)).contains("project instructions: "));

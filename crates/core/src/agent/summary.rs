@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::io;
+use std::time::Instant;
 
 use super::{Agent, By, End, Event, HARNESS, grouped, long_wait};
 use crate::journal::Record;
@@ -105,11 +106,14 @@ impl Agent {
             let aside = self.on_the_side();
             let (mut items, mut nobody_hears) = (aside.context(), |_| {});
             items.push(from_person(&ask, self.transcript.path()));
-            let spent = Cell::new(None);
+            let (spent, started) = (Cell::new(None), Instant::now());
             let failure = tokio::select! {
                 reply = aside.request(&items, &spent, &mut nobody_hears) => match reply {
                     Ok(reply) => return Ok(reply),
-                    Err(failure) => Some(failure),
+                    Err(failure) => {
+                        self.learn_pace(started.elapsed(), false);
+                        Some(failure)
+                    }
                 },
                 _ = self.cancel.cancelled() => None,
             };

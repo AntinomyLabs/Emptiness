@@ -411,6 +411,7 @@ name = "emptiness-core"
 version = "0.1.1"
 dependencies = [
  "anthropic",
+ "futures-util",
  "image",
  "libc",
  "reqwest",
