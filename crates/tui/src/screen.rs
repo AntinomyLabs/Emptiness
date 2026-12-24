@@ -13,6 +13,9 @@ use crate::window::Window;
 /// The bar at the left edge of a framed line, and how strong the ground behind it is, as a shade.
 const BAR: &str = "▎";
 const RAISED: Ink = Ink::Shade(30);
+/// How many images a terminal gets when the window is given back to it, the last ones. The others are left in points:
+/// each is half a megabyte, and it shows things in one piece only if that takes less than a second.
+const SHARP: usize = 12;
 /// What stands between the conversation and a pane beside it.
 pub const GAP: &str = " │ ";
 
@@ -185,12 +188,23 @@ impl<W: Write> Screen<W> {
         self.out.flush()
     }
 
-    /// Gives the window back to the terminal, with everything that was printed in it.
+    /// Gives the window back to the terminal, with everything that was printed in it. The terminal shows that in one
+    /// piece: a long conversation would be seen to run past.
     pub fn leave_window(&mut self) -> io::Result<()> {
-        self.clear()?;
-        let Some(window) = self.window.take() else { return Ok(()) };
+        let Some(mut window) = self.window.take() else { return self.clear() };
         self.buf.clear();
-        window.into_printed().iter().for_each(|line| self.paint_for_good(line));
+        self.buf.extend(b"\x1b[?2026h");
+        window.close(&mut self.buf)?;
+        let lines = window.into_printed();
+        let ends = |line: &Line| matches!(line.picture(), Some(Picture::Row(image, i)) if i + 1 == image.rows);
+        let sharp = lines.iter().enumerate().rev().filter(|(_, line)| ends(line)).nth(SHARP - 1).map_or(0, |(i, _)| i);
+        let graphics = self.graphics;
+        for (i, line) in lines.iter().enumerate() {
+            self.graphics = graphics.filter(|_| i >= sharp);
+            self.paint_for_good(line);
+        }
+        self.graphics = graphics;
+        self.buf.extend(b"\x1b[?2026l");
         self.out.write_all(&self.buf)?;
         self.out.flush()
     }
@@ -427,6 +441,8 @@ fn up(buf: &mut Vec<u8>, rows: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
 
     fn lines(text: &[&str]) -> Vec<Line> {
@@ -518,5 +534,29 @@ mod tests {
         r.draw(&["0123456789"], &["abcdefghij", "in"], (1, 0));
         r.draw(&[], &["abcdefghiX", "in"], (1, 0));
         assert_eq!(r.shown(), ["0123456789", "abcdefghiX", "in"]);
+    }
+
+    /// Otherwise a long conversation is seen to run past when the program ends.
+    #[test]
+    fn the_window_is_given_back_in_one_piece() {
+        let mut r = Rig::new(8, 20);
+        r.screen.graphics = Some(Graphics::Kitty);
+        r.screen.window = Some(Window::new(8, false));
+        let image = |i: usize| {
+            let points = lines(&["▀▀▀▀", "▀▀▀▀"]);
+            Rc::new(Thumbnail { columns: 4, rows: 2, png: vec![i as u8; 3], points }).lines()
+        };
+        let done: Vec<Line> = (0..SHARP + 3).flat_map(image).chain(lines(&["the end"])).collect();
+        r.screen.draw(&done, lines(&["in"]), 1, (0, 0)).unwrap();
+        r.screen.out.clear();
+
+        r.screen.leave_window().unwrap();
+        let out = String::from_utf8(std::mem::take(&mut r.screen.out)).unwrap();
+        let whole = out.strip_prefix("\x1b[?2026h").and_then(|out| out.strip_suffix("\x1b[?2026l")).unwrap();
+        assert!(!whole.contains("\x1b[?2026") && whole.contains("\x1b[?1049l"));
+        assert_eq!(whole.matches("▀▀▀▀").count(), 2 * (SHARP + 3), "every image is there in points");
+        let sent = |i: usize| whole.contains(&format!(";{}", emptiness_core::picture::base64(&[i as u8; 3])));
+        assert_eq!((0..SHARP + 3).filter(|i| sent(*i)).collect::<Vec<_>>(), (3..SHARP + 3).collect::<Vec<_>>());
+        assert!(r.screen.graphics.is_some(), "the next ones are shown again");
     }
 }
