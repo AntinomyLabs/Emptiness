@@ -25,7 +25,7 @@ const MAX_TIMEOUT_S: u64 = 86_400;
 const MOST_PRINTED: u64 = 1 << 30;
 /// How much of an output the model is shown. The middle of a longer one is left out: it stays in the file, where the
 /// model can look for what it needs, and does not fill the context of every later round.
-const SHOWN_BYTES: u64 = 16_000;
+const SHOWN_BYTES: u64 = 32_000;
 /// How far the two parts of it are shortened to end with whole lines.
 const LONG_LINE: usize = 1_000;
 /// In a longer output the lines are not counted.
@@ -586,12 +586,13 @@ mod tests {
     #[tokio::test]
     async fn a_long_output_keeps_its_ends() {
         let out = sh("d", "echo first; yes x | head -c 3000000; echo last", None, &Cancel::new()).await.unwrap();
-        assert!(out.text.len() < 17_000);
+        assert!(out.text.len() < SHOWN_BYTES as usize + 500);
         assert!(
             out.text.starts_with("first\n") && out.text.contains("bytes) left out") && out.text.contains("last\n[")
         );
-        let out = sh("line", "printf 'first\\n%030000d\\nlast' 0", None, &Cancel::new()).await.unwrap();
-        assert!(out.text.contains("0\n[... 14011 bytes left out; all of it: "), "{}", &out.text[8_000..8_200]);
+        let out = sh("line", "printf 'first\\n%060000d\\nlast' 0", None, &Cancel::new()).await.unwrap();
+        let left_out = format!("0\n[... {} bytes left out; all of it: ", 60_011 - SHOWN_BYTES);
+        assert!(out.text.contains(&left_out), "{}", &out.text[16_000..16_200]);
     }
 
     /// The limit is in bytes, as the model is told. It stands for tokens, and a Chinese character takes more of them
