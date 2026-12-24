@@ -359,9 +359,6 @@ pub enum Delta {
 /// How long a service may send nothing at all before its connection is taken for lost. Some write a whole command before
 /// they hand on the first word of it.
 pub const LULL: Duration = Duration::from_secs(180);
-/// The same where silence has a good reason: the model may be thinking and not show it, or a question waits behind the
-/// work.
-pub const LONG_LULL: Duration = Duration::from_secs(600);
 
 /// What the person can do about a failure. How that is done here, the interface says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,7 +462,8 @@ pub struct Request<'a> {
     /// Gets what the reply has cost so far, from its first word on. So it is known too when the reply never ends, or
     /// nobody waits for it any more. Until the end, what the model wrote is estimated.
     pub spent: &'a Cell<Option<Usage>>,
-    /// When nothing comes for so long the connection is taken for lost, see [`LULL`].
+    /// When nothing comes for so long the connection is taken for lost, see [`LULL`]. Where the model may be thinking and
+    /// not show it, it may take three times as long.
     pub lull: Duration,
 }
 

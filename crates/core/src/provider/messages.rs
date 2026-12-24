@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::{Call, Delta, Failure, LONG_LULL, Reply, Request, Stop, Thinking, Usage, plain};
+use super::{Call, Delta, Failure, Reply, Request, Stop, Thinking, Usage, plain};
 use crate::auth::{Auth, Key};
 use crate::bash;
 use crate::message::{Raw, effort_in, message, role};
@@ -79,6 +79,7 @@ impl Connection {
     ) -> Result<Reply, Failure> {
         // The limits here are shorter than those of the library, and it cannot tell the reasons for a pause.
         let call = call.timeout(SILENCE).read_timeout(SILENCE);
+        // That the answer begins does not have to wait for the thoughts of the model.
         match within(request.lull, call.raw()).await? {
             Ok(reply) => read(reply, request, translate, on).await,
             Err(e) => {
@@ -320,6 +321,8 @@ pub fn count(usage: &mut Usage, v: &Value) {
 
 /// How long a server may say that it is there, and nothing else. A model that thinks in silence can take many minutes.
 const SILENCE: Duration = Duration::from_secs(20 * 60);
+/// How many times the usual limit it may take where the model may be thinking and not show it.
+const UNSEEN: u32 = 3;
 
 async fn read(
     answer: ApiResponse<Value>,
@@ -341,10 +344,10 @@ async fn follow(
     translate: Translate,
     on: &mut dyn FnMut(Delta),
 ) -> Result<(), Failure> {
-    let mut heard = Instant::now();
+    let (mut heard, mut begun) = (Instant::now(), false);
     loop {
-        let known = reply.speaks || request.model.thinks_aloud;
-        let limit = if known { request.lull } else { request.lull.max(LONG_LULL) };
+        let may_think = begun && !reply.speaks && !request.model.thinks_aloud;
+        let limit = if may_think { UNSEEN * request.lull } else { request.lull };
         let Some(event) = within(limit, events.try_next()).await?? else {
             return Err(Failure::lost("the stream ended before the reply did"));
         };
@@ -361,7 +364,7 @@ async fn follow(
             on(Delta::Alive);
             continue;
         }
-        heard = Instant::now();
+        (heard, begun) = (Instant::now(), true);
         let outcome = translate(&v, &mut |v| reply.event(v, on));
         request.spent.set(reply.spent());
         outcome?;

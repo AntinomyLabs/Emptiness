@@ -751,6 +751,21 @@ async fn a_request_that_waits_for_its_turn_is_not_taken_for_lost() {
 }
 
 #[tokio::test]
+async fn a_model_that_may_be_thinking_unseen_gets_more_time() {
+    for (model, tries) in [("opus", 0), ("deepseek", 1)] {
+        let script = |n, _: &Value| match n {
+            0 => Answer::Ponders(Duration::from_millis(1200), "After a long thought."),
+            _ => now(vec![say("At once.")]),
+        };
+        let mut r = rig(&format!("ponders-{model}"), Box::new(script));
+        r.agent.model = Model::find(model).unwrap();
+        (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(700));
+        assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+        assert_eq!(retries(&r.seen()).len(), tries, "{model}");
+    }
+}
+
+#[tokio::test]
 async fn a_slow_service_gets_the_time_it_needs() {
     let script = |_, body: &Value| match body["messages"].as_array().unwrap().last().unwrap().to_string() {
         last if last.contains("quick") => now(vec![say("At once.")]),

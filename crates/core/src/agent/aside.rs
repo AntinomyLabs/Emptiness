@@ -15,7 +15,7 @@ use crate::ask::Person;
 use crate::auth::Accounts;
 use crate::bash;
 use crate::message::{Raw, from_person, handed_over, message, role, said};
-use crate::provider::{Delta, Failure, LONG_LULL, Model, Remedy, Reply, Request, Stop, Usage};
+use crate::provider::{Delta, Failure, LULL, Model, Remedy, Reply, Request, Stop, Usage};
 use crate::session::name_of;
 use crate::transcript::read;
 
@@ -221,8 +221,8 @@ impl Aside {
     /// The next reply, and what it cost.
     async fn paid(&self, items: &[Raw], on: &mut dyn FnMut(Delta)) -> (Result<Reply, Failure>, f64) {
         let bill = Bill { aside: self, spent: Cell::new(None) };
-        // The person can close it, and a server of their own may have to end the work first.
-        let reply = self.request(items, LONG_LULL, &bill.spent, on).await;
+        // A server of the person's own may have to end a reply of the work first.
+        let reply = self.request(items, 2 * LULL, &bill.spent, on).await;
         (reply, self.cost(&bill.spent))
     }
 

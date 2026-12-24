@@ -239,7 +239,8 @@ fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
             let text = text_in(&v["content"]);
             let text = without_environment(&text).trim();
             // An image the text does not name is something the model put there to look at.
-            let by_person = from_harness(text).is_none()
+            let by_person = !blocks.is_empty()
+                && from_harness(text).is_none()
                 && (!picture::named_in(text).is_empty() || blocks.iter().all(|b| b["type"] == "text"));
             if by_person && !text.is_empty() {
                 records.push(Record::Message { text: text.into() });

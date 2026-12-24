@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use emptiness_core::provider::Thinking;
 use emptiness_core::{Agent, Cancel, Inbox, Job, Meter, Mode, Sandbox};
 
 use crate::format::program_name;
@@ -42,7 +43,7 @@ impl Standing {
             provider: agent.model.provider,
             sees: agent.model.sees,
             effort: agent.model.effort(&agent.effort).to_string(),
-            thinks_aloud: agent.model.thinks_aloud,
+            thinks_aloud: agent.model.thinking == Thinking::Plain,
             meter: agent.meter(),
             cached_until: agent.cached_until(),
             reach: reach(&agent.sandbox),

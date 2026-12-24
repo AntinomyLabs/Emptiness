@@ -522,7 +522,8 @@ impl<W: Write> App<W> {
             MouseEventKind::ScrollUp if here => side.window.scroll(-STEP),
             MouseEventKind::ScrollDown if here => side.window.scroll(STEP),
             MouseEventKind::Down(MouseButton::Left) => {
-                // Its first row does not scroll.
+                // Its first row does not scroll. Not through `focus_side`: this press may choose an answer, and is not to
+                // be taken for typing.
                 (side.focused, side.pressed) = (here, here && row > 0);
                 if side.pressed {
                     side.window.press(row - 1, column);

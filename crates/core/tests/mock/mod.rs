@@ -31,6 +31,8 @@ pub enum Answer {
     Queued(Duration, &'static str),
     /// Begins a stream, and then there is an error in its place.
     Instead(&'static str),
+    /// Begins, thinks for so long without a sign, and then says these words.
+    Ponders(Duration, &'static str),
     /// Says nothing at all for so long, and then these words.
     Slow(Duration, &'static str),
     /// Gives up with an error that has no type, as DeepSeek does when it is too busy to begin.
@@ -242,6 +244,13 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
                 s.write_all(b": keep-alive\n\n")?;
                 std::thread::sleep(Duration::from_millis(20));
             }
+            events(&mut s, &[say(text)], Duration::ZERO, usage, true)?;
+            event(&mut s, json!({"type": "message_delta", "delta": whole(&[]), "usage": {"output_tokens": 9}}))?;
+            return event(&mut s, json!({"type": "message_stop"}));
+        }
+        Answer::Ponders(time, text) => {
+            stream(&mut s, &[], Duration::ZERO, usage.clone(), true)?;
+            std::thread::sleep(time);
             events(&mut s, &[say(text)], Duration::ZERO, usage, true)?;
             event(&mut s, json!({"type": "message_delta", "delta": whole(&[]), "usage": {"output_tokens": 9}}))?;
             return event(&mut s, json!({"type": "message_stop"}));

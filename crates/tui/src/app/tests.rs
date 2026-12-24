@@ -1949,9 +1949,8 @@ fn the_mouse_works_in_the_talk_on_the_side() {
     let count: String = (0..40).map(|i| format!("- item {i}\n")).collect();
     r.app.end_beside(answered("count", &count));
     r.shown();
-    let mouse = |r: &mut Rig, kind, row: usize, column: usize| {
-        let (row, column, modifiers) = (row as u16, column as u16, KeyModifiers::NONE);
-        r.app.handle_terminal(Terminal::Mouse(MouseEvent { kind, row, column, modifiers })).unwrap();
+    let mouse = |r: &mut Rig, kind, row, column| {
+        mouse(r, kind, row, column);
         halves(&r.shown())
     };
     use crossterm::event::MouseButton::Left;
