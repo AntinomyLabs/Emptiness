@@ -25,9 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask::Person;
-use crate::auth::{Auth, Credential, OAuth, Secret};
+use crate::auth::{Auth, Credential, Key, OAuth, Secret};
 use crate::bash;
-use crate::transcript::Raw;
+use crate::message::Raw;
 
 pub use list::{Listed, Prices, keep, load, models, old};
 
@@ -47,7 +47,10 @@ pub trait Provider {
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn>;
 
     /// A sign-in that is there without this program's doing, such as an environment variable.
-    fn ambient(&self) -> Option<Auth>;
+    fn ambient(&self) -> Option<Auth> {
+        let key = from_env(self.variable())?;
+        Some(Auth { key: Key::Api(Secret::new(key)), source: self.variable().into() })
+    }
 
     /// Whether the environment names another server in the place of the provider's own. A key that is there too is for
     /// that server, and a stored one is not.

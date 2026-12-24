@@ -22,14 +22,20 @@ use tokio::time::timeout;
 use super::{Call, Delta, Failure, LONG_LULL, Reply, Request, Stop, Thinking, Usage, plain};
 use crate::auth::{Auth, Key};
 use crate::bash;
+use crate::message::{Raw, effort_in, message, role};
 use crate::picture::{self, Picture};
-use crate::transcript::{Raw, effort_in, message, role};
 
 /// The client for the sign-in used last, which keeps connections open.
 #[derive(Default)]
 pub struct Connection(Mutex<Option<(Auth, Client)>>);
 
 impl Connection {
+    /// For a service that has nothing to do with Anthropic: `ClientBuilder::from_env` would add what is meant for that
+    /// one. No redirects: the key stays with this server.
+    pub fn client_at(&self, url: &str, auth: &Auth) -> Result<Client, Failure> {
+        self.client(auth, || ClientBuilder::new().base_url(url).max_redirects(0))
+    }
+
     /// `builder` sets what the service needs; the key comes from `auth`.
     pub fn client(&self, auth: &Auth, builder: impl Fn() -> ClientBuilder) -> Result<Client, Failure> {
         let mut kept = self.0.lock().unwrap();

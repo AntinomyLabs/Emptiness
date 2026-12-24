@@ -3,22 +3,23 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
+use super::Agent;
 use super::aside::{Look, Progress};
-use super::commands::{SAID_NO, SEARCHES, SENT_TO, TO_SEARCH, looks_blocked, result, with_pictures, with_programs};
-use super::{Agent, HARNESS};
+use super::commands::{SAID_NO, SEARCHES, SENT_TO, TO_SEARCH, looks_blocked, ready, result, with_pictures};
 use crate::ask::Person;
 use crate::bash;
+use crate::message::HARNESS;
 use crate::picture;
 use crate::programs;
 use crate::provider::Call;
 use crate::sandbox::{Sandbox, Search};
 use crate::search::{self, Searches};
+use crate::session::Session;
 
 /// How long one of the commands may take, in seconds. A search that is one too many is put again for 30.
 const LONGEST: u64 = 45;
@@ -38,9 +39,8 @@ pub(super) struct Reader {
     /// The person has allowed searches, in the work or here.
     searching: Arc<AtomicBool>,
     person: Person,
-    home: PathBuf,
-    cwd: PathBuf,
-    dir: PathBuf,
+    /// That of the work, with a folder of its own.
+    session: Session,
     /// How many commands there were.
     count: usize,
 }
@@ -52,9 +52,7 @@ impl Agent {
             searches: self.searches.clone(),
             searching: self.searching.clone(),
             person: Person::default(),
-            home: self.session.home().to_path_buf(),
-            cwd: self.session.cwd.clone(),
-            dir: self.session.dir.join(FOLDER),
+            session: Session { dir: self.session.dir.join(FOLDER), ..self.session.clone() },
             count: 0,
         }
     }
@@ -63,8 +61,8 @@ impl Agent {
 impl Reader {
     /// One for a question of this person, with an empty folder. `None` where no sandbox holds its commands.
     pub fn ready(&self, person: Person) -> Option<Self> {
-        let _ = fs::remove_dir_all(&self.dir);
-        let is_ready = Sandbox::supported() && fs::create_dir_all(self.dir.join("outputs")).is_ok();
+        let _ = fs::remove_dir_all(&self.session.dir);
+        let is_ready = Sandbox::supported() && fs::create_dir_all(self.session.dir.join("outputs")).is_ok();
         is_ready.then(|| Self { person, ..self.clone() })
     }
 
@@ -72,7 +70,7 @@ impl Reader {
     pub fn note(&self) -> String {
         let network = self.sandbox.describe_network();
         let search = if self.sandbox.search == Search::Off { "" } else { " search works here too." };
-        let session = self.dir.ancestors().nth(2).unwrap_or(&self.dir).display();
+        let session = self.session.dir.ancestors().nth(2).unwrap_or(&self.session.dir).display();
         format!(
             "{HARNESS}a question on the side. You go on with your work at the same time: what you were asked before this, you \
              are doing there, or have done. Do none of it here, not even a part that seems to be missing. Answer only what \
@@ -108,17 +106,15 @@ impl Reader {
         on(Progress::Look(Look { command, description }));
 
         self.count += 1;
-        let output = self.dir.join("outputs").join(format!("{}.txt", self.count));
-        let images = self.dir.join(picture::FOLDER);
+        let output = self.session.dir.join("outputs").join(format!("{}.txt", self.count));
+        let images = self.session.images();
         let had = picture::in_folder(&images);
-        let path = self.sandbox.path_for(None);
-        let line = with_programs(&self.home, &path.to_string_lossy(), &input.command);
         let not_started = |e: io::Error| format!("[not run: bash could not be started: {e}]");
-        let mut command = self.sandbox.command(&line, None, &self.dir).map_err(not_started)?;
-        command.current_dir(&self.cwd).env("EMPTINESS_SESSION", &self.dir).env("PATH", path);
+        let found_in = self.sandbox.path_for(None);
+        let command = ready(&self.sandbox, &self.session, &input.command, None, found_in).map_err(not_started)?;
         let running = bash::run_within(command, input.timeout_s.unwrap_or(LONGEST).min(LONGEST), &output);
         let refused = self.sandbox.no_search(None);
-        let mut out = self.searches.during(&self.dir, refused, running).await.map_err(not_started)?;
+        let mut out = self.searches.during(&self.session.dir, refused, running).await.map_err(not_started)?;
         if out.failed() && looks_blocked(&out.text) {
             out.text += ONLY_READS;
         }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use emptiness_core::message::{SAID, parts};
 use emptiness_core::provider::Provider;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
@@ -13,7 +14,6 @@ use emptiness_core::provider::server::Server;
 use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::search::Searches;
 use emptiness_core::session::{Meta, Told};
-use emptiness_core::transcript::{self, SAID};
 use emptiness_core::{
     Accounts, Agent, End, Event, Mode, Model, Person, Progress, Record, Sandbox, Search, Session, picture,
 };
@@ -455,7 +455,7 @@ fn until_full(name: &str, mut summary: impl FnMut(usize) -> Answer + Send + 'sta
     r
 }
 
-fn edits(r: &mut Rig) -> Vec<emptiness_core::transcript::Edit> {
+fn edits(r: &mut Rig) -> Vec<emptiness_core::Edit> {
     r.seen().into_iter().filter_map(|e| if let Event::Edited { edit, .. } = e { Some(edit) } else { None }).collect()
 }
 
@@ -2250,7 +2250,7 @@ async fn the_model_sees_the_picture_a_message_names() {
     let _ = std::fs::remove_dir_all(r.home.join("trace"));
     let mut r = r.restarted("deepseek-flash", "high");
     assert!(r.agent.history().contains(&Record::Message { text: said }), "{:?}", r.agent.history());
-    let parts = transcript::parts(&r.agent.transcript().items()[0]);
+    let parts = parts(&r.agent.transcript().items()[0]);
     assert!(parts[0].kind == SAID && parts[0].text.ends_with("what is this? [Image 1]"), "{parts:?}");
 
     // Another provider gets it as well, and one whose model is blind is told so.

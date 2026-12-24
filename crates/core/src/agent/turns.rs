@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Agent, By, Doing, listed};
+use super::notes::listed;
+use super::{Agent, By, Doing};
 use crate::journal::Record;
+use crate::message::{Raw, text_of};
 use crate::session::Told;
-use crate::transcript::{Raw, text_of};
 use crate::undo::{Restored, Turn, Undo, turns};
 
 /// Stands for files that a turn may have changed, and that nobody knows.

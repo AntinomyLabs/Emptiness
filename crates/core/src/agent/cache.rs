@@ -1,10 +1,12 @@
 //! Keeps the prompt cache alive while a command runs or a question waits, and notices when it was lost all the same.
 
+use std::cell::Cell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{Agent, Event, SHORTEST, grouped};
+use super::request::SHORTEST;
+use super::{Agent, Event, grouped};
 use crate::journal::Miss;
-use crate::provider::{Model, Request, Usage};
+use crate::provider::{Model, Usage};
 use crate::transcript::Edit;
 
 /// When an entry is refreshed, counted from the last time it was read.
@@ -79,18 +81,8 @@ impl Agent {
             return;
         };
         let read_at = SystemTime::now();
-        let request = Request {
-            model: self.model,
-            effort: self.first_effort(),
-            prompt: &self.meta.told.prompt,
-            tool: &self.meta.told.tool,
-            items: &self.transcript.items()[..cache_entry.sent],
-            ends: &cache_entry.ends,
-            session: self.session.name(),
-            thoughts: self.alone,
-            spent: &Default::default(),
-            lull: self.lull(),
-        };
+        let nothing = Cell::default();
+        let request = self.request(&self.transcript.items()[..cache_entry.sent], &cache_entry.ends, &nothing);
         let provider = self.accounts.provider(&self.model);
         let outcome = match self.accounts.auth(&*provider).await {
             Ok(auth) => provider.keep_cache(&auth, request).await,

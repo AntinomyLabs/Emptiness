@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use super::commands::{Outcome, for_model};
-use super::{Agent, ENDED, Event, HARNESS, Inbox};
+use super::{Agent, Event, Inbox};
 use crate::bash::{Running, Waited};
 use crate::jobs::Job;
 use crate::journal::{Finished, Record};
+use crate::message::{ENDED, HARNESS};
 
 const INTERRUPTED: &str = "[the person interrupted you while you waited; what you waited for goes on]";
 /// How long a command runs at least before the person's next message gets ahead of it. Most are over by then.

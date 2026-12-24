@@ -4,10 +4,11 @@
 use std::cell::Cell;
 use std::io;
 
-use super::{Agent, By, End, Event, HARNESS, SHORTEST, grouped, long_wait};
+use super::request::{SHORTEST, long_wait};
+use super::{Agent, By, End, Event, grouped};
 use crate::journal::Record;
+use crate::message::{HARNESS, from_person};
 use crate::provider::Reply;
-use crate::transcript::from_person;
 
 /// How often a summary is asked for when the service has trouble.
 const TRIES: u32 = 3;
@@ -123,11 +124,8 @@ impl Agent {
             if !failure.retry || tried == TRIES || long_wait(&failure).is_some() {
                 return Err(failure.text);
             }
-            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (tried - 1)));
-            self.emit(Event::Retrying { why: failure.text, wait });
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.cancel.cancelled() => return Err("it was stopped".into()),
+            if !self.wait_to_retry(failure, tried).await {
+                return Err("it was stopped".into());
             }
         }
     }

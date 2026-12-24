@@ -5,7 +5,6 @@ use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anthropic::{Client, ClientBuilder};
 use serde_json::Value;
 
 use super::list::PATIENCE;
@@ -15,7 +14,7 @@ use super::{
     from_env, names_another, responses,
 };
 use crate::ask::Person;
-use crate::auth::{Auth, Key, Secret};
+use crate::auth::Auth;
 
 const ID: &str = "openai";
 const VARIABLE: &str = "OPENAI_API_KEY";
@@ -72,10 +71,6 @@ impl OpenAi {
     pub fn at(url: &str) -> Self {
         Self { base_url: address(url).into(), connection: Connection::default(), unverified: AtomicBool::new(false) }
     }
-
-    fn client(&self, auth: &Auth) -> Result<Client, Failure> {
-        self.connection.client(auth, || ClientBuilder::new().base_url(&self.base_url).max_redirects(0))
-    }
 }
 
 impl Provider for OpenAi {
@@ -97,11 +92,6 @@ impl Provider for OpenAi {
         Box::pin(ask_for_key(person, "sign in to OpenAI", text))
     }
 
-    fn ambient(&self) -> Option<Auth> {
-        let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
-        Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
-    }
-
     fn elsewhere(&self) -> bool {
         names_another(OTHER_URL, "api.openai.com")
     }
@@ -109,7 +99,8 @@ impl Provider for OpenAi {
     /// The list has everything the service ever made, and nothing but names.
     fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
         Box::pin(async move {
-            let list = self.client(auth)?.get::<Value>("/v1/models").timeout(PATIENCE).await?;
+            let list =
+                self.connection.client_at(&self.base_url, auth)?.get::<Value>("/v1/models").timeout(PATIENCE).await?;
             let mut all: Vec<&Value> = list["data"].as_array().into_iter().flatten().collect();
             all.sort_by_key(|m| Reverse(m["created"].as_u64()));
             let read = |m: &Value| {
@@ -138,7 +129,7 @@ impl Provider for OpenAi {
             loop {
                 let summaries = !self.unverified.load(Ordering::Relaxed);
                 let body = responses::body(&request, summaries);
-                let call = self.client(auth)?.post("/v1/responses").json_body(&body);
+                let call = self.connection.client_at(&self.base_url, auth)?.post("/v1/responses").json_body(&body);
                 match self.connection.send_as(call, &request, responses::translate, on).await {
                     Err(failure) if summaries && refuses_summaries(&failure) => {
                         self.unverified.store(true, Ordering::Relaxed);

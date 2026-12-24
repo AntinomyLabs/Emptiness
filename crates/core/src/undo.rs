@@ -19,7 +19,7 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::changes::paths;
-use crate::journal::Record;
+use crate::journal::{Files, Record};
 use crate::programs;
 use crate::sandbox::{projects, real, too_wide};
 
@@ -49,18 +49,6 @@ pub struct Turn {
     pub files: Option<Files>,
     /// Why some files it may have changed are not known.
     pub unkept: Option<String>,
-}
-
-/// The files around one turn, as trees in the repository.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Files {
-    before: String,
-    after: String,
-    /// When it began, in seconds since 1970.
-    since: u64,
-    /// Those of [`Record::Changed`].
-    large: Vec<PathBuf>,
-    closed: Vec<PathBuf>,
 }
 
 impl Files {
@@ -220,7 +208,7 @@ impl Undo {
                 let large: Vec<PathBuf> = large.map(|(file, _)| file.clone()).collect();
                 let closed = self.closed.iter().filter(|f| !self.is_closed(f)).cloned().collect();
                 let changed = after != before || !large.is_empty();
-                changed.then_some(Record::Changed { before, after, since: self.since, large, closed })
+                changed.then_some(Record::Changed(Files { before, after, since: self.since, large, closed }))
             }
             Err(e) => {
                 self.fail(&e);
@@ -559,7 +547,7 @@ pub fn turns(records: &[Record]) -> (Vec<Turn>, Vec<Turn>) {
                 done.push(Turn { context: context.clone(), ..Turn::default() });
                 undone.clear();
             }
-            Record::Changed { .. } | Record::Unkept { .. } if !marked => {
+            Record::Changed(_) | Record::Unkept { .. } if !marked => {
                 done.push(Turn { message: message.clone(), ..Turn::default() });
                 undone.clear();
             }
@@ -570,10 +558,7 @@ pub fn turns(records: &[Record]) -> (Vec<Turn>, Vec<Turn>) {
         match (record, done.last_mut()) {
             (Record::Message { text }, Some(turn)) if marked && turn.message.is_empty() => turn.message = text.clone(),
             (Record::Message { text }, _) => message = text.clone(),
-            (Record::Changed { before, after, since, large, closed }, Some(turn)) => {
-                let (before, after, large, closed) = (before.clone(), after.clone(), large.clone(), closed.clone());
-                turn.files = Some(Files { before, after, since: *since, large, closed });
-            }
+            (Record::Changed(files), Some(turn)) => turn.files = Some(files.clone()),
             (Record::Unkept { why }, Some(turn)) => turn.unkept = Some(why.clone()),
             (Record::Undone { context, .. }, Some(_)) => {
                 undone.extend(done.pop().map(|turn| Turn { context_after: context.clone(), ..turn }));
@@ -995,7 +980,7 @@ mod tests {
         p.write("a", "2");
         let records = p.undo.finish();
         assert!(matches!(records[..], [Record::Unkept { .. }]), "{records:?}");
-        let before = Record::Changed { before: "a".into(), after: "b".into(), since: 0, large: vec![], closed: vec![] };
+        let before = Record::Changed(Files { before: "a".into(), after: "b".into(), ..Files::default() });
         let last = turns(&[&[before], &records[..]].concat()).0.pop().unwrap();
         assert!(last.files.is_none() && last.unkept.is_some(), "an earlier turn is not taken back in its place");
 
@@ -1065,8 +1050,7 @@ mod tests {
 
     #[test]
     fn turns_are_taken_back_one_after_the_other() {
-        let changed =
-            |n: &str| Record::Changed { before: n.into(), after: n.into(), since: 0, large: vec![], closed: vec![] };
+        let changed = |n: &str| Record::Changed(Files { before: n.into(), after: n.into(), ..Files::default() });
         let undone = Record::Undone { files: Vec::new(), context: Some("after".into()) };
         let redone = Record::Redone { files: Vec::new() };
         let names = |records: &[Record]| {

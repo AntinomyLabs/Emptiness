@@ -6,19 +6,20 @@ mod cache;
 mod commands;
 mod jobs;
 mod long;
+mod notes;
 mod reader;
+mod request;
 mod room;
 mod summary;
 mod turns;
 
-use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -27,48 +28,27 @@ use crate::ask::Person;
 use crate::auth::Accounts;
 use crate::bash;
 use crate::jobs::Job;
-use crate::journal::{self, Finished, Journal, Miss, Record};
+use crate::journal::{Finished, Journal, Miss, Record};
+use crate::message::{Part, message, parts, role, said, text_of};
 use crate::picture;
-use crate::provider::{Delta, Failure, LULL, Model, Remedy, Reply, Request, Stop, Thinking, Usage, models};
+use crate::provider::{LULL, Model, Remedy, Reply, Stop, Usage, models};
 use crate::sandbox::{Sandbox, Search};
 use crate::search::Searches;
 use crate::session::{Meta, Session};
-use crate::transcript::{Adopted, Edit, Part, Raw, Transcript, message, parts, role, said, text_of};
+use crate::transcript::{Adopted, Edit, Transcript};
 use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
+use notes::PROMPT;
 
+pub use crate::message::{HARNESS, from_harness};
 use aside::Doing;
 pub use aside::{Answer, Aside, Look, Progress};
 pub use cache::{Loss, REFRESH_AFTER, WORTH_A_WORD};
+pub use notes::{grouped, minutes};
 
-/// What every model is told at the beginning.
-const ALONE: &str = include_str!("prompt.md").trim_ascii_end();
-/// What only concerns one that works for somebody who is there.
-const PERSON: &str = include_str!("person.md").trim_ascii_end();
-const PROMPT: &str = concat!(include_str!("prompt.md"), "\n", include_str!("person.md")).trim_ascii_end();
-/// How often a request is tried when the service answers with an error: for about four minutes, unless it asks for more.
-const ATTEMPTS: u32 = 12;
-/// How often it is tried when replies break off halfway, or nothing comes for ten minutes. Each may be paid for.
-const LOST: u32 = 5;
-/// How often it is tried when the service cannot be reached: for about a quarter of an hour.
-const REACHES: u32 = 30;
-/// The longest wait that a service can ask for. If it wants more, as when a limit for the day is reached, the turn ends.
-const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How many replies in a row may be empty or cut off before the turn ends. Each of them is paid for.
 const IDLE: u32 = 3;
-/// The least a reply may be long, in tokens. With less there is no use in asking.
-const SHORTEST: u64 = 1000;
-/// How a message begins that is not from the person.
-pub const HARNESS: &str = "[harness] ";
-/// And how the line begins that follows every round.
-pub const STATUS: &str = "[harness] context ";
-/// And how the words begin that stand before what a command printed between two rounds: one that took long, or one of the
-/// person. They name the file that has all of it.
-pub(crate) const ENDED: &str = "[harness] output of ";
-pub(crate) const RAN: &str = "[harness] before this message the person ran a command themself";
-/// How many files the model is told about by name at once.
-const NAMED: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Meter {
@@ -196,7 +176,7 @@ pub struct Settings {
     pub refresh_after: Option<Duration>,
     /// The wait before a failed request is tried again. It doubles each time, five times at most.
     pub retry_after: Duration,
-    /// How long a reply may stand still in the middle of a text before it is asked for again.
+    /// How long nothing may come from the service before it is asked again, see [`LULL`].
     pub lull: Duration,
     /// How long a call waits for a command before it returns, and the command goes on.
     pub patience: Duration,
@@ -275,25 +255,6 @@ pub struct Agent {
     events: UnboundedSender<Event>,
     /// Two programs with the same context would take each other's messages for edits.
     _lock: File,
-}
-
-/// What changed in the instructions, or all of them where that is shorter.
-fn newer_instructions(old: &str, new: &str) -> String {
-    let diff = similar::TextDiff::from_lines(old, new).unified_diff().context_radius(0).to_string();
-    if diff.len() < new.len() {
-        format!(
-            "[harness] this program is newer now. Its instructions differ from those you had so far as this diff \
-             shows, with the line numbers of those:\n{diff}"
-        )
-    } else {
-        format!("[harness] this program is newer now. In place of what it said at the beginning:\n{new}")
-    }
-}
-
-/// Such as 15, or 1.7 where that is nearer.
-pub fn minutes(time: Duration) -> String {
-    let minutes = time.as_secs_f64() / 60.0;
-    if (minutes - minutes.round()).abs() < 0.05 { format!("{minutes:.0}") } else { format!("{minutes:.1}") }
 }
 
 impl Agent {
@@ -591,71 +552,6 @@ impl Agent {
         }
     }
 
-    pub(crate) fn instructions(&self) -> &'static str {
-        if self.alone { ALONE } else { PROMPT }
-    }
-
-    fn begin_with_instructions(&mut self) {
-        let now = self.instructions();
-        (self.meta.told.prompt, self.meta.told.instructions) = (now.into(), now.into());
-        (self.meta.told.tool, self.meta.told.tool_heard) = (bash::spec(), bash::spec());
-    }
-
-    /// Tells the model what a newer version of the program says. At the beginning it would cost the whole cache.
-    fn note_instructions(&mut self) {
-        let (now, tool, told) = (self.instructions(), bash::spec(), &mut self.meta.told);
-        let mut old = now.to_string();
-        // More than one needs who works alone does no harm.
-        if told.instructions != PROMPT {
-            old = std::mem::replace(&mut told.instructions, old);
-        }
-        if old == ALONE && !self.alone {
-            told.notes.push(format!("[harness] somebody is there to answer you from now on.\n{PERSON}"));
-            old = now.into();
-        }
-        let heard = std::mem::replace(&mut told.tool_heard, tool.clone());
-        if old != now || heard != tool {
-            told.notes.push(newer_instructions(&format!("{old}\n{heard:#}"), &format!("{now}\n{tool:#}")));
-        }
-    }
-
-    /// Where a change of the effort can be said inside the conversation it is, and what came before stays in the cache.
-    fn note_effort(&mut self) {
-        let wanted = self.model.effort(&self.effort);
-        if self.meta.told.effort.is_empty() || self.transcript.is_empty() {
-            self.meta.told.effort = wanted.into();
-        } else if self.model.effort_inside && self.transcript.effort().unwrap_or(self.first_effort().into()) != wanted {
-            self.transcript.push_effort(wanted);
-        }
-    }
-
-    /// The effort at the beginning of every request.
-    fn first_effort(&self) -> &str {
-        self.model.effort(if self.model.effort_inside { &self.meta.told.effort } else { &self.effort })
-    }
-
-    /// Tells the model which files are not as its context says, after the person took turns back.
-    fn note_stale(&mut self) {
-        let files = std::mem::take(&mut self.meta.told.stale);
-        if !files.is_empty() {
-            self.note(&format!("files that may no longer be as you know them: {}", listed(files)));
-        }
-    }
-
-    /// Tells the model something along with the person's next message.
-    pub fn note(&mut self, text: &str) {
-        self.meta.told.notes.push(format!("[harness] {text}"));
-    }
-
-    /// Tells the model about the sandbox again after something about it changed.
-    fn note_limits(&mut self) {
-        let limits = self.sandbox.describe();
-        if self.meta.told.limits != limits {
-            self.meta.told.notes.push(format!("[harness] sandbox: {limits}"));
-            self.meta.told.limits = limits;
-        }
-    }
-
     /// From now on the work may take this long, as when something else ends it then.
     pub fn limit_time(&mut self, limit: Duration) {
         (self.time, self.warned) = (Some((Instant::now(), limit)), false);
@@ -665,47 +561,13 @@ impl Agent {
         self.time.map(|(_, limit)| limit)
     }
 
-    /// Once a fifth of the time is left, the model hears it, so that the work is not cut off half done.
-    fn note_time(&mut self) {
-        let Some((begun, limit)) = self.time else { return };
-        let left = limit.saturating_sub(begun.elapsed());
-        if !self.warned && left <= limit / 5 {
-            self.warned = true;
-            let (left, all) = (minutes(left), minutes(limit));
-            self.note(&format!(
-                "{left} of {all} minutes are left. What you have by then should work and be where it belongs."
-            ));
-        }
-    }
-
-    /// What the model is told after every round. What it has cost is for the person: the model can do nothing about it.
-    /// How much more would fit is no reason to keep what is of no use, so that comes only when it gets tight.
-    fn status(&self, seconds: f64) -> String {
-        let time = match self.time {
-            Some((begun, limit)) => format!("{:.1} of {} min", begun.elapsed().as_secs_f64() / 60.0, minutes(limit)),
-            None => format!("{:.1} min", seconds / 60.0),
-        };
-        format!("{STATUS}{} tokens | {time}", grouped(self.meta.told.context))
-    }
-
-    fn flush_notes(&mut self) {
-        if !self.meta.told.notes.is_empty() {
-            let text = std::mem::take(&mut self.meta.told.notes).join("\n");
-            self.transcript.push_note(&text, self.model.system_notes);
-            self.log(Record::Note { text });
-        }
-    }
-
     fn adopt_edit(&mut self, by: By) -> io::Result<()> {
         let by_person = by == By::Person;
         let effort = self.transcript.effort();
         match self.transcript.adopt_edit(self.meta.told.context as usize, self.model.thinking)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
-                self.meta
-                    .told
-                    .notes
-                    .push(format!("[harness] the edit of your context was not used, the old one stays: {why}"));
+                self.note(&format!("the edit of your context was not used, the old one stays: {why}"));
                 self.log(Record::EditRefused { why: why.clone() });
                 self.emit(Event::EditRefused(why));
             }
@@ -723,9 +585,9 @@ impl Agent {
                 // Paid in full once more only if the cache would still have it.
                 let price = if self.cache_gone() { String::new() } else { self.price_of(&edit) };
                 let (now, before) = (grouped(self.meta.told.context), grouped(edit.tokens_before as u64));
-                self.meta.told.notes.push(match by {
+                self.note(&match by {
                     By::Rule(gone) => format!(
-                        "[harness] your context had grown too large, so {gone} were taken out: {before} -> about {now} \
+                        "your context had grown too large, so {gone} were taken out: {before} -> about {now} \
                          tokens. All that was said is still there, and so are your files. Go on from there, and look up \
                          again only what the next step cannot do without."
                     ),
@@ -733,12 +595,12 @@ impl Agent {
                         edit.summary = Some(text);
                         let next = if wanted { "" } else { " Go on with the next step." };
                         format!(
-                            "[harness] your summary is in use: {before} -> about {now} tokens.{next} What \
+                            "your summary is in use: {before} -> about {now} tokens.{next} What \
                              earlier commands printed is still in $EMPTINESS_SESSION/outputs."
                         )
                     }
                     _ => format!(
-                        "[harness] your edited context is in use: {} -> {} messages, about {now} tokens.{price}",
+                        "your edited context is in use: {} -> {} messages, about {now} tokens.{price}",
                         edit.messages_before, edit.messages_after,
                     ),
                 });
@@ -767,255 +629,5 @@ impl Agent {
             self.log(Record::Missed(miss.clone()));
             self.emit(Event::Missed(miss));
         }
-    }
-
-    /// One reply, through retries and through an edit that the API does not accept.
-    async fn request_reply(&mut self) -> io::Result<Result<Reply, End>> {
-        let (mut failed, mut unreached, mut lost, mut undone) = (0, 0, 0, None);
-        let (mut stripped, mut shortened) = (false, false);
-        loop {
-            if self.affordable() < SHORTEST {
-                let spent = self.meta.cost;
-                let why = format!("the rest of the budget does not pay for another request: ${spent:.2} are spent");
-                return Ok(Err(End::stopped(why)));
-            }
-            self.emit(Event::Thinking);
-            let started = Instant::now();
-            let failure = match self.send().await {
-                Some(Ok(reply)) => {
-                    if started.elapsed() < self.settings.lull {
-                        self.stalls = self.stalls.saturating_sub(1);
-                    }
-                    self.transcript.accepted()?;
-                    return Ok(Ok(reply));
-                }
-                Some(Err(failure)) => failure,
-                None => return Ok(Err(End::Interrupted)),
-            };
-            self.learn_from(&failure);
-            if failure.rejects_thinking() && !stripped {
-                stripped = true;
-                self.transcript.strip_thinking(0);
-                self.transcript.save()?;
-                continue;
-            }
-            if failure.context_full() && !std::mem::replace(&mut shortened, true) && self.shorten(true)? {
-                self.flush_notes();
-                self.transcript.save()?;
-                continue;
-            }
-            if failure.rejects_request() {
-                if let Some(edited) = self.roll_back(&failure)? {
-                    undone = Some(edited);
-                    continue;
-                }
-                // The context before the edit is refused as well, so it was not for the edit, which is good still.
-                if let Some((edited, context)) = undone.take() {
-                    self.transcript.replace(edited, true)?;
-                    self.meta.told.context = context;
-                }
-            }
-            let (tried, most) = match failure.status {
-                _ if failure.begun => (&mut lost, LOST),
-                0 => (&mut unreached, REACHES),
-                _ => (&mut failed, ATTEMPTS),
-            };
-            *tried += 1;
-            if !failure.retry || *tried == most || failure.context_full() || long_wait(&failure).is_some() {
-                return Ok(Err(explain(&failure)));
-            }
-            let wait = failure.retry_after.unwrap_or(self.settings.retry_after * (1 << (*tried - 1).min(5)));
-            self.log(Record::Retried { why: failure.text.clone(), wait: wait.as_secs_f64() });
-            self.emit(Event::Retrying { why: failure.text, wait });
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = self.cancel.cancelled() => return Ok(Err(End::Interrupted)),
-            }
-        }
-    }
-
-    /// How long the next reply may stand still: twice as long after each that did, until the service is quick again.
-    fn lull(&self) -> Duration {
-        self.settings.lull * (1 << self.stalls)
-    }
-
-    fn learn_from(&mut self, failure: &Failure) {
-        self.stalls = (self.stalls + u32::from(failure.stalled)).min(2);
-    }
-
-    /// How long a reply may be now. Many services refuse a request if the context and the longest reply together do not
-    /// fit into the window. A twentieth of it is left for what came since the context was counted.
-    fn longest_reply(&self) -> u32 {
-        let left = self.model.window.saturating_sub(self.meta.told.context + self.model.window / 20);
-        left.clamp(SHORTEST, self.model.max_tokens.max(SHORTEST as u32).into()).min(self.affordable()) as u32
-    }
-
-    /// How many tokens of a reply the rest of the budget pays for, once the context is sent.
-    fn affordable(&self) -> u64 {
-        let price = self.model.cost(&Usage { output: 1, ..Usage::default() });
-        let Some(budget) = self.settings.budget.filter(|_| price > 0.0) else { return u64::MAX };
-        let sending = self.model.cost(&self.sending());
-        ((budget - self.meta.cost - sending) / price) as u64 // nothing when it is less than that
-    }
-
-    /// The context as it was counted last, and whether the next request finds it in the cache.
-    fn sending(&self) -> Usage {
-        match self.meta.told.context {
-            0 => Usage { cache_write: self.transcript.tokens() as u64, ..Usage::default() },
-            context if self.edited || self.cache_gone() => Usage { cache_write: context, ..Usage::default() },
-            context => Usage { cache_read: context, ..Usage::default() },
-        }
-    }
-
-    /// Sends the context once. `None` when the person stopped it; what they could read until then is kept. A reply that did
-    /// not come to its end is paid for here.
-    async fn send(&mut self) -> Option<Result<Reply, Failure>> {
-        let (sent, read_at, started) = (self.transcript.items().len(), SystemTime::now(), Instant::now());
-        let (mut heard, mut thought_for) = (String::new(), Duration::ZERO);
-        let (spent, sending) = (Cell::new(None), self.sending());
-        // Where nobody watches, the record is all that shows later why the model did something.
-        let thoughts = self.alone;
-        let mut on = |delta: Delta| {
-            let _ = self.events.send(match delta {
-                Delta::Text(t) => {
-                    heard.push_str(&t);
-                    Event::Text(t)
-                }
-                Delta::Update(t) if !thoughts => Event::Update(t),
-                Delta::Update(t) | Delta::Thought(t) => {
-                    thought_for = started.elapsed();
-                    Event::Thought(t)
-                }
-                Delta::Command(t) => Event::Writing(t),
-                Delta::Alive => Event::Alive,
-            });
-        };
-        let request = Request {
-            model: Model { max_tokens: self.longest_reply(), ..self.model },
-            effort: self.first_effort(),
-            prompt: &self.meta.told.prompt,
-            tool: &self.meta.told.tool,
-            items: self.transcript.items(),
-            ends: &self.ends,
-            session: self.session.name(),
-            thoughts,
-            spent: &spent,
-            lull: self.lull(),
-        };
-        let reply = async {
-            let provider = self.accounts.provider(&self.model);
-            let auth = self.accounts.auth(&*provider).await?;
-            provider.send(&auth, request, &mut on).await
-        };
-        let outcome = tokio::select! {
-            outcome = reply => Some(outcome),
-            _ = self.cancel.cancelled() => None,
-        };
-        if !matches!(outcome, Some(Ok(_))) {
-            self.meta.cost += self.model.cost_so_far(spent.get(), sending);
-        }
-        match &outcome {
-            Some(Ok(reply)) => {
-                let tokens = reply.usage.cache_read + reply.usage.cache_write;
-                let ends = self.ends.clone();
-                self.cache_entry = (tokens > 0).then_some(CacheEntry { sent, ends, read_at, tokens, spent: 0.0 });
-                self.ends.push(sent);
-                if self.ends.len() > 3 {
-                    self.ends.remove(0);
-                }
-                let thoughts = thoughts || self.model.thinking != Thinking::Signed;
-                let seconds = thought_for.as_secs_f64();
-                let records = reply.message.iter().flat_map(|m| journal::of_reply(m, thoughts, seconds));
-                records.for_each(|record| self.log(record));
-            }
-            Some(Err(_)) => {}
-            None => {
-                if !heard.trim().is_empty() {
-                    self.transcript.push(said(heard.trim_end()));
-                    self.log(Record::Answer { text: heard });
-                }
-            }
-        }
-        outcome
-    }
-
-    /// Undoes an edit that the API refused. Returns the edited context, and how large it was.
-    fn roll_back(&mut self, failure: &Failure) -> io::Result<Option<(Vec<Raw>, u64)>> {
-        let edited = self.transcript.tokens() as u64;
-        let Some(items) = self.transcript.rollback()? else { return Ok(None) };
-        let undone = (items, self.meta.told.context);
-        self.meta.told.context = undone.1 * self.transcript.tokens() as u64 / edited.max(1);
-        self.meta.told.notes.push(format!(
-            "[harness] the API refused your edited context, so the last accepted one is back. What you did since then \
-             is missing from it, but its effects on disk remain. The error: {}",
-            failure.text
-        ));
-        self.flush_notes();
-        self.transcript.save()?;
-        self.log(Record::EditRefused { why: failure.text.clone() });
-        self.emit(Event::EditRefused(failure.text.clone()));
-        Ok(Some(undone))
-    }
-}
-
-/// Why a turn ended, for the person.
-fn explain(failure: &Failure) -> End {
-    if failure.context_full() {
-        return End::context_full();
-    }
-    let status = if failure.status > 200 { format!("HTTP {}: ", failure.status) } else { String::new() };
-    let wait = long_wait(failure).map(|wait| format!("\n{wait}")).unwrap_or_default();
-    End::Stopped { why: status + &failure.text + &wait, remedy: failure.remedy() }
-}
-
-/// When the work can go on, if the service asks for a longer wait than makes sense here.
-fn long_wait(failure: &Failure) -> Option<String> {
-    let minutes = failure.retry_after.filter(|wait| *wait > LONGEST_WAIT)?.as_secs().div_ceil(60);
-    let time = if minutes < 120 { format!("{minutes} minutes") } else { format!("{} hours", minutes.div_ceil(60)) };
-    Some(format!("It can go on in {time}, says the service."))
-}
-
-/// What the harness says where the person would, such as that a command is over. `None` when it is the person's.
-pub fn from_harness(text: &str) -> Option<&str> {
-    text.strip_prefix(HARNESS)
-}
-
-/// Names of files for the model, the first of them if there are many.
-fn listed(mut names: Vec<String>) -> String {
-    if names.len() > NAMED {
-        let more = format!("{} more", names.len() - NAMED);
-        names.truncate(NAMED);
-        names.push(more);
-    }
-    names.join(", ")
-}
-
-pub fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_newer_program_says_only_what_changed_in_its_instructions() {
-        assert!(PROMPT.starts_with(ALONE) && PROMPT.ends_with(PERSON));
-        let old = PROMPT.replacen("Every round", "Each round", 1);
-        let note = newer_instructions(&old, PROMPT);
-        assert!(note.len() < PROMPT.len() / 2, "{note}");
-        assert!(note.contains("\n-Each round") && note.contains("\n+Every round"), "{note}");
-        assert!(
-            newer_instructions("Old words.", PROMPT).ends_with(PROMPT),
-            "a diff as long as all of it is not shorter"
-        );
     }
 }

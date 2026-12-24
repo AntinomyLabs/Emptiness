@@ -1,7 +1,6 @@
 //! DeepSeek, through the interface it offers in the Claude Messages format.
 //! <https://api-docs.deepseek.com/guides/anthropic_api>
 
-use anthropic::ClientBuilder;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
@@ -12,8 +11,8 @@ use super::{
     names_another,
 };
 use crate::ask::Person;
-use crate::auth::{Auth, Key, Secret};
-use crate::transcript::{Raw, effort_in, role};
+use crate::auth::Auth;
+use crate::message::{Raw, effort_in, role};
 
 const ID: &str = "deepseek";
 const VARIABLE: &str = "DEEPSEEK_API_KEY";
@@ -84,8 +83,7 @@ impl DeepSeek {
     /// What the server says about the account. That is not under the address for the Messages format.
     async fn beside(&self, auth: &Auth, path: &str) -> Result<Value, Failure> {
         let base = self.base_url.trim_end_matches("/anthropic");
-        let builder = || ClientBuilder::new().base_url(base).max_redirects(0);
-        Ok(Connection::default().client(auth, builder)?.get::<Value>(path).timeout(PATIENCE).await?)
+        Ok(Connection::default().client_at(base, auth)?.get::<Value>(path).timeout(PATIENCE).await?)
     }
 }
 
@@ -105,11 +103,6 @@ impl Provider for DeepSeek {
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
         let text = "An API key from platform.deepseek.com. Usage is billed to that account.";
         Box::pin(ask_for_key(person, "sign in to DeepSeek", text))
-    }
-
-    fn ambient(&self) -> Option<Auth> {
-        let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
-        Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
     }
 
     fn elsewhere(&self) -> bool {
@@ -157,9 +150,7 @@ impl Provider for DeepSeek {
         on: &'a mut dyn FnMut(Delta),
     ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
-            // Not `from_env`, which would add what is meant for Anthropic. No redirects: the key stays with this server.
-            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
-            let call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body(
+            let call = self.connection.client_at(&self.base_url, auth)?.post("/v1/messages").json_body(&body(
                 &request,
                 json!({"type": "enabled"}),
                 true,
@@ -256,7 +247,7 @@ impl Conversation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{message, said};
+    use crate::message::{message, said};
 
     fn sent(items: &[Raw], system_notes: bool) -> Value {
         let pictures = Pictures::of(items, true);

@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::changes::Change;
+use crate::message::{Raw, from_harness, role, text_in, without_environment};
 use crate::picture;
 use crate::provider::{Remedy, Thinking, Usage};
 use crate::sandbox::Access;
-use crate::transcript::{Edit, Raw, role, text_in};
+use crate::transcript::Edit;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -94,18 +95,8 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remedy: Option<Remedy>,
     },
-    /// The files of the project around a turn, as trees in the repository of [`crate::undo`].
-    Changed {
-        before: String,
-        after: String,
-        since: u64,
-        /// Files that it changed and that were too large to be kept.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        large: Vec<PathBuf>,
-        /// Files that only the person could read before it, and that are gone or open now.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        closed: Vec<PathBuf>,
-    },
+    /// A turn changed files of the project.
+    Changed(Files),
     /// The turn may have changed files that could not be kept.
     Unkept {
         why: String,
@@ -121,6 +112,21 @@ pub enum Record {
     Redone {
         files: Vec<PathBuf>,
     },
+}
+
+/// The files of the project around a turn, as trees in the repository of [`crate::undo`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Files {
+    pub before: String,
+    pub after: String,
+    /// When the turn began, in seconds since 1970.
+    pub since: u64,
+    /// Those that it changed and that were too large to be kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub large: Vec<PathBuf>,
+    /// Those that only the person could read before it, and that are gone or open now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<PathBuf>,
 }
 
 /// What was sent before and had to be paid in full once more.
@@ -230,11 +236,10 @@ fn from_context(items: &[Raw], thinking: Thinking) -> Vec<Record> {
             }
         } else if role(item) == "user" {
             let blocks = blocks(v);
-            let text = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str());
-            let text = text.collect::<Vec<_>>().join("\n");
-            let text = text.rsplit_once("</environment>").map_or(text.as_str(), |t| t.1).trim();
+            let text = text_in(&v["content"]);
+            let text = without_environment(&text).trim();
             // An image the text does not name is something the model put there to look at.
-            let by_person = !text.starts_with("[harness]")
+            let by_person = from_harness(text).is_none()
                 && (!picture::named_in(text).is_empty() || blocks.iter().all(|b| b["type"] == "text"));
             if by_person && !text.is_empty() {
                 records.push(Record::Message { text: text.into() });
@@ -261,7 +266,7 @@ mod tests {
 
     use super::*;
     use crate::changes::Kind;
-    use crate::transcript::message;
+    use crate::message::message;
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("emptiness-journal-{name}-{}", std::process::id()));
@@ -296,6 +301,15 @@ mod tests {
         assert_eq!(again.read(), records);
         again.add(&Record::Interrupted).unwrap();
         assert_eq!(again.read().len(), records.len() + 1, "what was cut off takes nothing along");
+    }
+
+    #[test]
+    fn files_of_a_turn_are_read_as_they_were_always_written() {
+        let line = r#"{"after":"b","at":1,"before":"a","closed":["k"],"kind":"changed","since":7}"#;
+        let files = Files { before: "a".into(), after: "b".into(), since: 7, closed: vec!["k".into()], large: vec![] };
+        assert_eq!(serde_json::from_str::<Record>(line).unwrap(), Record::Changed(files.clone()));
+        let written = serde_json::to_value(Record::Changed(files)).unwrap();
+        assert_eq!(written, json!({"kind": "changed", "before": "a", "after": "b", "since": 7, "closed": ["k"]}));
     }
 
     #[test]

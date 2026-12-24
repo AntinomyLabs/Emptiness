@@ -16,7 +16,7 @@ use super::{
 };
 use crate::ask::Person;
 use crate::auth::{Auth, Key};
-use crate::transcript::{Raw, effort_in, role};
+use crate::message::{Raw, effort_in, role};
 
 const ID: &str = "claude";
 /// `thinking-binding-controls`: an invalid thinking block is dropped and reported instead of failing the request.
@@ -303,7 +303,7 @@ fn with_mark(mut v: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::message;
+    use crate::message::{message, raw};
 
     #[test]
     fn system_messages_and_cache_marks_on_the_wire() {
@@ -330,8 +330,7 @@ mod tests {
         assert_eq!(marks, [0, 3]);
         assert!(!roles(&send("claude-sonnet-5", &items)).contains(&"system".to_string()));
 
-        let effort =
-            crate::transcript::raw(&json!({"role": "system", "content": [], "output_config": {"effort": "low"}}));
+        let effort = raw(&json!({"role": "system", "content": [], "output_config": {"effort": "low"}}));
         let items =
             [&items[..1], std::slice::from_ref(&effort), &items[1..3], std::slice::from_ref(&effort), &items[3..4]]
                 .concat();

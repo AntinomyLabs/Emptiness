@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::jobs::Job;
+use crate::message::without_environment;
 use crate::picture;
 use crate::programs;
 use crate::provider::Usage;
@@ -242,8 +243,7 @@ fn first_words(session: &Session) -> String {
     let context: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
     let content = &context["messages"][0]["content"];
     let text = content.as_str().or(content[0]["text"].as_str()).unwrap_or_default();
-    let text = text.rsplit_once("</environment>").map_or(text, |t| t.1);
-    text.split_whitespace().take(40).collect::<Vec<_>>().join(" ")
+    without_environment(text).split_whitespace().take(40).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

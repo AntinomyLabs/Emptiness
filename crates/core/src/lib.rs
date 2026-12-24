@@ -17,18 +17,18 @@ pub mod sandbox;
 pub mod session;
 pub mod variables;
 
-// Of these an interface needs no more than is named below. The tests look into three of them.
+// Of these an interface needs no more than is named below. The tests look into two of them.
 mod ask;
 mod edit;
 mod jobs;
 mod journal;
 mod look;
 #[doc(hidden)]
+pub mod message;
 #[doc(hidden)]
 pub mod search;
 mod shorten;
-#[doc(hidden)]
-pub mod transcript;
+mod transcript;
 mod undo;
 
 pub use agent::{Agent, Answer, Aside, End, Event, Inbox, Look, Meter, Progress, Settings};

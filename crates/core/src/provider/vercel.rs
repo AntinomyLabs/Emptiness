@@ -3,7 +3,6 @@
 
 use std::cmp::Reverse;
 
-use anthropic::ClientBuilder;
 use serde_json::{Value, json};
 
 use super::deepseek::{self, DEEPSEEK};
@@ -14,7 +13,7 @@ use super::{
     names_another,
 };
 use crate::ask::Person;
-use crate::auth::{Auth, Key, Secret};
+use crate::auth::Auth;
 
 const ID: &str = "vercel";
 const VARIABLE: &str = "AI_GATEWAY_API_KEY";
@@ -81,11 +80,6 @@ impl Provider for Vercel {
         Box::pin(ask_for_key(person, "sign in to Vercel AI Gateway", text))
     }
 
-    fn ambient(&self) -> Option<Auth> {
-        let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
-        Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
-    }
-
     fn elsewhere(&self) -> bool {
         names_another(OTHER_URL, "ai-gateway.vercel.sh")
     }
@@ -93,8 +87,8 @@ impl Provider for Vercel {
     /// Claude models are left out: what they need to find a conversation in the cache is not sent here.
     fn list<'a>(&'a self, auth: &'a Auth) -> BoxFuture<'a, Result<Vec<Listed>, Failure>> {
         Box::pin(async move {
-            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
-            let list = self.connection.client(auth, builder)?.get::<Value>("/v1/models").timeout(PATIENCE).await?;
+            let list =
+                self.connection.client_at(&self.base_url, auth)?.get::<Value>("/v1/models").timeout(PATIENCE).await?;
             let mut all: Vec<&Value> = list["data"].as_array().into_iter().flatten().collect();
             all.sort_by_key(|m| Reverse(m["released"].as_u64()));
             Ok(all.into_iter().filter_map(read).collect())
@@ -112,9 +106,8 @@ impl Provider for Vercel {
         on: &'a mut dyn FnMut(Delta),
     ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
-            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
             let body = deepseek::body(&request, json!({"type": "adaptive"}), true);
-            let mut call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
+            let mut call = self.connection.client_at(&self.base_url, auth)?.post("/v1/messages").json_body(&body);
             // Without it, requests of one conversation may go where its cache is not.
             if !request.session.is_empty() {
                 call = call.header("x-session-affinity", request.session);

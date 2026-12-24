@@ -3,7 +3,6 @@
 
 use std::sync::LazyLock;
 
-use anthropic::ClientBuilder;
 use serde_json::json;
 
 use super::deepseek::{self, DEEPSEEK};
@@ -11,7 +10,7 @@ use super::list::forever;
 use super::messages::{Connection, address};
 use super::{BoxFuture, Delta, EFFORTS, Failure, Listed, Model, Provider, Reply, Request, SignIn, ask_for_key};
 use crate::ask::Person;
-use crate::auth::{Auth, Key, Secret};
+use crate::auth::{Auth, Key};
 
 const ID: &str = "server";
 pub const VARIABLE: &str = "EMPTINESS_SERVER_API_KEY";
@@ -92,11 +91,6 @@ impl Provider for Server {
         Box::pin(ask_for_key(person, "sign in to your own server", "The API key that the server wants."))
     }
 
-    fn ambient(&self) -> Option<Auth> {
-        let key = std::env::var(VARIABLE).ok().filter(|k| !k.is_empty())?;
-        Some(Auth { key: Key::Api(Secret::new(key)), source: VARIABLE.into() })
-    }
-
     /// It is always the environment that names it.
     fn elsewhere(&self) -> bool {
         true
@@ -118,11 +112,10 @@ impl Provider for Server {
         on: &'a mut dyn FnMut(Delta),
     ) -> BoxFuture<'a, Result<Reply, Failure>> {
         Box::pin(async move {
-            let builder = || ClientBuilder::new().base_url(&self.base_url).max_redirects(0);
             // DeepSeek wants thoughts in every reply. Claude refuses empty ones, and it may be behind a gateway.
             let always = request.model.id.to_lowercase().contains("deepseek");
             let body = deepseek::body(&request, json!({"type": "adaptive"}), always);
-            let mut call = self.connection.client(auth, builder)?.post("/v1/messages").json_body(&body);
+            let mut call = self.connection.client_at(&self.base_url, auth)?.post("/v1/messages").json_body(&body);
             // Some look for the key in the one header, some in the other. The SDK adds none where there is one.
             if let Key::Api(key) = &auth.key {
                 call = call.header("x-api-key", key.reveal());

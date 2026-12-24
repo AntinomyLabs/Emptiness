@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::messages::{Pictures, cache_points, parse, used_up};
 use super::{Failure, Request};
-use crate::transcript::{Raw, effort_in, role};
+use crate::message::{Raw, effort_in, role};
 
 #[derive(Serialize)]
 pub struct Body<'a> {

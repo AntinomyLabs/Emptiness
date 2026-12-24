@@ -8,8 +8,7 @@ use std::slice::from_ref;
 
 use serde_json::{Value, json};
 
-use crate::agent::{ENDED, HARNESS, RAN, STATUS};
-use crate::transcript::{Raw, effort_in, message, raw, role, size, text_in};
+use crate::message::{ENDED, HARNESS, RAN, Raw, STATUS, effort_in, message, raw, role, size, text_in};
 
 /// In characters. What is shorter stays as it is.
 const SHORT: usize = 500;

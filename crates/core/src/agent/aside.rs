@@ -14,9 +14,10 @@ use super::reader::{LOOKS, Reader};
 use crate::ask::Person;
 use crate::auth::Accounts;
 use crate::bash;
+use crate::message::{Raw, from_person, handed_over, message, role, said};
 use crate::provider::{Delta, Failure, LONG_LULL, Model, Remedy, Reply, Request, Stop, Usage};
 use crate::session::name_of;
-use crate::transcript::{Raw, from_person, handed_over, message, read, role, said};
+use crate::transcript::read;
 
 const ASIDE: &str = "[harness] a question on the side. Answer it from what you know, briefly, and run no command: none \
                      would be run. Others may follow it. What you were doing goes on afterwards, and nothing of this will \

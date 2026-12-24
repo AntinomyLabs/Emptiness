@@ -1,5 +1,6 @@
 //! Runs what the model asks for, inside the sandbox unless the person allows more.
 
+use std::ffi::OsString;
 use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -7,17 +8,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use serde_json::{Value, json};
+use tokio::process::Command;
 
 use super::long::{Long, enough};
-use super::{Agent, End, Event, RAN};
+use super::{Agent, End, Event};
 use crate::bash;
 use crate::changes::Snapshot;
 use crate::journal::{Finished, Record};
+use crate::message::RAN;
 use crate::picture;
 use crate::programs;
 use crate::provider::Call;
-use crate::sandbox::{Access, Mode, Search};
+use crate::sandbox::{Access, Mode, Sandbox, Search};
 use crate::search;
+use crate::session::Session;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
 /// Said and offered before the first search of a session.
@@ -199,13 +203,8 @@ impl Agent {
         }
         // The person has their own programs, wherever they are.
         let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
-        let line = with_programs(self.session.home(), &found_in.to_string_lossy(), &input.command);
-        let outcome = match self.sandbox.command(&line, access, &self.session.dir) {
-            Ok(mut command) => {
-                command
-                    .current_dir(&self.session.cwd)
-                    .env("EMPTINESS_SESSION", &self.session.dir)
-                    .env("PATH", found_in);
+        let outcome = match ready(&self.sandbox, &self.session, &input.command, access, found_in) {
+            Ok(command) => {
                 let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
                 let enough = async {
                     if by_person {
@@ -403,9 +402,23 @@ pub(super) fn with_pictures(text: String, pictures: &[PathBuf]) -> Value {
     [json!({"type": "text", "text": text})].into_iter().chain(shown).collect()
 }
 
+/// A command that can start, with what it may do and where its programs are found.
+pub(super) fn ready(
+    sandbox: &Sandbox,
+    session: &Session,
+    command: &str,
+    access: Option<Access>,
+    found_in: OsString,
+) -> io::Result<Command> {
+    let line = with_programs(session.home(), &found_in.to_string_lossy(), command);
+    let mut command = sandbox.command(&line, access, &session.dir)?;
+    command.current_dir(&session.cwd).env("EMPTINESS_SESSION", &session.dir).env("PATH", found_in);
+    Ok(command)
+}
+
 /// The command, with programs looked for where this one finds them, and in its own folder. A login shell puts its
 /// folders first, or sets all of them anew: then the tools of an image or an active environment would be out of reach.
-pub(super) fn with_programs(home: &Path, path: &str, command: &str) -> String {
+fn with_programs(home: &Path, path: &str, command: &str) -> String {
     let quoted = |text: &str| text.replace('\'', r"'\''");
     let own = quoted(&home.join("bin").display().to_string());
     let path = if path.is_empty() { String::new() } else { format!("'{}':", quoted(path)) };

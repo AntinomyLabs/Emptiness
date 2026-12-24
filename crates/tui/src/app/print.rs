@@ -429,7 +429,7 @@ impl<W: Write> App<W> {
                 Record::Began { .. }
                 | Record::Note { .. }
                 | Record::Retried { .. }
-                | Record::Changed { .. }
+                | Record::Changed(_)
                 | Record::Unkept { .. }
                 | Record::Ended => {}
             }
