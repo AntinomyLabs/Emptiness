@@ -188,7 +188,7 @@ When a command needs more, you see the full command and the reason, and can allo
 
 A command can leave something running, such as a development server: later commands can use it, and the agent can end it when it is no longer needed. The status line counts these jobs, `/jobs` lists and ends them, and when you quit you are asked whether they should go on. A program that makes itself a daemon is not among them: it goes on until someone ends it.
 
-A command that takes longer than two minutes does not hold anything up: it goes on, and the agent sees what it has printed so far and decides whether to wait, to do something else or to end it. If you send a message while a command runs, the agent reads it after a few seconds and the command goes on. The agent can also end its turn in the meantime. It continues by itself when the command is over. A command that has printed more than a gigabyte is ended.
+A command that takes longer than two minutes does not hold anything up: it goes on, and the agent sees what it has printed so far, and how long ago that was if it has gone quiet, and decides whether to wait, to do something else or to end it. If you send a message while a command runs, the agent reads it after a few seconds and the command goes on. The agent can also end its turn in the meantime. It continues by itself when the command is over. A command that has printed more than a gigabyte is ended.
 
 In `yolo` mode there is no sandbox and nothing is asked. Use it only where nothing can be lost, such as in a virtual machine. It ends when you type `/yolo` again or leave the program.
 

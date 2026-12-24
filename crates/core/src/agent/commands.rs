@@ -91,11 +91,16 @@ impl Agent {
         Ok((results.into(), stopped))
     }
 
+    /// How long a call waits, for a command or for what an earlier one left running.
+    pub(super) fn patience(&self, input: &bash::Input) -> Duration {
+        input.timeout_s.map_or(self.settings.patience, |most| self.settings.patience.min(Duration::from_secs(most)))
+    }
+
     /// Runs the command of a call, once what it waits for has ended. What that printed is told whatever comes of the
     /// command: nobody tells it again.
     async fn run_call(&mut self, input: &bash::Input, number: usize) -> Outcome {
         let Some(id) = input.wait else { return self.run_command(input, number).await };
-        let waited = match self.wait_for(id, &input.description).await {
+        let waited = match self.wait_for(id, input).await {
             Outcome::Ran(text, _) if !input.command.trim().is_empty() => text + "\n",
             outcome => return outcome,
         };
@@ -146,7 +151,7 @@ impl Agent {
                 match out.rest {
                     Some(running) => {
                         self.long.push(Long { command: input.command.clone(), running });
-                        Outcome::GoesOn(out.text)
+                        Outcome::GoesOn(out.text + &self.meanwhile(out.session))
                     }
                     None => Outcome::Ran(out.text + &left.unwrap_or_default(), pictures),
                 }
@@ -205,7 +210,7 @@ impl Agent {
         let found_in = self.sandbox.path_for(access.filter(|_| !by_person));
         let outcome = match ready(&self.sandbox, &self.session, &input.command, access, found_in) {
             Ok(command) => {
-                let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
+                let (cancel, enough) = (self.cancel.clone(), enough(self.patience(input), self.inbox.clone()));
                 let enough = async {
                     if by_person {
                         pending().await // whoever runs it themself sees it, and can stop it
@@ -214,7 +219,7 @@ impl Agent {
                 };
                 let (searches, session, refused) =
                     (self.searches.clone(), self.session.dir.clone(), self.no_search(access));
-                let running = bash::run(command, input.timeout_s, enough, path, &cancel);
+                let running = bash::run(command, enough, path, &cancel);
                 self.keeping_cache(searches.during(&session, refused, running)).await
             }
             Err(e) => Err(e),

@@ -21,6 +21,8 @@ use crate::sandbox::Access;
 /// How long a call waits for a command. One that takes longer goes on, and the model decides what to do about it.
 pub const PATIENCE: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT_S: u64 = 86_400;
+/// A command that has printed nothing for so long may be stuck, and the model is told. Many are only slow.
+const QUIET: Duration = Duration::from_secs(30);
 /// In bytes. A command that has printed more most likely never ends, and would fill the disk.
 const MOST_PRINTED: u64 = 1 << 30;
 /// How much of an output the model is shown. The middle of a longer one is left out: it stays in the file, where the
@@ -41,6 +43,7 @@ pub struct Input {
     pub command: String,
     #[serde(default)]
     pub description: String,
+    /// How long the call waits, if that is to be shorter. Nothing ends when it is over.
     pub timeout_s: Option<u64>,
     /// What the command needs beyond the sandbox, and why.
     pub access: Option<Access>,
@@ -100,18 +103,23 @@ pub fn spec() -> Value {
         "name": "bash",
         "description": format!(
             "Run a command with bash -lc in the working directory. Returns stdout and stderr together, and the exit \
-             code. A call returns after {patience} seconds at the latest: a command that takes longer goes on, and \
-             you get what it printed so far and its number. So run a long one as it is, without a timeout to make it \
-             fit, and let it print how far it is. Start a server, and whatever has to go on when you are done, \
-             detached, logging to a file: nohup CMD > LOG 2>&1 &. What is left running is reported with its number. \
+             code. A call returns after {patience} seconds at the latest: a command that takes longer goes on. You get \
+             what it printed so far and its number, and the rest by itself once it is over. So run a long one as it is, \
+             not detached and with no `timeout` before it, and let it print how far it is. Detach only a server, and what has to go on when you are \
+             done, logging to a file: nohup CMD > LOG 2>&1 &. What is left running is reported with its number. \
              Of an output over {shown} bytes the middle is left out, and you are told which lines, and where all of it is."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_s": {"type": "integer", "description": "for a command that may hang: it is killed \
-                              after this many seconds, with everything it started"},
+                "timeout_s": {
+                    "type": "integer",
+                    "description": format!(
+                        "to wait for less than {patience} seconds, as for a command that may hang. It is not killed then, \
+                         but goes on: end it with stop when it is of no use."
+                    )
+                },
                 "description": {
                     "type": "string",
                     "description": "what the command does, in a few plain words, in the person's language"
@@ -186,12 +194,11 @@ impl Output {
 /// it was cancelled.
 pub async fn run(
     command: Command,
-    timeout_s: Option<u64>,
     enough: impl Future<Output = ()>,
     out: &Path,
     cancel: &Cancel,
 ) -> io::Result<Option<Output>> {
-    match Running::start(command, timeout_s, out)?.wait(enough, cancel).await? {
+    match Running::start(command, MAX_TIMEOUT_S, out)?.wait(enough, cancel).await? {
         Waited::For(output) => Ok(Some(output)),
         Waited::Cancelled(running) => {
             kill(running.session);
@@ -212,7 +219,7 @@ pub async fn run_within(command: Command, limit: u64, out: &Path) -> io::Result<
             }
         }
     }
-    let running = Running::start(command, Some(limit), out)?;
+    let running = Running::start(command, limit, out)?;
     let _ends = Ends(running.session);
     match running.wait(std::future::pending(), &Cancel::new()).await? {
         Waited::For(output) => Ok(output),
@@ -247,7 +254,8 @@ pub enum Waited {
 }
 
 impl Running {
-    fn start(mut command: Command, timeout_s: Option<u64>, out: &Path) -> io::Result<Self> {
+    /// It is killed after `limit` seconds, with everything it started.
+    fn start(mut command: Command, limit: u64, out: &Path) -> io::Result<Self> {
         let started = Instant::now();
         let file = File::create(out)?;
         command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file.try_clone()?);
@@ -262,7 +270,6 @@ impl Running {
         let session = group.0;
         // On its own, so that the time limit holds and the end is noticed while nobody waits.
         let ending = tokio::spawn(async move {
-            let limit = Duration::from_secs(timeout_s.unwrap_or(MAX_TIMEOUT_S));
             let too_much = async {
                 while !file.metadata().is_ok_and(|about| about.len() > MOST_PRINTED) {
                     sleep(Duration::from_secs(1)).await;
@@ -270,7 +277,7 @@ impl Running {
             };
             let ended = tokio::select! {
                 status = child.wait() => Ok(status?),
-                _ = sleep(limit) => Err("timeout"),
+                _ = sleep(Duration::from_secs(limit)) => Err("timeout"),
                 _ = too_much => Err("too much output"),
             };
             let (status, killed) = match ended {
@@ -309,9 +316,9 @@ impl Running {
         let Some(Ended { code, signal, killed, took }) = ended else {
             let took = self.started.elapsed();
             text += &format!(
-                "[not over after {:.0}s: it goes on as {session}. Give bash that number as `wait` to wait for it, or as \
-                 `stop` to end it]",
-                took.as_secs_f64()
+                "[not over after {:.0}s{}: it goes on as {session}]",
+                took.as_secs_f64(),
+                quiet(&self.output, took)
             );
             let output = Output { text, code: None, killed: None, took, session, rest: Some(self) };
             return Ok(Waited::For(output));
@@ -427,6 +434,16 @@ fn lines_in(path: &Path, from: u64, to: u64) -> io::Result<usize> {
     }
 }
 
+/// How long a command that has run for so long has printed nothing, if that is worth a word.
+fn quiet(output: &Path, ran: Duration) -> String {
+    let Ok(file) = output.metadata() else { return String::new() };
+    if file.len() == 0 {
+        return if ran < QUIET { String::new() } else { ", without any output".into() };
+    }
+    let since = file.modified().ok().and_then(|at| at.elapsed().ok()).unwrap_or_default();
+    if since < QUIET { String::new() } else { format!(", the last output {}s ago", since.as_secs()) }
+}
+
 /// The last lines of an output that is still being written, for a display.
 pub fn last_lines(path: &Path, count: usize) -> Vec<String> {
     let read = || -> io::Result<Vec<u8>> {
@@ -453,12 +470,17 @@ mod tests {
 
     use super::*;
 
-    async fn sh(name: &str, command: &str, timeout_s: Option<u64>, cancel: &Cancel) -> Option<Output> {
+    fn ready(name: &str, command: &str) -> (Command, PathBuf) {
         let dir = std::env::temp_dir().join(format!("emptiness-bash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut bash = Command::new("bash");
         bash.args(["-c", command]).current_dir(&dir);
-        run(bash, timeout_s, pending(), &dir.join(name), cancel).await.unwrap()
+        (bash, dir.join(name))
+    }
+
+    async fn sh(name: &str, command: &str, cancel: &Cancel) -> Option<Output> {
+        let (bash, out) = ready(name, command);
+        run(bash, pending(), &out, cancel).await.unwrap()
     }
 
     #[test]
@@ -491,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn output_and_exit_code() {
-        let out = sh("a", "echo out; echo err >&2; exit 3", None, &Cancel::new()).await.unwrap();
+        let out = sh("a", "echo out; echo err >&2; exit 3", &Cancel::new()).await.unwrap();
         assert_eq!(out.code, Some(3));
         assert!(out.text.starts_with("out\nerr\n[exit 3, "), "{}", out.text);
     }
@@ -499,7 +521,8 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_kills_everything_the_command_started() {
         let started = Instant::now();
-        let out = sh("b", "(sleep 30; echo late) & sleep 30", Some(1), &Cancel::new()).await.unwrap();
+        let (bash, out) = ready("b", "(sleep 30; echo late) & sleep 30");
+        let out = run_within(bash, 1, &out).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(out.text.ends_with("[killed after 1s, with its background jobs: timeout]"));
         assert_eq!(out.result(), "timeout");
@@ -509,22 +532,18 @@ mod tests {
     async fn a_command_that_prints_without_end_is_killed() {
         // A gigabyte that takes no room on the disk: nothing is written before its last part.
         let line = "dd if=/dev/zero bs=1048576 count=1 seek=1024 2> /dev/null; sleep 30";
-        let out = sh("much", line, Some(20), &Cancel::new()).await.unwrap();
+        let out = sh("much", line, &Cancel::new()).await.unwrap();
         assert!(out.text.ends_with("s, with its background jobs: too much output]") && out.failed());
         assert_eq!(out.result(), "too much output");
     }
 
-    /// Detached from the call, but not from its time limit: that is why the model is told what a timeout took along.
     #[tokio::test]
-    async fn a_job_outlives_its_call_unless_the_call_runs_out_of_time() {
-        let late = |name: &str| std::env::temp_dir().join(format!("emptiness-bash-{}/{name}", std::process::id()));
-        let job = |name: &str| format!("nohup sh -c 'sleep 1.5; echo > {name}' > /dev/null 2>&1 &");
-        let (ended, out) = (job("ended"), job("out") + " sleep 30");
-        let never = Cancel::new();
-        tokio::join!(sh("e", &ended, None, &never), sh("f", &out, Some(1), &never));
-        assert!(!late("ended").exists(), "the call did not wait for its job");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(late("ended").exists() && !late("out").exists());
+    async fn a_job_outlives_its_call() {
+        let late = std::env::temp_dir().join(format!("emptiness-bash-{}/ended", std::process::id()));
+        sh("e", "nohup sh -c 'sleep 0.5; echo > ended' > /dev/null 2>&1 &", &Cancel::new()).await;
+        assert!(!late.exists(), "the call did not wait for its job");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(late.exists());
     }
 
     #[tokio::test]
@@ -532,22 +551,35 @@ mod tests {
         let late = std::env::temp_dir().join(format!("emptiness-bash-{}/late", std::process::id()));
         // `timeout` makes one on Linux. The job starts others all the time, for longer than this test takes.
         let job = "sh -c 'for i in $(seq 50); do (sleep 1; echo > late) & sleep 0.2; done'";
-        assert!(sh("g", &format!("set -m; {job} & wait"), Some(1), &Cancel::new()).await.unwrap().killed.is_some());
+        let (bash, out) = ready("g", &format!("set -m; {job} & wait"));
+        assert!(run_within(bash, 1, &out).await.unwrap().killed.is_some());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _ = std::fs::remove_file(&late); // the first may have been done by then
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(!late.exists());
     }
 
+    #[test]
+    fn a_command_that_printed_nothing_for_long_is_told_from_one_that_does() {
+        let path = std::env::temp_dir().join(format!("emptiness-bash-{}-quiet", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let ran = Duration::from_secs(120);
+        assert_eq!(quiet(&path, Duration::from_secs(5)), "", "it has only begun");
+        assert_eq!(quiet(&path, ran), ", without any output");
+        std::fs::write(&path, "compiling\n").unwrap();
+        assert_eq!(quiet(&path, ran), "", "it is at work");
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(110)).unwrap();
+        assert_eq!(quiet(&path, ran), ", the last output 110s ago");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(quiet(&path, ran), "");
+    }
+
     #[tokio::test]
     async fn a_command_that_takes_longer_goes_on_and_can_be_waited_for() {
         let file = std::env::temp_dir().join(format!("emptiness-bash-{}-long", std::process::id()));
         let never = Cancel::new();
-        let long = async |line: &str, timeout_s| {
-            let mut bash = Command::new("bash");
-            bash.args(["-c", line]);
-            run(bash, timeout_s, sleep(Duration::from_millis(900)), &file, &never).await.unwrap().unwrap()
-        };
+        let mut bash = Command::new("bash");
+        bash.args(["-c", "echo one; sleep 2; echo two; exit 3"]);
         let wait = async |running: Running, patience_ms| match running
             .wait(sleep(Duration::from_millis(patience_ms)), &never)
             .await
@@ -556,27 +588,20 @@ mod tests {
             Waited::For(output) => output,
             Waited::Cancelled(_) => panic!("nobody did"),
         };
-        let mut out = long("echo one; sleep 2; echo two; exit 3", None).await;
+        let mut out = run(bash, sleep(Duration::from_millis(900)), &file, &never).await.unwrap().unwrap();
         assert!(out.text.starts_with("one\n[not over after 1s: it goes on as "), "{}", out.text);
         assert!(out.result() == "running" && !out.failed());
         out = wait(out.rest.unwrap(), 10).await;
         assert!(out.text.starts_with("[not over after "), "what was shown is not shown again: {}", out.text);
         out = wait(out.rest.unwrap(), 20_000).await;
         assert!(out.text.starts_with("two\n[exit 3, ") && out.failed() && out.rest.is_none(), "{}", out.text);
-
-        // Its time limit holds while nobody waits.
-        out = long("sleep 30", Some(2)).await;
-        let running = out.rest.unwrap();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(alive_in(running.session).is_empty());
-        assert_eq!(wait(running, 20_000).await.killed, Some("timeout"));
     }
 
     #[tokio::test]
     async fn cancelling_returns_at_once() {
         let cancel = Cancel::new();
         let other = cancel.clone();
-        let (out, ()) = tokio::join!(sh("c", "sleep 30", None, &cancel), async move {
+        let (out, ()) = tokio::join!(sh("c", "sleep 30", &cancel), async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             other.cancel();
         });
@@ -585,12 +610,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_output_keeps_its_ends() {
-        let out = sh("d", "echo first; yes x | head -c 3000000; echo last", None, &Cancel::new()).await.unwrap();
+        let out = sh("d", "echo first; yes x | head -c 3000000; echo last", &Cancel::new()).await.unwrap();
         assert!(out.text.len() < SHOWN_BYTES as usize + 500);
         assert!(
             out.text.starts_with("first\n") && out.text.contains("bytes) left out") && out.text.contains("last\n[")
         );
-        let out = sh("line", "printf 'first\\n%060000d\\nlast' 0", None, &Cancel::new()).await.unwrap();
+        let out = sh("line", "printf 'first\\n%060000d\\nlast' 0", &Cancel::new()).await.unwrap();
         let left_out = format!("0\n[... {} bytes left out; all of it: ", 60_011 - SHOWN_BYTES);
         assert!(out.text.contains(&left_out), "{}", &out.text[16_000..16_200]);
     }
@@ -600,7 +625,7 @@ mod tests {
     #[tokio::test]
     async fn chinese_is_cut_between_its_lines() {
         let line = "这一行是中文，用来看截断的地方。";
-        let out = sh("chinese", &format!("yes {line} | head -n 1000"), None, &Cancel::new()).await.unwrap();
+        let out = sh("chinese", &format!("yes {line} | head -n 1000"), &Cancel::new()).await.unwrap();
         assert!(out.text.len() < SHOWN_BYTES as usize + 500 && !out.text.contains('\u{fffd}'));
         let whole = |l: &&str| **l == *line;
         assert_eq!(out.text.lines().filter(whole).count(), out.text.lines().filter(|l| l.contains("中文")).count());
@@ -609,7 +634,7 @@ mod tests {
     /// The model reads what is missing by the numbers of its lines.
     #[tokio::test]
     async fn what_is_left_out_is_named_by_its_lines() {
-        let out = sh("lines", "seq 1 20000", None, &Cancel::new()).await.unwrap();
+        let out = sh("lines", "seq 1 20000", &Cancel::new()).await.unwrap();
         let (first, rest) = out.text.split_once("\n[... lines ").unwrap();
         let (range, rest) = rest.split_once(" (").unwrap();
         let (from, to) = range.split_once(" to ").unwrap();

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 use super::commands::{Outcome, for_model};
+use super::jobs::waiting_for;
 use super::{Agent, Event, Inbox};
-use crate::bash::{Running, Waited};
+use crate::bash::{Input, Running, Waited};
 use crate::jobs::Job;
 use crate::journal::{Finished, Record};
 use crate::message::{ENDED, HARNESS};
@@ -26,7 +27,8 @@ pub(super) struct Long {
 
 impl Agent {
     /// Waits for something that commands left running, named by the number of any process in it.
-    pub(super) async fn wait_for(&mut self, id: i32, description: &str) -> Outcome {
+    pub(super) async fn wait_for(&mut self, id: i32, input: &Input) -> Outcome {
+        let (description, patience) = (&*input.description, self.patience(input));
         let job = self.jobs().iter().find(|job| job.processes().iter().any(|p| p.id == id)).cloned();
         let session = job.as_ref().map_or(id, Job::session);
         let long = self.long.iter().position(|long| long.running.session == session).map(|at| self.long.remove(at));
@@ -34,11 +36,11 @@ impl Agent {
         let outcome = match (long, job) {
             (Some(long), _) => {
                 self.show_waiting(&long.command, description, &long.running.output);
-                self.wait_for_command(id, long, description).await
+                self.wait_for_command(id, long, description, patience).await
             }
             (None, Some(job)) => {
                 self.show_waiting(&job.command, description, Path::new(""));
-                let (outcome, result) = self.wait_for_job(id, &job).await;
+                let (outcome, result) = self.wait_for_job(id, &job, patience).await;
                 self.show_waited(id, &job.command, description, result, begun.elapsed(), None);
                 outcome
             }
@@ -48,10 +50,10 @@ impl Agent {
         outcome
     }
 
-    async fn wait_for_command(&mut self, id: i32, long: Long, description: &str) -> Outcome {
+    async fn wait_for_command(&mut self, id: i32, long: Long, description: &str, patience: Duration) -> Outcome {
         let Long { command, running } = long;
         let (output, begun) = (running.output.clone(), Instant::now());
-        let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
+        let (cancel, enough) = (self.cancel.clone(), enough(patience, self.inbox.clone()));
         let (searches, session, refused) = (self.searches.clone(), self.session.dir.clone(), self.no_search(None));
         let waiting = searches.during(&session, refused, running.wait(enough, &cancel));
         let (outcome, result) = match self.keeping_cache(waiting).await {
@@ -64,7 +66,7 @@ impl Agent {
                 match out.rest.take() {
                     Some(running) => {
                         self.long.push(Long { command: command.clone(), running });
-                        (Outcome::GoesOn(out.text), result)
+                        (Outcome::GoesOn(out.text + &self.meanwhile(out.session)), result)
                     }
                     None => {
                         let left = self.remember_job(&command, out.session).await;
@@ -78,20 +80,35 @@ impl Agent {
         outcome
     }
 
+    /// What the model does best while a command goes on. Some start it a second time, or look at it every few seconds.
+    pub(super) fn meanwhile(&self, id: i32) -> String {
+        let idle = match self.alone {
+            true => format!("call bash with {}", waiting_for(id)), // it would be ended with the turn
+            false => "end your turn: you go on by yourself then".into(),
+        };
+        // In the line that says that it goes on: only the last one stays when an old output is taken out.
+        format!(
+            " [Do not start it again, nor look at it again and again: you get the rest when it is over. Do meanwhile \
+             what does not need it. With nothing left to do, {idle}. One that hangs is never over: call bash with \
+             \"stop\": [{id}] to end it]"
+        )
+    }
+
     /// One that was detached prints to a file of its own, and its exit code is lost.
-    async fn wait_for_job(&mut self, id: i32, job: &Job) -> (Outcome, &'static str) {
-        let (cancel, enough) = (self.cancel.clone(), enough(self.settings.patience, self.inbox.clone()));
+    async fn wait_for_job(&mut self, id: i32, job: &Job, patience: Duration) -> (Outcome, &'static str) {
+        let (cancel, enough) = (self.cancel.clone(), enough(patience, self.inbox.clone()));
         let over = async {
             while job.is_running() {
                 sleep(LOOK_EVERY).await;
             }
         };
+        let not_yet = format!("[{id} is not over yet, and goes on. Call bash with {} to wait on]", waiting_for(id));
         let waiting = async {
             tokio::select! {
                 biased;
                 _ = over => (Outcome::Ran(format!("[{id} has ended]"), Vec::new()), "over"),
                 _ = cancel.cancelled() => (Outcome::Stopped(INTERRUPTED.into()), "stopped"),
-                _ = enough => (Outcome::GoesOn(format!("[{id} is not over yet, and goes on]")), "running"),
+                _ = enough => (Outcome::GoesOn(not_yet), "running"),
             }
         };
         self.keeping_cache(waiting).await

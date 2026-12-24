@@ -6,6 +6,11 @@ use crate::bash::Output;
 use crate::jobs::{Job, Process};
 use crate::programs::kills_others;
 
+/// Written as it is in a call, or some models take `wait` for a tool or a command.
+pub(super) fn waiting_for(id: i32) -> String {
+    format!("{{\"command\": \"\", \"wait\": {id}}}")
+}
+
 impl Agent {
     /// What commands have left running and is still there.
     pub fn jobs(&mut self) -> &[Job] {
@@ -73,14 +78,14 @@ impl Agent {
     pub(super) async fn remember_job(&mut self, command: &str, session: i32) -> Option<String> {
         self.meta.jobs.retain(|job| job.session() != session);
         let job = Job::left_by(command, session).await?;
-        let named = job.named();
+        let heads: Vec<i32> = job.heads().map(|process| process.id).collect();
+        let (named, wait) = (job.named(), waiting_for(job.number()));
         self.meta.jobs.push(job);
         self.show_jobs();
         // The program may be killed before the round is over. The job goes on.
         let _ = self.session.save(&self.meta);
         Some(format!(
-            "\n[still running: {named}. It goes on when you are done. Give bash its number as `wait` to wait for it, or as \
-             `stop` to end it]"
+            "\n[still running: {named}. It goes on when you are done. Call bash with {wait} to wait for it, or with \"stop\": {heads:?} to end it]"
         ))
     }
 

@@ -1975,7 +1975,7 @@ async fn a_turn_that_the_program_did_not_end_can_be_taken_back() {
 /// The number in `goes on as 4711. …`, which a command that takes long is known by.
 fn number(body: &Value) -> i32 {
     let text = body["messages"].to_string();
-    text.split("goes on as ").nth(1).expect(&text).split('.').next().unwrap().parse().unwrap()
+    text.split("goes on as ").nth(1).expect(&text).split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
 }
 
 /// What the calls of round `n` returned.
@@ -2009,6 +2009,9 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
 
     let first = results(&r.sent(1));
     assert!(first[0].starts_with("begun\n[not over after "), "{first:?}");
+    assert!(first[0].contains("With nothing left to do, end your turn: "), "{first:?}");
+    let last = first[0].lines().last().unwrap();
+    assert!(last.starts_with("[not over after ") && last.len() < 500, "a shortened output keeps it: {last}");
     assert!(first[1].starts_with("[not run: "), "it may need what is not there yet: {first:?}");
     let second = results(&r.sent(2));
     assert!(second[0].starts_with("[not over after ") && second[1].starts_with("[not run: "), "{second:?}");
@@ -2025,6 +2028,35 @@ async fn a_command_that_takes_long_goes_on_and_can_be_waited_for() {
     );
 }
 
+/// Many models set a time limit out of habit, and a command that is only slow must not be lost for it.
+#[tokio::test]
+async fn a_time_limit_ends_the_waiting_and_not_the_command() {
+    let script = |n, body: &Value| {
+        let mut slow = bash("t1", "", "echo one; until [ -e go ]; do sleep 0.05; done; echo two");
+        slow["input"]["timeout_s"] = 1.into();
+        let wait = |id| {
+            let mut call = bash(id, "", "");
+            (call["input"]["wait"], call["input"]["timeout_s"]) = (number(body).into(), 1.into());
+            call
+        };
+        now(match n {
+            0 => vec![slow],
+            1 => vec![wait("t2")],
+            2 => vec![bash("t3", "", "touch go"), wait("t4")],
+            _ => vec![say("Done.")],
+        })
+    };
+    let mut r = rig("limit", Box::new(script));
+    r.agent.work_alone();
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let [first, second, third] = [1, 2, 3].map(|n| results(&r.sent(n)));
+    assert!(first[0].starts_with("one\n[not over after 1s: it goes on as "), "{first:?}");
+    assert!(second[0].starts_with("[not over after 2s: "), "{second:?}");
+    // Nobody would tell it later, as its run ends with the turn.
+    assert!(first[0].contains(r#"With nothing left to do, call bash with {"command": "", "wait": "#), "{first:?}");
+    assert!(third.concat().contains("two\n[exit 0, "), "{third:?}");
+}
+
 /// Two of the same command say nothing about which is which, and one that took long ends in other words.
 #[tokio::test]
 async fn an_old_output_is_replaced_by_the_name_of_its_own_file() {
@@ -2034,7 +2066,7 @@ async fn an_old_output_is_replaced_by_the_name_of_its_own_file() {
             call["input"]["wait"] = number(body).into();
             call
         };
-        let mut slow = bash("t5", "", "seq 1 2000; sleep 9");
+        let mut slow = bash("t5", "", "seq 1 2000; sleep 3");
         slow["input"]["timeout_s"] = 1.into();
         now(match n {
             0..=2 => vec![bash(&format!("t{n}"), "", "cat f; seq 1 $(($(wc -l < f) + 1)) > g; mv g f")],
