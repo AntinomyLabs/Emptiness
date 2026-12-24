@@ -65,6 +65,16 @@ pub fn circle(time: Duration) -> Line {
     Line::of(CIRCLE[(step % CIRCLE.len() as u128) as usize], Ink::Ochre)
 }
 
+/// What is under way, in a word beside the circle. `moves` is for someone who looks at it.
+pub fn heading(word: &str, time: Duration, moves: bool) -> Line {
+    if !moves {
+        return Line::of("■ ", Ink::Ochre).with(word, Ink::Full);
+    }
+    let mut line = circle(time).with(" ", Ink::Full);
+    line.append(lit(word, time));
+    line
+}
+
 /// A word with the light where it is after this time.
 pub fn lit(word: &str, time: Duration) -> Line {
     let way = word.chars().count() as f32 + 4.0 * REACH;

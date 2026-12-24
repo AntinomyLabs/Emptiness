@@ -1,29 +1,22 @@
 //! The part of the screen that changes: the work under way, the input, and the line below it.
 
-use std::cell::RefCell;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use emptiness_core::picture;
 
-use super::entry::Entry;
 use super::keys::KEYS;
 use super::side::color_prompt;
 use super::suggest::Suggest;
 use super::{App, Block, MAX_LIST_ROWS, Opening};
 use crate::format::{dollars, help, indent, short};
-use crate::input::{INDENT, ROWS};
-use crate::line::{Click, Ink, Line, Picture};
+use crate::input::ROWS;
+use crate::line::{Click, INDENT, Ink, Line};
 use crate::motion;
 use crate::opening::{STILL, circle};
-use crate::thumbnail::{MARGIN, Place, Thumbnail};
 
 /// What is in the line above the input when the end is out of sight.
 const LATEST: &str = " ↓ LATEST ";
-/// A wait that is shorter is not worth a word.
-const NOTICED: Duration = Duration::from_millis(100);
 /// How long the circle moves after the last key.
 const ANIMATE_FOR: Duration = Duration::from_secs(120);
 /// Between two frames, after a key or a turn of the wheel, and while something moves by itself.
@@ -72,19 +65,7 @@ impl<W: Write> App<W> {
             // It goes with the command. The list would push some of it out of the window, where it stays.
             self.clear();
         }
-        let mut done = Vec::new();
-        for entry in std::mem::take(&mut self.pending) {
-            if matches!(entry, Entry::Turn) {
-                self.printed.clear();
-                self.printed_rows = 0;
-                self.screen.settle();
-            }
-            let entry = self.keep_entry(entry);
-            let lines = self.rows_of(&entry);
-            self.printed_rows += lines.len();
-            done.extend(lines);
-            self.printed.push(entry);
-        }
+        let done = self.take_pending();
         let (mut bottom, (mut row, mut column)) = self.bottom();
         let room = self.height.saturating_sub(bottom.len() + 1);
         if let Some(asked) = &mut self.question {
@@ -118,69 +99,6 @@ impl<W: Write> App<W> {
         self.fetched.clear();
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
-    }
-
-    /// Makes the images of all that is about to be printed, side by side. One after the other, a long session would take
-    /// seconds to open. If it can be noticed all the same, it says how far that is.
-    pub fn fetch_images(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        let mut files: Vec<PathBuf> =
-            pending.iter().flat_map(Entry::images).filter_map(|named| self.file(&named)).collect();
-        files.sort();
-        files.dedup();
-        let (since, place) = (Instant::now(), self.place());
-        let images = Thumbnail::all(&files, &place, |done| {
-            if since.elapsed() >= NOTICED && self.last_draw.elapsed() >= motion::FRAME {
-                self.fetching = Some((since, format!("{done} / {} IMAGES", files.len())));
-                let _ = self.draw(); // a terminal that is gone is noticed at the next drawing
-            }
-        });
-        let there = files.into_iter().zip(images).map(|(file, image)| (file, image.map(Rc::new)));
-        (self.fetched, self.fetching) = (there.collect(), None);
-        (self.pending, self.dirty) = (pending, true);
-    }
-
-    /// Puts the images in their places. Those that were `made` before stay, if they still fit: it takes long to read one,
-    /// and the file may have another in it by now.
-    pub(super) fn with_images(&self, lines: Vec<Line>, made: &RefCell<Vec<Weak<Thumbnail>>>) -> Vec<Line> {
-        let fits = |image: &Rc<Thumbnail>| image.columns + 2 * MARGIN <= self.width;
-        let mut before = made.take().into_iter();
-        let rows = |line: Line| match line.picture() {
-            Some(Picture::In(file)) => {
-                let same = before.next().and_then(|image| image.upgrade()).filter(fits);
-                let image = same.or_else(|| self.image(file));
-                made.borrow_mut().push(image.as_ref().map(Rc::downgrade).unwrap_or_default());
-                image.map(Thumbnail::lines).unwrap_or_default()
-            }
-            _ => vec![line],
-        };
-        lines.into_iter().flat_map(rows).collect()
-    }
-
-    fn image(&self, named: &Path) -> Option<Rc<Thumbnail>> {
-        let file = self.file(named)?;
-        match self.fetched.get(&file) {
-            Some(fetched) => fetched.clone(),
-            None => Thumbnail::of(&file, &self.place()).map(Rc::new),
-        }
-    }
-
-    /// The file that the model or the person named. Nothing is fetched from anywhere.
-    fn file(&self, named: &Path) -> Option<PathBuf> {
-        let name = named.to_str()?.trim_start_matches("file://").replace("%20", " ");
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        Some(match (name.strip_prefix("~/"), home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            _ => self.agent.cwd.join(&name),
-        })
-    }
-
-    /// Where images go.
-    fn place(&self) -> Place {
-        let size = crossterm::terminal::window_size().ok().filter(|s| s.columns > 0 && s.rows > 0);
-        let character = size.map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
-        let (ground, sharp) = (self.screen.theme.ground(), self.screen.graphics.is_some());
-        Place { columns: self.width, rows: self.height, character, ground, sharp }
     }
 
     /// Brings the line that shows the context closer to where it belongs.
@@ -311,6 +229,11 @@ impl<W: Write> App<W> {
             lines.push(help(enter, "esc close").cut(self.width));
             return lines;
         }
+        vec![self.status()]
+    }
+
+    /// The model, what commands may do, and what the work has taken.
+    fn status(&self) -> Line {
         // The maker, which gateways put before the name, would look like the provider.
         let name = self.agent.model.rsplit('/').next().unwrap_or_default().to_uppercase();
         let model = Line::of(name, Ink::Azure).with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
@@ -339,7 +262,7 @@ impl<W: Write> App<W> {
             left.append(model.cut(room(&right)).with("   ", Ink::Dim));
         }
         left.append(reach);
-        vec![left.and_right(right, self.width)]
+        left.and_right(right, self.width)
     }
 
     /// The `size` of the context, how much of the last request came from the cache, and the cost.
@@ -366,13 +289,7 @@ impl<W: Write> App<W> {
         let mut lines = Vec::new();
         if let Some((since, how_far)) = &self.fetching {
             let word = "OPENING THE SESSION";
-            let head = if self.moves() {
-                let mut head = motion::circle(since.elapsed()).with(" ", Ink::Full);
-                head.append(motion::lit(word, since.elapsed()));
-                head
-            } else {
-                Line::of("■ ", Ink::Ochre).with(word, Ink::Full)
-            };
+            let head = motion::heading(word, since.elapsed(), self.moves());
             return vec![head.and_right(Line::of(how_far, Ink::Mute), self.width)];
         }
         let Some(work) = &self.work else { return lines };

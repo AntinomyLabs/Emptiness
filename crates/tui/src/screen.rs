@@ -5,9 +5,8 @@ use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::graphics::Graphics;
-use crate::line::{Ink, Line, Picture, Style};
+use crate::line::{INDENT, Ink, Line, Picture, Style, Thumbnail};
 use crate::theme::Theme;
-use crate::thumbnail::{MARGIN, Thumbnail};
 use crate::window::Window;
 
 /// The bar at the left edge of a framed line, and how strong the ground behind it is, as a shade.
@@ -313,7 +312,7 @@ impl<W: Write> Screen<W> {
             && self.has_room(image)
         {
             up(&mut self.buf, *i);
-            let _ = write!(self.buf, "\r\x1b[{MARGIN}C");
+            let _ = write!(self.buf, "\r\x1b[{INDENT}C");
             self.number += 1;
             graphics.show(&mut self.buf, image, self.number);
             self.recent.push((self.number, self.rows));
@@ -323,7 +322,7 @@ impl<W: Write> Screen<W> {
     }
 
     fn has_room(&self, image: &Thumbnail) -> bool {
-        image.columns + MARGIN <= self.width && !image.png.is_empty()
+        image.columns + INDENT <= self.width && !image.png.is_empty()
     }
 
     /// Shows the images that are in sight from their first row to the last, over their points. Those that were moved by
@@ -346,7 +345,7 @@ impl<W: Write> Screen<W> {
         for (top, image) in now {
             if !window.images.iter().any(|old| (old.0, &old.1) == (top, &image)) {
                 self.number += 1;
-                let _ = write!(self.buf, "\x1b[{};{}H", top + 1, self.edge + MARGIN + 1);
+                let _ = write!(self.buf, "\x1b[{};{}H", top + 1, self.edge + INDENT + 1);
                 graphics.show(&mut self.buf, &image, self.number);
                 window.images.push((top, image, self.number));
             }

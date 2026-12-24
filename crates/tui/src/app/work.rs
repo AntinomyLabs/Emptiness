@@ -169,14 +169,12 @@ impl Work {
             (Some(_), None) => "TRYING AGAIN".into(),
             (None, None) => motion::word(self.seed, self.asked.elapsed()).into(),
         };
-        let head = if moves {
-            let mut head = motion::circle(time).with(" ", Ink::Full);
-            head.append(motion::lit(&word, time));
-            head
+        // What does not move is full and empty in turn.
+        let empty = !moves && !time.as_secs().is_multiple_of(2);
+        let head = if empty {
+            Line::of("□ ", Ink::Ochre).with(word, Ink::Full)
         } else {
-            // Full and empty in turn.
-            let square = if time.as_secs().is_multiple_of(2) { "■ " } else { "□ " };
-            Line::of(square, Ink::Ochre).with(word, Ink::Full)
+            motion::heading(&word, time, moves)
         };
         let mut right = self.speed.of_last().map(|speed| speed.with("   ", Ink::Dim)).unwrap_or_default();
         right.append(stop(self.since));

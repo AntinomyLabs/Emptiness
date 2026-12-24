@@ -12,11 +12,9 @@ use emptiness_core::picture::{decode, read};
 use image::imageops::{FilterType, resize};
 use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
 
-use crate::line::{Ink, Line, Picture, Style};
+use crate::line::{INDENT, Ink, Line, Picture, Style, Thumbnail};
 use crate::motion::FRAME;
 
-/// The columns before it.
-pub const MARGIN: usize = 2;
 /// The most room it takes.
 const COLUMNS: usize = 64;
 const ROWS: usize = 16;
@@ -24,24 +22,6 @@ const ROWS: usize = 16;
 const MOST_PIXELS: u64 = 25_000_000;
 /// The pixels of a character where the terminal does not tell.
 const CHARACTER: (u32, u32) = (16, 32);
-
-#[derive(Debug)]
-pub struct Thumbnail {
-    pub columns: usize,
-    pub rows: usize,
-    /// Empty where nothing could show it.
-    pub png: Vec<u8>,
-    pub points: Vec<Line>,
-}
-
-/// Two are the same when they are one: they are only compared to find out what is on the screen already.
-impl PartialEq for Thumbnail {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-
-impl Eq for Thumbnail {}
 
 /// Where it goes.
 pub struct Place {
@@ -72,7 +52,7 @@ impl Small {
         }
         let image = decode(&bytes)?;
         let (width, height) = place.character.filter(|c| c.0 > 0 && c.1 > 0).unwrap_or(CHARACTER);
-        let room = (place.columns.saturating_sub(2 * MARGIN).min(COLUMNS), (place.rows / 2).min(ROWS));
+        let room = (place.columns.saturating_sub(2 * INDENT).min(COLUMNS), (place.rows / 2).min(ROWS));
         let most = (room.0.max(1) as u32 * width, room.1.max(1) as u32 * height);
         let scale = (most.0 as f64 / image.width() as f64).min(most.1 as f64 / image.height() as f64).min(1.0);
         let count = |pixels: u32, character: u32| (pixels as f64 * scale / character as f64).ceil().max(1.0) as u32;
@@ -151,7 +131,7 @@ fn row_of(points: &RgbImage, row: u32) -> Line {
         let [r, g, b] = points.get_pixel(x, y).0;
         Ink::Point(r, g, b)
     };
-    (0..points.width()).fold(Line::of(" ".repeat(MARGIN), Ink::Full), |line, x| {
+    (0..points.width()).fold(Line::of(" ".repeat(INDENT), Ink::Full), |line, x| {
         let ground = Some(colour(x, 2 * row + 1));
         line.with("▀", Style { ink: colour(x, 2 * row), ground, ..Style::default() })
     })

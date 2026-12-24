@@ -6,8 +6,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::format::indent;
 use crate::highlight::{self, Language};
-use crate::input::INDENT;
-use crate::line::{Ink, Line, Picture, Style};
+use crate::line::{INDENT, Ink, Line, Picture, Style};
 
 const CODE: Ink = Ink::Shade(225);
 

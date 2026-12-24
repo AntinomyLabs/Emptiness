@@ -6,7 +6,9 @@ mod entry;
 mod keys;
 mod mouse;
 mod picker;
+mod pictures;
 mod print;
+mod printed;
 mod question;
 mod side;
 mod speed;
@@ -16,11 +18,10 @@ mod suggest;
 mod tests;
 mod work;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use emptiness_core::agent::from_harness;
@@ -29,13 +30,13 @@ use emptiness_core::{Agent, End, Event};
 use crate::files::Files;
 use crate::format::indented;
 use crate::input::Input;
-use crate::line::{Ink, Line, Style};
+use crate::line::{Ink, Line, Style, Thumbnail};
 use crate::markdown::Stream;
 use crate::menu::Menu;
 use crate::screen::Screen;
-use crate::thumbnail::Thumbnail;
 use entry::Entry;
 use picker::Picker;
+use printed::{Block, Fold};
 use question::OpenQuestion;
 use side::Side;
 use standing::{Standing, reach};
@@ -73,16 +74,6 @@ enum PressAgain {
     Clear,
 }
 
-/// What was printed last. A command stands close to the thought before it, and to a command that printed nothing, and so
-/// do notes to each other. Everything else has an empty line before it.
-#[derive(PartialEq, Clone, Copy)]
-enum Block {
-    Nothing,
-    Command,
-    Note,
-    Other,
-}
-
 /// A recap that was asked for: by the person or not, in which session, which has its pictures there, and after which of its
 /// turns.
 pub struct LookBack {
@@ -103,15 +94,6 @@ enum Guess {
 pub struct Guessing {
     images: PathBuf,
     pub at: Instant,
-}
-
-/// Something that was printed and can be opened or closed by itself.
-struct Fold {
-    entry: Rc<Entry>,
-    /// `None` while it is like the others.
-    open: Option<bool>,
-    /// Its images, in their order, for as long as the window has them.
-    images: RefCell<Vec<Weak<Thumbnail>>>,
 }
 
 /// A text of the model that is being written.
@@ -286,26 +268,15 @@ impl<W: Write> App<W> {
     }
 
     pub fn begin_turn(&mut self, text: &str) {
-        if from_harness(text).is_none() {
-            self.input.keep(text);
-        }
         // News comes by itself, and must not take away what someone is reading.
         if from_harness(text).is_none() {
+            self.input.keep(text);
             self.keep_unseen();
             self.begin_message();
         }
         self.print_user_message(text);
         (self.work, self.rests) = (Some(Work::new(self.agent.meter.cost)), None);
         self.guess = Guess::Nothing;
-    }
-
-    /// What was said just before a message that did not wait for it stays: nobody has seen it.
-    fn keep_unseen(&mut self) {
-        for entry in &mut self.pending {
-            if let Entry::Passing(lines, _) = entry {
-                *entry = Entry::Lines(std::mem::take(lines));
-            }
-        }
     }
 
     /// Something else is about to have the terminal, and what it leaves there moves the rows above.
@@ -371,6 +342,15 @@ impl<W: Write> App<W> {
             End::Stopped { why, remedy } => self.print_stopped(&why, remedy),
         }
         self.dirty = true;
+    }
+
+    /// The work of the agent is over.
+    pub fn end_work(&mut self, agent: &Agent, end: End) {
+        if end == End::Interrupted {
+            self.restore_queued();
+        }
+        self.sync(agent);
+        self.end_turn(end);
     }
 
     /// The model has said what it had to, and waits for the person.

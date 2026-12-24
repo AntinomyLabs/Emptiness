@@ -5,8 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use emptiness_core::Remedy;
 
-use crate::input::INDENT;
-use crate::line::{Ink, Line};
+use crate::line::{INDENT, Ink, Line};
 
 /// Everything that is not a mark begins where the typed text does.
 pub fn indent() -> Line {

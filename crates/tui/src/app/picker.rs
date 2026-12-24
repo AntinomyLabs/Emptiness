@@ -7,8 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{Action, App, MAX_LIST_ROWS};
 use crate::format::{help, indent};
-use crate::input::INDENT;
-use crate::line::{Ink, Line, Style};
+use crate::line::{INDENT, Ink, Line, Style};
 use crate::menu::{Item, Menu};
 
 /// What happens with the choice from a list that was put up.

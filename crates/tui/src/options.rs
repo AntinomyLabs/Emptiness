@@ -9,8 +9,7 @@ use emptiness_core::session::home;
 use emptiness_core::{Accounts, EFFORTS, Mode, Model, Sandbox, Search, models};
 use futures_util::future::join_all;
 
-use crate::headless::print_out;
-use crate::{arguments, settings};
+use crate::{arguments, print_out, settings};
 
 const USAGE: &str = "\
 Emptiness: a coding agent that works through bash and manages its own context

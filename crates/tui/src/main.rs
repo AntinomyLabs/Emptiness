@@ -29,7 +29,7 @@ mod ui;
 mod window;
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
 use emptiness_core::{bash, helpers, variables};
@@ -114,4 +114,12 @@ async fn asked(kind: SignalKind) {
         return std::future::pending().await;
     }
     signal(kind).expect("signal handlers can be installed").recv().await;
+}
+
+/// Prints what was asked for. Whoever reads it may have enough, but a full disk is a failure.
+pub fn print_out(text: &str) -> Result<(), String> {
+    match writeln!(io::stdout(), "{text}") {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("the answer could not be written: {e}")),
+        _ => Ok(()),
+    }
 }

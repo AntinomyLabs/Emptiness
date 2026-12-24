@@ -12,9 +12,7 @@ use crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, Pu
 use crossterm::queue;
 
 use crate::format::margin;
-use crate::input::INDENT;
-use crate::line::{Click, Ink, Line};
-use crate::thumbnail::Thumbnail;
+use crate::line::{Click, INDENT, Ink, Line, Thumbnail};
 
 /// How many lines are kept. `/history` has everything.
 const MOST_LINES: usize = 20_000;

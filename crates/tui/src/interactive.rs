@@ -106,11 +106,7 @@ async fn run_command(ui: &mut Ui, host: &mut Host, command: &str) -> io::Result<
     ui.app.begin_command(command);
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.run_for_person(command)).await??;
-    if end == End::Interrupted {
-        ui.app.restore_queued();
-    }
-    ui.app.sync(&host.agent);
-    ui.app.end_turn(end);
+    ui.app.end_work(&host.agent, end);
     Ok(())
 }
 
@@ -119,15 +115,11 @@ async fn run_turn(ui: &mut Ui, host: &mut Host, text: &str) -> io::Result<bool> 
     ui.app.begin_turn(text);
     let cancel = host.agent.cancel.clone();
     let end = ui.drive(&mut host.feed, &cancel, host.agent.turn(text)).await??;
-    if end == End::Interrupted {
-        ui.app.restore_queued();
-    }
-    ui.app.sync(&host.agent);
     // After a failure the next request would most likely fail too.
     if matches!(end, End::Done | End::Interrupted) {
         ui.app.rest();
     }
     let done = end == End::Done;
-    ui.app.end_turn(end);
+    ui.app.end_work(&host.agent, end);
     Ok(done)
 }

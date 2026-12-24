@@ -319,13 +319,7 @@ impl Asked {
         }
         let time = self.since.elapsed();
         let word = motion::word(self.seed, time);
-        lines.push(if moves {
-            let mut line = motion::circle(time).with(" ", Ink::Full);
-            line.append(motion::lit(word, time));
-            line
-        } else {
-            Line::of("■ ", Ink::Ochre).with(word, Ink::Full)
-        });
+        lines.push(motion::heading(word, time, moves));
         lines
     }
 }

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::thumbnail::Thumbnail;
+/// The columns before most lines: the prompt takes them, and the other rows of a text begin there too.
+pub const INDENT: usize = 2;
 
 /// What stands in the place of a tab.
 pub const TAB: &str = "    ";
@@ -104,6 +105,25 @@ pub enum Picture {
     /// It is one of its rows.
     Row(Rc<Thumbnail>, usize),
 }
+
+/// A small version of an image, see [`crate::thumbnail`].
+#[derive(Debug)]
+pub struct Thumbnail {
+    pub columns: usize,
+    pub rows: usize,
+    /// Empty where nothing could show it.
+    pub png: Vec<u8>,
+    pub points: Vec<Line>,
+}
+
+/// Two are the same when they are one: they are only compared to find out what is on the screen already.
+impl PartialEq for Thumbnail {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Thumbnail {}
 
 /// How a line goes on from the one above it, when they are one that was too long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

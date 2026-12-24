@@ -5,7 +5,7 @@ use std::io::Write;
 
 use emptiness_core::picture::base64;
 
-use crate::thumbnail::Thumbnail;
+use crate::line::Thumbnail;
 
 /// The largest piece of data in one sequence of kitty's.
 const PIECE: usize = 4096;

@@ -8,8 +8,7 @@ use emptiness_core::Question;
 
 use super::App;
 use crate::format::{help, indent, indented, visible};
-use crate::input::INDENT;
-use crate::line::{Ink, Line, Style};
+use crate::line::{INDENT, Ink, Line, Style};
 use crate::menu::{Item, Menu};
 
 /// How long the keys must have been quiet before one of them answers a question. Someone who is typing when the
@@ -52,8 +51,13 @@ impl OpenQuestion {
 
     /// The choice that a key makes, if it does and there was room for the question.
     pub(super) fn choose(&mut self, key: KeyEvent) -> Option<usize> {
-        let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed() >= TYPING_GUARD;
+        let quiet = self.quiet();
         self.chosen(key, quiet).filter(|_| self.in_sight)
+    }
+
+    /// Whether nobody was typing something else just before this key.
+    fn quiet(&mut self) -> bool {
+        std::mem::replace(&mut self.last_key, Instant::now()).elapsed() >= TYPING_GUARD
     }
 
     fn chosen(&mut self, key: KeyEvent, quiet: bool) -> Option<usize> {
@@ -167,7 +171,7 @@ impl<W: Write> App<W> {
     /// A key while a question is open.
     pub(super) fn handle_question_key(&mut self, mut asked: OpenQuestion, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let quiet = std::mem::replace(&mut asked.last_key, Instant::now()).elapsed() >= TYPING_GUARD;
+        let quiet = asked.quiet();
         let secret = asked.is_secret();
         match key.code {
             // Going away without an answer. A turn ends with it.

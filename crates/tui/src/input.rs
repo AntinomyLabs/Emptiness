@@ -8,11 +8,9 @@ use emptiness_core::picture;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::line::{Click, Ink, Line, TAB};
+use crate::line::{Click, INDENT, Ink, Line, TAB};
 
 const PROMPT: &str = "› ";
-/// The columns the prompt takes. The other rows of the text begin there too.
-pub const INDENT: usize = 2;
 /// The most rows it takes on the screen. A longer text scrolls inside it.
 pub const ROWS: usize = 10;
 /// How many messages are remembered from one start to the next, and how long one may be.

@@ -1,7 +1,7 @@
 //! One message, and the answer on the standard output.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use emptiness_core::{End, Event, agent, bash};
 
 use crate::format::{advice, dollars, seconds, short};
 use crate::host::Host;
-use crate::{ended, say};
+use crate::{ended, print_out, say};
 
 /// How long to wait for the first of what comes beside a message. Whoever started this may have left a pipe open that
 /// nobody writes to.
@@ -83,14 +83,6 @@ fn tell(event: Event) {
         Event::Retrying { why, wait } => say(&format!("[retrying in {}: {why}]", seconds(wait).to_lowercase())),
         Event::Declined(why) => say(&format!("[{why}]")),
         _ => {}
-    }
-}
-
-/// Prints what was asked for. Whoever reads it may have enough, but a full disk is a failure.
-pub fn print_out(text: &str) -> Result<(), String> {
-    match writeln!(io::stdout(), "{text}") {
-        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("the answer could not be written: {e}")),
-        _ => Ok(()),
     }
 }
 
