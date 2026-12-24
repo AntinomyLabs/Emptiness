@@ -234,7 +234,7 @@ pub fn size(items: &[Raw]) -> usize {
 }
 
 /// (characters without image data, images) of some messages.
-pub fn weigh(items: &[Raw]) -> (usize, usize) {
+pub fn weigh<'a>(items: impl IntoIterator<Item = &'a Raw>) -> (usize, usize) {
     let (mut size, mut images) = (0, 0);
     for item in items {
         weigh_value(&serde_json::from_str(item.get()).unwrap_or_default(), &mut size, &mut images);

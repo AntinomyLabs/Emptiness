@@ -6,6 +6,7 @@ use std::io;
 
 use super::{Agent, By, grouped};
 use crate::journal::Record;
+use crate::shorten::is_same_command;
 
 /// In tokens, for a window of a million. Twice as much would fit, but by then a context is mostly what was needed once,
 /// and all of it is paid for in every round. The model is asked at half of this, before OpenAI takes twice as much for
@@ -78,11 +79,10 @@ impl Agent {
         // compared as well, as not every server gives each call a name of its own.
         let files = |call: &str, command: &str| {
             let ran = records.iter().filter_map(|record| match record {
-                Record::Command(ran) if ran.call == call => Some(ran),
+                Record::Command(ran) if ran.call == call && !call.is_empty() => Some(ran),
                 _ => None,
             });
-            let ran =
-                ran.filter(|ran| !call.is_empty() && (ran.command == command || ran.command.starts_with("wait ")));
+            let ran = ran.filter(|ran| is_same_command(command, &ran.command) || ran.command.starts_with("wait "));
             ran.filter_map(|ran| ran.output.clone()).collect()
         };
         let gone = self.transcript.shorten((limit as f64 / context as f64).min(1.0), rounds, files)?;

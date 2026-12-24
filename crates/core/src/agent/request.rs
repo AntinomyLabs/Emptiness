@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::cache::CacheEntry;
 use super::{Agent, End, Event};
 use crate::journal::{self, Record};
-use crate::message::{Raw, said};
+use crate::message::{Raw, TOKEN_CHARS, said};
 use crate::provider::{Delta, Failure, Model, Reply, Request, Thinking, Usage};
 
 /// How often a request is tried when the service answers with an error: for about four minutes, unless it asks for more.
@@ -211,10 +211,11 @@ impl Agent {
 
     /// Undoes an edit that the API refused. Returns the edited context, and how large it was.
     fn roll_back(&mut self, failure: &Failure) -> io::Result<Option<(Vec<Raw>, u64)>> {
-        let edited = self.transcript.tokens() as u64;
+        let beside = self.beside() / TOKEN_CHARS;
+        let edited = (beside + self.transcript.tokens()) as u64;
         let Some(items) = self.transcript.rollback()? else { return Ok(None) };
         let undone = (items, self.meta.told.context);
-        self.meta.told.context = undone.1 * self.transcript.tokens() as u64 / edited.max(1);
+        self.meta.told.context = undone.1 * (beside + self.transcript.tokens()) as u64 / edited.max(1);
         self.note(&format!(
             "the API refused your edited context, so the last accepted one is back. What you did since then \
              is missing from it, but its effects on disk remain. The error: {}",
@@ -243,4 +244,40 @@ pub(super) fn long_wait(failure: &Failure) -> Option<String> {
     let minutes = failure.retry_after.filter(|wait| *wait > LONGEST_WAIT)?.as_secs().div_ceil(60);
     let time = if minutes < 120 { format!("{minutes} minutes") } else { format!("{} hours", minutes.div_ceil(60)) };
     Some(format!("It can go on in {time}, says the service."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::By;
+    use crate::{Accounts, Mode, Sandbox, Session};
+
+    /// The prompt is part of the size before and after, and does not grow with the messages that come back.
+    #[test]
+    fn after_a_refused_edit_the_context_is_as_large_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("emptiness-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = Session::create(&dir, &dir).unwrap();
+        let sandbox = Sandbox::new(Mode::Workspace, &dir, &dir);
+        let events = tokio::sync::mpsc::unbounded_channel().0;
+        let accounts = Accounts::with(&dir, crate::provider::all());
+        let mut agent =
+            Agent::new(accounts, session, Model::find("deepseek").unwrap(), "high", sandbox, events).unwrap();
+        agent.begin_with_instructions();
+        agent.transcript.push_user("the task");
+        agent.transcript.push(said(&"what was found ".repeat(20_000)));
+        agent.transcript.save().unwrap();
+        agent.transcript.accepted().unwrap();
+        agent.meta.told.context = 100_000;
+
+        let file = agent.transcript.path().to_path_buf();
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v["messages"].as_array_mut().unwrap().truncate(1);
+        std::fs::write(&file, v.to_string()).unwrap();
+        agent.adopt_edit(By::Person).unwrap();
+        assert!((500..5_000).contains(&agent.meta.told.context), "{}", agent.meta.told.context);
+        agent.roll_back(&Failure::fatal("no")).unwrap().unwrap();
+        assert!((90_000..110_000).contains(&agent.meta.told.context), "{}", agent.meta.told.context);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

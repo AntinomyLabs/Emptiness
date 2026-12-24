@@ -2,7 +2,7 @@
 //! thoughts. Every word that was said stays, and where an output was, the file is named that still has all of it. Or a
 //! summary takes the place of all that the model said and did.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::slice::from_ref;
 
@@ -14,6 +14,8 @@ use crate::message::{ENDED, HARNESS, RAN, Raw, STATUS, effort_in, message, raw, 
 const SHORT: usize = 500;
 /// How much of a longer command stays, to see what it was.
 const BEGINNING: usize = 300;
+/// What a command names that edits the context.
+const FILE: &str = "transcript.json";
 
 /// How many messages are old. The others stay as they are: about `recent` characters, and the last round however large
 /// it is.
@@ -81,9 +83,7 @@ pub fn shortened(items: &[Raw], recent: usize, rounds: bool, files: impl Fn(&str
             "thinking" | "redacted_thinking" => false,
             "tool_use" => {
                 let command = block["input"]["command"].as_str().unwrap_or_default().to_string();
-                if command.chars().count() > SHORT {
-                    block["input"]["command"] = beginning(&command).into();
-                }
+                cut(block);
                 commands.insert(block["id"].as_str().unwrap_or_default().into(), command);
                 !rounds
             }
@@ -120,6 +120,50 @@ pub fn shortened(items: &[Raw], recent: usize, rounds: bool, files: impl Fn(&str
     }
     kept.extend_from_slice(&items[old..]);
     kept
+}
+
+/// The round in which the model edited its context. What it wrote there with a long command is in the context now, and
+/// would be in it twice. What failed or did not run may not have got there, so that stays.
+pub fn without_new_context(round: &[Raw]) -> Vec<Raw> {
+    let read = |item: &Raw| -> Value { serde_json::from_str(item.get()).unwrap_or_default() };
+    let mut done = HashSet::new();
+    for item in round.iter().filter(|item| item.get().contains("\"tool_result\"")) {
+        for block in read(item)["content"].as_array().into_iter().flatten() {
+            if text_in(&block["content"]).contains("[exit 0, ") {
+                done.insert(block["tool_use_id"].as_str().unwrap_or_default().to_string());
+            }
+        }
+    }
+    let without = |item: &Raw| {
+        if role(item) != "assistant" || !item.get().contains(FILE) {
+            return item.clone();
+        }
+        let mut v = read(item);
+        for block in v["content"].as_array_mut().into_iter().flatten() {
+            let wrote = block["input"]["command"].as_str().is_some_and(|command| command.contains(FILE));
+            if wrote && block["id"].as_str().is_some_and(|id| done.contains(id)) {
+                cut(block);
+            }
+        }
+        raw(&v)
+    };
+    round.iter().map(without).collect()
+}
+
+/// Leaves the beginning of a long command. Some providers keep the text of the whole call beside it.
+fn cut(call: &mut Value) {
+    let command = call["input"]["command"].as_str().unwrap_or_default();
+    if command.chars().count() > SHORT {
+        call["input"]["command"] = beginning(command).into();
+        if let Some(call) = call.as_object_mut() {
+            call.remove("arguments");
+        }
+    }
+}
+
+/// Whether a command of the context is this one, of which only the beginning may be left.
+pub fn is_same_command(kept: &str, ran: &str) -> bool {
+    kept == ran || kept.contains(HARNESS) && kept == beginning(ran)
 }
 
 /// What the harness said, without how large the context was then.
@@ -225,6 +269,35 @@ mod tests {
         assert!(text.contains("[exit 0, 0.1s]\\n[harness] the image was taken out") && !text.contains("AAAA"));
         assert!(text.contains("\"short\"") && text.matches("Hm.").count() == 2);
         assert_eq!(all(&shortened(&short, 5000, false, file)), all(&short), "a second time changes nothing");
+    }
+
+    #[test]
+    fn what_the_model_wrote_into_its_context_is_in_it_once() {
+        let command = format!("cat > transcript.json <<'E'\n{}\nE", "x".repeat(4000));
+        let call = |id: &str| {
+            let whole = json!({"command": command}).to_string();
+            json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": command}, "arguments": whole})
+        };
+        let round = [
+            message("assistant", json!([call("a"), call("b"), call("c")])),
+            message(
+                "user",
+                json!([
+                    {"type": "tool_result", "tool_use_id": "a", "content": "fine\n[exit 0, 0.1s]"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "[exit 1, 0.1s]"},
+                    {"type": "tool_result", "tool_use_id": "c", "content": "[not run: it was not allowed]"},
+                ]),
+            ),
+        ];
+        let left = without_new_context(&round);
+        let calls: Value = serde_json::from_str(left[0].get()).unwrap();
+        let [a, b, c] = [0, 1, 2].map(|n| &calls["content"][n]);
+        assert!(a["input"]["command"].as_str().unwrap().len() < SHORT && a.get("arguments").is_none(), "{a}");
+        assert!([b, c].iter().all(|call| call["input"]["command"] == command), "it may be nowhere else");
+        assert_eq!(left[1].get(), round[1].get());
+        // Its output is found all the same.
+        let kept = a["input"]["command"].as_str().unwrap();
+        assert!(is_same_command(kept, &command) && is_same_command("ls", "ls") && !is_same_command(kept, "ls"));
     }
 
     #[test]

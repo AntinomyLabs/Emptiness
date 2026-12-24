@@ -561,10 +561,16 @@ impl Agent {
         self.time.map(|(_, limit)| limit)
     }
 
+    /// How much every request holds beside the messages, in characters: the prompt and the tool. No edit changes them.
+    fn beside(&self) -> usize {
+        self.meta.told.prompt.len() + self.meta.told.tool.to_string().len()
+    }
+
     fn adopt_edit(&mut self, by: By) -> io::Result<()> {
         let by_person = by == By::Person;
         let effort = self.transcript.effort();
-        match self.transcript.adopt_edit(self.meta.told.context as usize, self.model.thinking)? {
+        let (context, beside) = (self.meta.told.context as usize, self.beside());
+        match self.transcript.adopt_edit(context, beside, self.model.thinking, by == By::Model)? {
             Adopted::Unchanged => {}
             Adopted::Ignored(why) => {
                 self.note(&format!("the edit of your context was not used, the old one stays: {why}"));

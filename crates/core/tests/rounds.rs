@@ -365,14 +365,16 @@ async fn a_context_that_grows_is_asked_about_and_then_shortened() {
     let mut r = rig("little-room", Box::new(script));
     r.agent.settings.context_limit = Some(12_000);
     assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
-    let edits: Vec<_> = r
-        .seen()
-        .into_iter()
-        .filter_map(|e| if let Event::Edited { edit, .. } = e { Some(edit) } else { None })
-        .collect();
+    let seen = r.seen();
+    sizes_were_right(&seen);
+    let edits: Vec<_> =
+        seen.into_iter().filter_map(|e| if let Event::Edited { edit, .. } = e { Some(edit) } else { None }).collect();
     assert!((1..=2).contains(&edits.len()), "not after every round: {}", edits.len());
     let first = &edits[0];
-    assert!(first.forced && first.tokens_before >= 12_000 && first.tokens_after <= 6_000, "{first:?}");
+    assert!(
+        first.forced && first.tokens_before >= 12_000 && first.tokens_after < first.tokens_before * 3 / 5,
+        "{first:?}"
+    );
     let requests: Vec<String> = (0..=20).map(|n| r.sent(n)["messages"].to_string()).collect();
     let shortened = requests.iter().position(|r| r.contains("your context had grown too large")).unwrap();
     assert_eq!(requests[shortened - 1].matches("still useful?").count(), 2, "at a half and at three quarters");
@@ -596,6 +598,39 @@ async fn a_summary_leaves_no_invalid_thought_in_the_file() {
     assert!(sent.contains("ends at 6000") && sent.contains("Done.") && !sent.contains("Second."), "{sent}");
 }
 
+/// It would be in it twice, and the size that is told would be too small by it.
+#[tokio::test]
+async fn a_command_that_wrote_the_new_context_does_not_stay_in_it() {
+    let new = format!("What counts: {}", "all of it matters. ".repeat(600));
+    let write = edit(&format!("m[:] = [m[0], dict(role='assistant', content=[dict(type='text', text='{new}')])]"));
+    let script = move |n: usize, _: &Value| match n {
+        0 => now(vec![bash("t1", "look", "seq 1 6000")]),
+        1 => now(vec![bash("t2", "shorten", &write), bash("t3", "note", "echo kept")]),
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("written-once", Box::new(script));
+    assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
+    let sent = r.sent(2)["messages"].to_string();
+    assert_eq!(sent.matches(&new).count(), 1, "{sent}");
+    assert!(sent.contains("[harness] the rest was taken out: ") && sent.contains("echo kept"), "{sent}");
+    let ran = |h: &Record| matches!(h, Record::Command(ran) if ran.command.contains(&new));
+    assert!(r.agent.history().iter().any(ran), "all of it is in the record of the session");
+    sizes_were_right(&r.seen());
+}
+
+/// The size that is told after an edit is about what the next request measures.
+fn sizes_were_right(seen: &[Event]) {
+    let context = |e: &Event| if let Event::Meter(m) = e { Some(m.context) } else { None };
+    let mut found = 0;
+    for (at, _) in seen.iter().enumerate().filter(|(_, e)| matches!(e, Event::Edited { .. })) {
+        let sizes: Vec<u64> = seen[at..].iter().filter_map(context).take(2).collect();
+        eprintln!("SIZES {sizes:?}");
+        assert!(sizes[0].abs_diff(sizes[1]) < sizes[1] / 5, "told, then measured: {sizes:?}");
+        found += 1;
+    }
+    assert!(found > 0);
+}
+
 /// Then old commands go by rule, shortly before the window is full.
 #[tokio::test]
 async fn without_a_summary_only_what_was_said_is_left_of_old_rounds() {
@@ -604,7 +639,7 @@ async fn without_a_summary_only_what_was_said_is_left_of_old_rounds() {
         assert_eq!(r.agent.turn("a wish").await.unwrap(), End::Done);
         let edits = edits(&mut r);
         assert!(edits.iter().all(|e| e.forced && e.summary.is_none()));
-        assert!(edits.iter().any(|e| e.tokens_before >= 9_000 && e.tokens_after <= 3_500), "{edits:?}");
+        assert!(edits.iter().any(|e| e.tokens_before >= 9_000 && e.tokens_after < e.tokens_before / 2), "{edits:?}");
         assert!(edits.len() <= 5, "it is not shortened in every round: {}", edits.len());
         let last = r.mock.requests.lock().unwrap().last().unwrap()["messages"].to_string();
         assert!(last.contains("a wish") && last.contains("Step 1.") && last.contains("Step 44."), "{last}");
