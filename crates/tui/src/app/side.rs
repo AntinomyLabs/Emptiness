@@ -469,7 +469,7 @@ impl<W: Write> App<W> {
             answer.remedy.map(|remedy| format!("Go back to the work with tab. {}", advice(remedy))).unwrap_or_default();
         let text = answer.text.map_err(|why| format!("{why}\n{advice}"));
         self.side.talk.push(Said { question: answer.question, looks: asked.looks, answer: text });
-        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + answer.cost, true);
+        self.pay(answer.cost);
     }
 
     /// A key while the talk has them. `None` when it does the same as always.

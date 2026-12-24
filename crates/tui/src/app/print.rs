@@ -274,7 +274,7 @@ impl<W: Write> App<W> {
         if asked.images != self.agent.images {
             return; // of another session
         }
-        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + answer.cost, true);
+        self.pay(answer.cost);
         if !asked.wanted && (answer.text.is_err() || self.work.is_some() || self.turns != asked.turn) {
             return;
         }

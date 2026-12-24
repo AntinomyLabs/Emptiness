@@ -1,6 +1,7 @@
 //! The list under the input that follows what is typed: commands, files, folders.
 
 use std::io::Write;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -20,31 +21,41 @@ pub(super) enum Suggest {
     Folders,
 }
 
+/// What a list was made for: it stays as it is until something of this changes. There can be very many files.
+pub(super) type Offer = (Suggest, String, Option<Instant>);
+
 impl<W: Write> App<W> {
     /// Works out what the list under the input has to offer for what is in it.
     pub(super) fn update_suggestions(&mut self) {
+        self.files.receive();
         let text = self.input.text();
         self.suggesting = Suggest::Nothing;
         if self.dismissed.as_deref() == Some(text) || self.question.is_some() || self.picker.is_some() {
             return;
         }
-        let items: Vec<Item> = if text.starts_with('/') && !text.contains(char::is_whitespace) {
-            self.suggesting = Suggest::Commands;
-            commands(text)
+        let (about, typed) = if text.starts_with('/') && !text.contains(char::is_whitespace) {
+            (Suggest::Commands, text)
         } else if let Some(typed) = text.strip_prefix("/workspace add ").filter(|t| !t.contains('\n')) {
-            self.suggesting = Suggest::Folders;
-            folders(typed, &self.agent.cwd)
+            (Suggest::Folders, typed)
         } else if let Some((from, typed)) = self.input.word('@') {
-            self.suggesting = Suggest::Files(from);
             self.files.look(&self.agent.git, &self.agent.cwd);
-            let found = best(typed, self.files.get().iter().map(String::as_str), 100);
-            found.into_iter().map(|f| Item::new(f, "", f)).collect()
+            (Suggest::Files(from), typed)
         } else {
-            Vec::new()
+            (Suggest::Nothing, "")
         };
-        self.suggestions.set(items);
-        if self.suggestions.is_empty() {
-            self.suggesting = Suggest::Nothing;
+        let offer = (about, typed.to_string(), self.files.made());
+        if self.offer != offer {
+            let files = || best(typed, self.files.get().iter().map(String::as_str), 100);
+            self.suggestions.set(match about {
+                Suggest::Nothing => Vec::new(),
+                Suggest::Commands => commands(typed),
+                Suggest::Files(_) => files().into_iter().map(|f| Item::new(f, "", f)).collect(),
+                Suggest::Folders => folders(typed, &self.agent.cwd),
+            });
+            self.offer = offer;
+        }
+        if !self.suggestions.is_empty() {
+            self.suggesting = about;
         }
     }
 

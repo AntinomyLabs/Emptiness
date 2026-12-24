@@ -95,7 +95,7 @@ impl<W: Write> App<W> {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
-        (self.hint, self.hint_ends) = (None, None);
+        self.hint = None;
         let before = self.press_again.take();
         if std::mem::take(&mut self.show_keys) && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
             return None;
@@ -128,7 +128,7 @@ impl<W: Write> App<W> {
                     return None;
                 }
                 self.press_again = Some(PressAgain::Quit);
-                self.hint = Some("Press ctrl+c again to quit".into());
+                self.say("Press ctrl+c again to quit");
             }
             KeyCode::Char('d') if ctrl && input.is_empty() && self.work.is_none() => return Some(Action::Quit),
             KeyCode::Esc => {
@@ -138,7 +138,7 @@ impl<W: Write> App<W> {
                     input.take();
                 } else if !input.is_empty() {
                     self.press_again = Some(PressAgain::Clear);
-                    self.hint = Some("Press esc again to clear the input".into());
+                    self.say("Press esc again to clear the input");
                 } else if self.side.open {
                     self.close_side();
                 } else {
@@ -153,33 +153,33 @@ impl<W: Write> App<W> {
                 let line = |t: &String| picture::shown(t).split_whitespace().take(60).collect::<Vec<_>>().join(" ");
                 let items: Vec<Item> = earlier.map(|t| Item::new(line(t), "", t)).collect();
                 if items.is_empty() {
-                    self.hint = Some("There are no earlier messages".into());
+                    self.say("There are no earlier messages");
                 } else {
                     self.show_picker("earlier messages", items, true, OnPick::Insert);
                 }
             }
             KeyCode::Char('g' | 'z') if ctrl && self.work.is_some() => {
-                self.hint = Some("Not available while it works; press esc to stop".into());
+                self.say("Not available while it works; press esc to stop");
             }
             KeyCode::Char('g') if ctrl => return Some(Action::Compose),
             KeyCode::Char('z') if ctrl => return Some(Action::Suspend),
             KeyCode::Char('t') if ctrl => {
                 let thoughts = !self.unfolded.thoughts;
                 self.unfold(Unfolded { thoughts, ..self.unfolded });
-                self.hint = Some(if thoughts { "Thinking is shown" } else { "Thinking is hidden" }.into());
+                self.say(if thoughts { "Thinking is shown" } else { "Thinking is hidden" });
             }
             KeyCode::Char('o') if ctrl => {
                 let commands = !self.unfolded.commands;
                 self.unfold(Unfolded { commands, ..self.unfolded });
                 let now = if commands { "Commands and changes are shown whole" } else { "Long ones are shortened" };
-                self.hint = Some(now.into());
+                self.say(now);
             }
             KeyCode::Char('v') if ctrl => {
                 self.add_picture(images::from_clipboard(&self.agent.images, &self.agent.path))
             }
             KeyCode::Char('s') if ctrl => {
                 if input.swap_aside() {
-                    self.hint = Some("Put aside; it comes back when you have sent something, or with ctrl+s".into());
+                    self.say("Put aside; it comes back when you have sent something, or with ctrl+s");
                 }
             }
             KeyCode::Char('l') if ctrl => {
@@ -221,10 +221,10 @@ impl<W: Write> App<W> {
     fn add_picture(&mut self, picture: Result<PathBuf, String>) {
         match picture {
             Ok(path) => self.input_in_use().insert_picture(&path),
-            Err(why) => return self.hint = Some(why),
+            Err(why) => return self.say(why),
         }
         if !self.agent.sees {
-            self.hint = Some(format!("{} cannot see images; /model has others", self.agent.model));
+            self.say(format!("{} cannot see images; /model has others", self.agent.model));
         }
     }
 
@@ -247,7 +247,7 @@ impl<W: Write> App<W> {
     pub(super) fn has_to_wait(&mut self, name: &str) -> bool {
         let waits = self.work.is_some() && !matches!(name, "/quit" | "/btw");
         if waits {
-            self.hint = Some(format!("{name} is not available while it works; press esc to stop"));
+            self.say(format!("{name} is not available while it works; press esc to stop"));
         }
         waits
     }
@@ -263,7 +263,7 @@ impl<W: Write> App<W> {
             return None;
         }
         if name == "/btw" && self.side.open && self.side.is_waiting() && !rest.trim().is_empty() {
-            self.hint = Some("The answer on the side is not there yet".into());
+            self.say("The answer on the side is not there yet");
             return None;
         }
         self.input.clear();
@@ -284,7 +284,7 @@ impl<W: Write> App<W> {
         let command = whole.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty() && !whole.starts_with("!["));
         if let Some(command) = command {
             if self.work.is_some() {
-                self.hint = Some("You can run a command when it is done; press esc to stop".into());
+                self.say("You can run a command when it is done; press esc to stop");
                 return None;
             }
             self.input.take();
@@ -301,7 +301,7 @@ impl<W: Write> App<W> {
             return Some(Action::Quit);
         }
         if text.starts_with('/') && rest.is_empty() && !text[1..].contains('/') {
-            self.hint = Some(format!("Unknown command {text}; /help lists them all"));
+            self.say(format!("Unknown command {text}; /help lists them all"));
             return None;
         }
         let text = self.input.take();

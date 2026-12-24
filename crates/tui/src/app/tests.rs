@@ -131,7 +131,7 @@ fn the_mouse_scrolls_marks_and_clicks() {
     assert_eq!(marked, "run the tests");
     r.app.say_copied(&marked, Ok(()));
     assert_eq!(r.shown()[13], "  Copied 13 characters");
-    r.app.hint_ends = Some(Instant::now());
+    r.app.hint.as_mut().unwrap().1 = Some(Instant::now());
     assert!(r.shown()[13].contains("WORKSPACE"), "it goes away by itself");
 
     // A click in the input puts the cursor there, and one on the line above it goes back to the end.
@@ -2057,6 +2057,28 @@ fn images_are_shown_where_they_belong() {
 
 /// A long session with many of them is there at once.
 #[test]
+fn nothing_is_drawn_for_a_list_of_files_that_nobody_waits_for() {
+    let mut r = rig("files-late", 14, 60);
+    r.write("@main");
+    r.draw();
+    assert!(r.app.next_draw().is_some(), "the list is on its way");
+    r.app.input.clear();
+    std::thread::sleep(Duration::from_millis(500));
+    r.draw();
+    assert!(r.app.next_draw().is_none(), "it is there, and nothing moves");
+}
+
+#[test]
+fn a_hint_does_not_end_when_the_one_before_it_would_have() {
+    let mut r = rig("hints", 14, 60);
+    r.app.say_copied("words", Ok(()));
+    r.app.recap_begins(true);
+    assert!(r.app.next_draw().is_some());
+    r.draw();
+    assert!(r.app.next_draw().is_none() && r.shown().last().unwrap().contains("Looking back"));
+}
+
+#[test]
 fn the_images_of_a_session_are_made_before_it_is_shown() {
     let mut r = rig("images-first", 60, 120);
     let file = |name: &str| r.app.agent.cwd.join(name);
@@ -2071,7 +2093,8 @@ fn the_images_of_a_session_are_made_before_it_is_shown() {
     records.push(Record::Answer { text: "![red](red.png)".into() });
     r.app.replay(&records, 50);
     r.app.fetch_images();
-    assert_eq!(r.app.fetched.len(), 2, "each once, and not the broken one");
+    let images = r.app.fetched.values().flatten().count();
+    assert_eq!((r.app.fetched.len(), images), (3, 2), "each once, and the broken one is not tried again");
     files.iter().for_each(|file| std::fs::remove_file(file).unwrap_or_default());
 
     let shown = r.shown();

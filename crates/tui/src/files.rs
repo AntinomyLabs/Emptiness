@@ -41,13 +41,22 @@ impl Files {
         self.coming.is_some()
     }
 
-    pub fn get(&mut self) -> &[String] {
+    /// Takes the list, if one has arrived.
+    pub fn receive(&mut self) {
         match self.coming.as_ref().map(Receiver::try_recv) {
             Some(Ok(found)) => (self.found, self.made, self.coming) = (found, Some(Instant::now()), None),
             Some(Err(TryRecvError::Disconnected)) => (self.made, self.coming) = (Some(Instant::now()), None),
             _ => {}
         }
+    }
+
+    pub fn get(&self) -> &[String] {
         &self.found
+    }
+
+    /// When this list was made.
+    pub fn made(&self) -> Option<Instant> {
+        self.made
     }
 }
 
@@ -187,7 +196,7 @@ mod tests {
         let mut files = Files::default();
         files.look(Path::new("git"), &dir);
         while files.busy() {
-            files.get();
+            files.receive();
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(files.get(), expected);

@@ -42,13 +42,17 @@ impl<W: Write> App<W> {
             _ if self.side.open && self.side.is_at_it() && self.moves() => motion::FRAME,
             _ if self.files.busy() => Duration::from_millis(30),
             _ if self.is_animating() => Duration::from_millis(50),
-            _ if self.question.is_some() => return self.hint_ends,
+            _ if self.question.is_some() => return self.hint_ends(),
             Some(_) if self.moves() => motion::FRAME,
             Some(w) if w.running.is_some() => Duration::from_millis(250),
             Some(_) => Duration::from_millis(500),
-            None => return self.hint_ends,
+            None => return self.hint_ends(),
         };
         Some(self.last_draw + wait)
+    }
+
+    fn hint_ends(&self) -> Option<Instant> {
+        self.hint.as_ref()?.1
     }
 
     /// Whether what is under way is shown moving: for someone who looks at it.
@@ -62,9 +66,7 @@ impl<W: Write> App<W> {
         if let Some(work) = &mut self.work {
             work.look();
         }
-        if self.hint_ends.take_if(|end| *end <= Instant::now()).is_some() {
-            self.hint = None;
-        }
+        self.hint.take_if(|hint| hint.1.is_some_and(|end| end <= Instant::now()));
         self.update_suggestions();
         if self.screen.window.is_none() && self.suggesting == Suggest::Commands {
             // It goes with the command. The list would push some of it out of the window, where it stays.
@@ -133,7 +135,7 @@ impl<W: Write> App<W> {
                 let _ = self.draw(); // a terminal that is gone is noticed at the next drawing
             }
         });
-        let there = files.into_iter().zip(images).filter_map(|(file, image)| Some((file, Rc::new(image?))));
+        let there = files.into_iter().zip(images).map(|(file, image)| (file, image.map(Rc::new)));
         (self.fetched, self.fetching) = (there.collect(), None);
         (self.pending, self.dirty) = (pending, true);
     }
@@ -157,8 +159,10 @@ impl<W: Write> App<W> {
 
     fn image(&self, named: &Path) -> Option<Rc<Thumbnail>> {
         let file = self.file(named)?;
-        let fetched = self.fetched.get(&file).cloned();
-        fetched.or_else(|| Thumbnail::of(&file, &self.place()).map(Rc::new))
+        match self.fetched.get(&file) {
+            Some(fetched) => fetched.clone(),
+            None => Thumbnail::of(&file, &self.place()).map(Rc::new),
+        }
     }
 
     /// The file that the model or the person named. Nothing is fetched from anywhere.
@@ -288,10 +292,8 @@ impl<W: Write> App<W> {
     }
 
     fn footer(&mut self, rows: usize) -> Vec<Line> {
-        if let Some(hint) = &self.hint {
-            return vec![
-                indent().with(hint, if self.hint_ends.is_some() { Ink::Jade } else { Ink::Full }).cut(self.width),
-            ];
+        if let Some((hint, ends)) = &self.hint {
+            return vec![indent().with(hint, if ends.is_some() { Ink::Jade } else { Ink::Full }).cut(self.width)];
         }
         if self.show_keys {
             let keys = KEYS.iter().take(rows);

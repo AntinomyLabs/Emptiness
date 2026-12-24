@@ -39,7 +39,7 @@ use picker::Picker;
 use question::OpenQuestion;
 use side::Side;
 use standing::{Standing, reach};
-use suggest::Suggest;
+use suggest::{Offer, Suggest};
 use work::{Running, Work};
 
 pub use entry::Unfolded;
@@ -150,7 +150,7 @@ pub struct App<W: Write> {
     opening: Option<Opening>,
     /// Since when the images of a session are being made, and how far that is. Then those that are to be printed next.
     fetching: Option<(Instant, String)>,
-    fetched: HashMap<PathBuf, Rc<Thumbnail>>,
+    fetched: HashMap<PathBuf, Option<Rc<Thumbnail>>>,
     animated: bool,
     focused: bool,
     last_input: Instant,
@@ -158,6 +158,7 @@ pub struct App<W: Write> {
     picker: Option<Picker>,
     suggesting: Suggest,
     suggestions: Menu,
+    offer: Offer,
     /// The text whose list was closed, or which came from the history and is not being written.
     dismissed: Option<String>,
     files: Files,
@@ -176,9 +177,8 @@ pub struct App<W: Write> {
     /// Since when the last turn is over, until someone was told where things stand.
     rests: Option<Instant>,
     guess: Guess,
-    hint: Option<String>,
-    /// When the hint goes away by itself, if it does.
-    hint_ends: Option<Instant>,
+    /// Something to know, below the input, and when it goes away by itself, if it does.
+    hint: Option<(String, Option<Instant>)>,
     press_again: Option<PressAgain>,
     dirty: bool,
     last_draw: Instant,
@@ -210,6 +210,7 @@ impl<W: Write> App<W> {
             picker: None,
             suggesting: Suggest::Nothing,
             suggestions: Menu::default(),
+            offer: Offer::default(),
             dismissed: None,
             files: Files::default(),
             show_keys: false,
@@ -224,7 +225,6 @@ impl<W: Write> App<W> {
             rests: None,
             guess: Guess::Nothing,
             hint: None,
-            hint_ends: None,
             press_again: None,
             dirty: true,
             last_draw: Instant::now() - Duration::from_secs(1),
@@ -392,7 +392,7 @@ impl<W: Write> App<W> {
     pub fn recap_begins(&mut self, wanted: bool) -> LookBack {
         self.rests = None;
         if wanted {
-            (self.hint, self.dirty) = (Some("Looking back…".into()), true);
+            self.say("Looking back…");
         }
         LookBack { wanted, images: self.agent.images.clone(), turn: self.turns }
     }
@@ -412,10 +412,19 @@ impl<W: Write> App<W> {
         if asked.images != self.agent.images {
             return; // of another session
         }
-        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + cost, true);
+        self.pay(cost);
         if matches!(self.guess, Guess::Asked(at) if at == asked.at) {
             self.guess = guess.map_or(Guess::Nothing, Guess::There);
         }
+    }
+
+    /// Something beside the work has cost so much.
+    fn pay(&mut self, cost: f64) {
+        (self.agent.meter.cost, self.dirty) = (self.agent.meter.cost + cost, true);
+    }
+
+    fn say(&mut self, hint: impl Into<String>) {
+        (self.hint, self.dirty) = (Some((hint.into(), None)), true);
     }
 
     /// Nobody wants the one that is there, or on its way.

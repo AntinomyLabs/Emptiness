@@ -45,7 +45,7 @@ impl<W: Write> App<W> {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 window.press(row, column);
-                self.say(None);
+                self.hint = None;
             }
             MouseEventKind::Drag(MouseButton::Left) => window.drag(row, column),
             MouseEventKind::Up(MouseButton::Left) => match window.release() {
@@ -102,17 +102,12 @@ impl<W: Write> App<W> {
     }
 
     pub fn say_copied(&mut self, text: &str, outcome: io::Result<()>) {
-        let done = outcome.is_ok();
-        self.say(Some(match (outcome, text.lines().count()) {
+        let ends = outcome.is_ok().then(|| Instant::now() + COPIED);
+        let hint = match (outcome, text.lines().count()) {
             (Err(e), _) => e.to_string(),
             (Ok(()), 1) => format!("Copied {} characters", text.chars().count()),
             (Ok(()), lines) => format!("Copied {lines} lines"),
-        }));
-        self.hint_ends = done.then(|| Instant::now() + COPIED);
-    }
-
-    /// Something to know, below the input.
-    fn say(&mut self, hint: Option<String>) {
-        (self.hint, self.hint_ends) = (hint, None);
+        };
+        self.hint = Some((hint, ends));
     }
 }
