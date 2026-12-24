@@ -703,11 +703,11 @@ async fn a_reply_that_stands_still_is_asked_for_again() {
         _ => now(vec![say("It is 4.")]),
     };
     let mut r = rig("lull", Box::new(script));
-    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(100));
+    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(500));
     let started = Instant::now();
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     let took = started.elapsed();
-    assert!(took > Duration::from_millis(400) && took < Duration::from_secs(15), "twice as long each time: {took:?}");
+    assert!(took > Duration::from_millis(1500) && took < Duration::from_secs(15), "twice as long each time: {took:?}");
     assert_eq!((r.mock.requests.lock().unwrap().len(), r.agent.last_answer().as_deref()), (3, Some("It is 4.")));
     let seen = r.seen();
     let whys = retries(&seen);
@@ -715,10 +715,35 @@ async fn a_reply_that_stands_still_is_asked_for_again() {
     assert!(!r.sent(2)["messages"].to_string().contains("The answer is"), "half of a reply is not kept");
 }
 
+/// Some services begin a stream before they look at the request.
+#[tokio::test]
+async fn an_error_in_the_place_of_a_stream_is_told() {
+    let why = "messages: this one is not allowed here";
+    let mut r = rig("no-stream", Box::new(move |_, _| Answer::Instead(why)));
+    let end = r.agent.turn("go").await.unwrap();
+    assert!(matches!(&end, End::Stopped { why: told, .. } if told.contains(why)), "{end:?}");
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 1, "asking again would not help");
+}
+
+#[tokio::test]
+async fn the_model_hears_that_it_was_interrupted_before_another_try() {
+    let script = |n, _: &Value| if n == 0 { Answer::Later(30) } else { now(vec![say("Here again.")]) };
+    let mut r = rig("wait-interrupted", Box::new(script));
+    let cancel = r.agent.cancel.clone();
+    let (end, ()) = tokio::join!(r.agent.turn("go"), async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        cancel.cancel();
+    });
+    assert_eq!(end.unwrap(), End::Interrupted);
+    assert_eq!(r.agent.turn("go on").await.unwrap(), End::Done);
+    let sent = r.sent(1)["messages"].to_string();
+    assert_eq!(sent.matches("the person interrupted you").count(), 1, "{sent}");
+}
+
 #[tokio::test]
 async fn a_request_that_waits_for_its_turn_is_not_taken_for_lost() {
-    let mut r = rig("queued", Box::new(|_, _| Answer::Queued(Duration::from_millis(900), "At last.")));
-    r.agent.settings.lull = Duration::from_millis(100);
+    let mut r = rig("queued", Box::new(|_, _| Answer::Queued(Duration::from_millis(1500), "At last.")));
+    r.agent.settings.lull = Duration::from_millis(500);
     assert_eq!(r.agent.turn("go").await.unwrap(), End::Done);
     let seen = r.seen();
     assert_eq!((retries(&seen).len(), r.agent.last_answer().as_deref()), (0, Some("At last.")));
@@ -729,10 +754,10 @@ async fn a_request_that_waits_for_its_turn_is_not_taken_for_lost() {
 async fn a_slow_service_gets_the_time_it_needs() {
     let script = |_, body: &Value| match body["messages"].as_array().unwrap().last().unwrap().to_string() {
         last if last.contains("quick") => now(vec![say("At once.")]),
-        _ => Answer::Slow(Duration::from_millis(800), "Slowly."),
+        _ => Answer::Slow(Duration::from_millis(1500), "Slowly."),
     };
     let mut r = rig("slow", Box::new(script));
-    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_millis(300));
+    (r.agent.settings.retry_after, r.agent.settings.lull) = (Duration::from_millis(1), Duration::from_secs(1));
     for (question, tries) in [("one", 1), ("two", 0), ("quick", 0), ("three", 1)] {
         assert_eq!(r.agent.turn(question).await.unwrap(), End::Done);
         assert_eq!(retries(&r.seen()).len(), tries, "{question}: it is learned once, until the service is quick again");

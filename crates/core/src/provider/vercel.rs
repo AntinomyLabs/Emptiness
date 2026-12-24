@@ -102,7 +102,7 @@ impl Provider for Vercel {
     }
 
     fn unknown(&self) -> Model {
-        HERE
+        Model { thinks_aloud: false, ..HERE }
     }
 
     fn send<'a>(

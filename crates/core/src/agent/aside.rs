@@ -14,7 +14,7 @@ use super::reader::{LOOKS, Reader};
 use crate::ask::Person;
 use crate::auth::Accounts;
 use crate::bash;
-use crate::provider::{Delta, Failure, Model, Remedy, Reply, Request, Stop, Usage};
+use crate::provider::{Delta, Failure, LONG_LULL, Model, Remedy, Reply, Request, Stop, Usage};
 use crate::session::name_of;
 use crate::transcript::{Raw, from_person, handed_over, message, read, role, said};
 
@@ -81,7 +81,6 @@ pub struct Aside {
     prompt: String,
     tool: Value,
     ends: Vec<usize>,
-    lull: Duration,
     transcript: PathBuf,
     /// How many messages at its beginning may be another provider's, with what only that one can read.
     foreign: usize,
@@ -116,7 +115,6 @@ impl Agent {
             prompt: if anew { self.instructions().into() } else { told.prompt.clone() },
             tool: if anew { bash::spec() } else { told.tool.clone() },
             ends: self.ends.clone(),
-            lull: self.lull(),
             transcript: self.transcript.path().to_path_buf(),
             foreign: if anew { self.transcript.items().len() } else { 0 },
             sending: self.sending(),
@@ -222,7 +220,8 @@ impl Aside {
     /// The next reply, and what it cost.
     async fn paid(&self, items: &[Raw], on: &mut dyn FnMut(Delta)) -> (Result<Reply, Failure>, f64) {
         let bill = Bill { aside: self, spent: Cell::new(None) };
-        let reply = self.request(items, &bill.spent, on).await;
+        // The person can close it, and a server of their own may have to end the work first.
+        let reply = self.request(items, LONG_LULL, &bill.spent, on).await;
         (reply, self.cost(&bill.spent))
     }
 
@@ -242,12 +241,13 @@ impl Aside {
     pub(super) async fn request(
         &self,
         items: &[Raw],
+        lull: Duration,
         spent: &Cell<Option<Usage>>,
         on: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
         let session = self.transcript.parent().map(name_of).unwrap_or_default();
         let (model, effort, prompt, tool, ends) = (self.model, &self.effort, &self.prompt, &self.tool, &self.ends);
-        let (thoughts, lull) = (false, self.lull);
+        let thoughts = false;
         let request = Request { model, effort, prompt, tool, items, ends, session, thoughts, spent, lull };
         let provider = self.accounts.provider(&self.model);
         let auth = self.accounts.auth(&*provider).await?;

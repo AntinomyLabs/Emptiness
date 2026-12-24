@@ -170,6 +170,8 @@ pub struct Model {
     /// change costs the whole cache.
     pub effort_inside: bool,
     pub thinking: Thinking,
+    /// Is known to show its thoughts as they come, so that silence never means that it thinks.
+    pub thinks_aloud: bool,
     /// Takes system messages inside the conversation.
     pub system_notes: bool,
     /// Can look at pictures.
@@ -351,8 +353,12 @@ pub enum Delta {
     Alive,
 }
 
-/// How long a reply may stand still in the middle of a text. Models write without a pause there, slow ones too.
-pub const LULL: Duration = Duration::from_secs(90);
+/// How long a service may send nothing at all before its connection is taken for lost. Some write a whole command before
+/// they hand on the first word of it.
+pub const LULL: Duration = Duration::from_secs(180);
+/// The same where silence has a good reason: the model may be thinking and not show it, or a question waits behind the
+/// work.
+pub const LONG_LULL: Duration = Duration::from_secs(600);
 
 /// What the person can do about a failure. How that is done here, the interface says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,13 +378,23 @@ pub struct Failure {
     pub retry_after: Option<Duration>,
     /// The service had begun with the reply, so it may be paid for all the same.
     pub begun: bool,
+    /// Nothing came for longer than it should take. The service may only be slow.
+    pub stalled: bool,
     /// There is no sign-in, or it is not good any more.
     pub signed_out: bool,
 }
 
 impl Failure {
     pub fn fatal(text: impl Into<String>) -> Self {
-        Self { status: 0, text: plain(&text.into()), retry: false, retry_after: None, begun: false, signed_out: false }
+        Self {
+            status: 0,
+            text: plain(&text.into()),
+            retry: false,
+            retry_after: None,
+            begun: false,
+            stalled: false,
+            signed_out: false,
+        }
     }
 
     pub fn signed_out(text: impl Into<String>) -> Self {
@@ -446,8 +462,7 @@ pub struct Request<'a> {
     /// Gets what the reply has cost so far, from its first word on. So it is known too when the reply never ends, or
     /// nobody waits for it any more. Until the end, what the model wrote is estimated.
     pub spent: &'a Cell<Option<Usage>>,
-    /// When the reply stands still for so long in the middle of a text, the connection is taken for lost. Where there are
-    /// reasons for a pause it may take longer.
+    /// When nothing comes for so long the connection is taken for lost, see [`LULL`].
     pub lull: Duration,
 }
 

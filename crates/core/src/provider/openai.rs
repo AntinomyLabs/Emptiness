@@ -38,6 +38,7 @@ const OPENAI: Model = Model {
     default_effort: "high",
     effort_inside: true,
     thinking: Thinking::Sealed,
+    thinks_aloud: false,
     system_notes: true,
     sees: true,
     retires: None,

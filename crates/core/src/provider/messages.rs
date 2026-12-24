@@ -6,20 +6,20 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::pin::pin;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{fs, slice};
 
 use anthropic::error::RequestError;
-use anthropic::streaming::{ServerSentEvent, ServerSentEvents};
-use anthropic::{ApiResponse, CallError, Client, ClientBuilder, StreamError, transport};
-use futures_util::StreamExt;
+use anthropic::streaming::ServerSentEvents;
+use anthropic::{ApiResponse, CallError, Client, ClientBuilder, StreamError};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::{Call, Delta, Failure, Reply, Request, Stop, Thinking, Usage, plain};
+use super::{Call, Delta, Failure, LONG_LULL, Reply, Request, Stop, Thinking, Usage, plain};
 use crate::auth::{Auth, Key};
 use crate::bash;
 use crate::picture::{self, Picture};
@@ -71,8 +71,9 @@ impl Connection {
         translate: Translate,
         on: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Failure> {
-        let most = request.lull * AT_FIRST;
-        match timeout(most, call.raw()).await.map_err(|_| stalled(most))? {
+        // The limits here are shorter than those of the library, and it cannot tell the reasons for a pause.
+        let call = call.timeout(SILENCE).read_timeout(SILENCE);
+        match within(request.lull, call.raw()).await? {
             Ok(reply) => read(reply, request, translate, on).await,
             Err(e) => {
                 let failure = Failure::from(e);
@@ -321,27 +322,36 @@ async fn read(
     on: &mut dyn FnMut(Delta),
 ) -> Result<Reply, Failure> {
     let mut reply = Assembly::new(request.model.thinking);
-    match follow(Line::open(answer), &mut reply, request, translate, on).await {
+    match follow(answer.into_events(), &mut reply, request, translate, on).await {
         Ok(()) => Ok(reply.finish()),
         Err(failure) => Err(Failure { begun: failure.begun || reply.spent().is_some(), ..failure }),
     }
 }
 
 async fn follow(
-    mut line: Line,
+    mut events: ServerSentEvents,
     reply: &mut Assembly,
     request: &Request<'_>,
     translate: Translate,
     on: &mut dyn FnMut(Delta),
 ) -> Result<(), Failure> {
     let mut heard = Instant::now();
-    while let Some(event) = line.next(reply.pause.map(|times| request.lull * times), heard, on).await? {
+    loop {
+        let known = reply.speaks || request.model.thinks_aloud;
+        let limit = if known { request.lull } else { request.lull.max(LONG_LULL) };
+        let Some(event) = within(limit, events.try_next()).await?? else {
+            return Err(Failure::lost("the stream ended before the reply did"));
+        };
         let v: Value = match event.data() {
             "" => Value::Null,
             data => serde_json::from_str(data).map_err(|e| Failure::lost(format!("unreadable event: {e}")))?,
         };
         // Something between that only keeps the connection open, which it could do forever.
         if v.is_null() || event.event() == "ping" || v["type"] == "ping" || v["type"] == "keepalive" {
+            if heard.elapsed() >= SILENCE {
+                let failure = Failure::lost("nothing of the reply has come for a long time");
+                return Err(Failure { begun: true, ..failure });
+            }
             on(Delta::Alive);
             continue;
         }
@@ -353,64 +363,20 @@ async fn follow(
             return Ok(());
         }
     }
-    Err(Failure::lost("the stream ended before the reply did"))
 }
 
-/// How many times the usual pause it may take until a reply begins, or the next piece of a command comes: a service may
-/// have others to serve first, and some hand on a command in large pieces.
-const AT_FIRST: u32 = 2;
-/// How often it is looked whether the service is still there.
-const LOOK: Duration = Duration::from_secs(5);
-
-/// A connection can be lost without any sign of it, as behind a proxy or while the computer slept.
-fn stalled(time: Duration) -> Failure {
-    Failure { begun: true, ..Failure::lost(format!("nothing has come for {} seconds", time.as_secs())) }
-}
-
-/// The events of a reply, and when anything at all came last. That may be less than an event: many services send comments
-/// to say that a request waits for its turn.
-struct Line {
-    events: ServerSentEvents,
-    last: Arc<Mutex<Instant>>,
-}
-
-impl Line {
-    fn open(answer: ApiResponse<Value>) -> Self {
-        let last = Arc::new(Mutex::new(Instant::now()));
-        let is_stream = answer.header("content-type").is_some_and(|kind| kind.starts_with("text/event-stream"));
-        let events = if is_stream {
-            let mark = last.clone();
-            let bytes = answer.into_stream().inspect(move |_| *mark.lock().unwrap() = Instant::now());
-            ServerSentEvents::from_body(transport::Body::from_stream(bytes))
-        } else {
-            answer.into_events() // which says what it is instead
-        };
-        Self { events, last }
-    }
-
-    /// The next event, unless nothing comes for longer than the `limit`, or nothing but signs of life since the model was
-    /// `heard`.
-    async fn next(
-        &mut self,
-        limit: Option<Duration>,
-        heard: Instant,
-        on: &mut dyn FnMut(Delta),
-    ) -> Result<Option<ServerSentEvent>, Failure> {
-        let look = limit.unwrap_or(LOOK).min(LOOK);
-        while heard.elapsed() < SILENCE {
-            if let Ok(event) = timeout(look, self.events.try_next()).await {
-                return Ok(event?);
-            }
-            let still = self.last.lock().unwrap().elapsed();
-            if limit.is_some_and(|limit| still >= limit) {
-                return Err(stalled(still));
-            }
-            if still < look {
-                on(Delta::Alive);
-            }
+/// Waits for something that a service sends, but not longer than this: a connection can be lost without any sign of it,
+/// as behind a proxy. The time is counted in steps, so that none is counted in which this process stood still.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Result<T, Failure> {
+    const STEPS: u32 = 20;
+    let mut work = pin!(work);
+    for _ in 0..STEPS {
+        if let Ok(done) = timeout(limit / STEPS, &mut work).await {
+            return Ok(done);
         }
-        Err(Failure { begun: true, ..Failure::lost("nothing of the reply has come for a long time") })
     }
+    let why = format!("nothing has come for {} seconds", limit.as_secs());
+    Err(Failure { begun: true, stalled: true, ..Failure::lost(why) })
 }
 
 struct Assembly {
@@ -428,8 +394,8 @@ struct Assembly {
     id: String,
     stop: String,
     refusal: String,
-    /// How many times the usual pause may pass before the next piece. `None` where the model may think and not show it.
-    pause: Option<u32>,
+    /// The last that came was a piece of a text or of a command. Then the model is not thinking.
+    speaks: bool,
     finished: bool,
 }
 
@@ -447,7 +413,7 @@ impl Assembly {
             id: String::new(),
             stop: String::new(),
             refusal: String::new(),
-            pause: Some(AT_FIRST),
+            speaks: false,
             finished: false,
         }
     }
@@ -469,13 +435,8 @@ impl Assembly {
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(Delta)) {
         let has = |key: &str| v["delta"][key].as_str().is_some_and(|piece| !piece.is_empty());
-        let shows_thoughts = self.thinking == Thinking::Plain;
-        self.pause = match self.pause {
-            _ if v["type"] != "content_block_delta" => shows_thoughts.then_some(AT_FIRST),
-            _ if has("text") || shows_thoughts && has("thinking") => Some(1),
-            _ if has("partial_json") => Some(AT_FIRST),
-            pause => pause,
-        };
+        // An empty piece says nothing about that.
+        self.speaks = v["type"] == "content_block_delta" && (self.speaks || has("text") || has("partial_json"));
         match v["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 count(&mut self.usage, &v["message"]["usage"]);
@@ -685,31 +646,37 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_is_only_short_where_the_model_cannot_be_thinking() {
+    fn it_is_known_when_the_model_is_not_thinking() {
         let text = |piece: &str| delta(json!({"type": "text_delta", "text": piece}));
         let end = json!({"type": "content_block_stop"});
-        // After each of these: with thoughts that are shown, and with others.
-        let events = [
-            (json!({"type": "message_start", "message": {"model": "m-1"}}), Some(2), None),
-            (start(json!({"type": "thinking", "thinking": ""})), Some(2), None),
-            (delta(json!({"type": "thinking_delta", "thinking": ""})), Some(2), None),
-            (delta(json!({"type": "thinking_delta", "thinking": "Checking."})), Some(1), None),
-            (end.clone(), Some(2), None),
-            (start(json!({"type": "text", "text": ""})), Some(2), None),
-            (text("Half"), Some(1), Some(1)),
-            (text(""), Some(1), Some(1)),
-            (end, Some(2), None),
-            (start(json!({"type": "tool_use", "id": "a", "name": "bash", "input": {}})), Some(2), None),
-            (delta(json!({"type": "input_json_delta", "partial_json": "{"})), Some(2), Some(2)),
-        ];
-        for thinking in [Thinking::Plain, Thinking::Signed, Thinking::Sealed] {
-            let mut reply = Assembly::new(thinking);
-            assert_eq!(reply.pause, Some(2), "nothing has come yet");
-            for (event, shown, hidden) in &events {
-                reply.event(event, &mut |_| {});
-                assert_eq!(reply.pause, if thinking == Thinking::Plain { *shown } else { *hidden }, "{event}");
-            }
+        let mut reply = Assembly::new(Thinking::Signed);
+        for (event, speaks) in [
+            (json!({"type": "message_start", "message": {}}), false),
+            (start(json!({"type": "thinking", "thinking": ""})), false),
+            (delta(json!({"type": "thinking_delta", "thinking": "Checking."})), false),
+            (end.clone(), false),
+            (start(json!({"type": "text", "text": ""})), false),
+            (text("Half"), true),
+            (text(""), true),
+            (end, false),
+            (start(json!({"type": "tool_use", "id": "a", "name": "bash", "input": {}})), false),
+            (delta(json!({"type": "input_json_delta", "partial_json": "{"})), true),
+        ] {
+            reply.event(&event, &mut |_| {});
+            assert_eq!(reply.speaks, speaks, "{event}");
         }
+    }
+
+    #[tokio::test]
+    async fn time_in_which_the_process_stood_still_does_not_count() {
+        let limit = Duration::from_millis(200);
+        let stopped = tokio::spawn(async { std::thread::sleep(2 * Duration::from_millis(200)) });
+        let soon = async {
+            stopped.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        within(limit, soon).await.unwrap();
+        assert!(within(limit, std::future::pending::<()>()).await.unwrap_err().stalled);
     }
 
     #[test]

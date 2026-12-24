@@ -41,6 +41,7 @@ const CLAUDE: Model = Model {
     default_effort: "high",
     effort_inside: true,
     thinking: Thinking::Signed,
+    thinks_aloud: false,
     system_notes: true,
     sees: true,
     retires: None,

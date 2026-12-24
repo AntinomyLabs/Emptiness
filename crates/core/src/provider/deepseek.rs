@@ -38,6 +38,7 @@ pub(super) const DEEPSEEK: Model = Model {
     default_effort: "high",
     effort_inside: false,
     thinking: Thinking::Plain,
+    thinks_aloud: true,
     // Only the list says which models take them; to the others they would be a new prompt.
     system_notes: false,
     sees: true,

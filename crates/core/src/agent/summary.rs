@@ -3,9 +3,8 @@
 
 use std::cell::Cell;
 use std::io;
-use std::time::Instant;
 
-use super::{Agent, By, End, Event, HARNESS, grouped, long_wait};
+use super::{Agent, By, End, Event, HARNESS, SHORTEST, grouped, long_wait};
 use crate::journal::Record;
 use crate::provider::Reply;
 use crate::transcript::from_person;
@@ -102,23 +101,24 @@ impl Agent {
         );
         let mut tried = 0;
         loop {
+            if self.affordable() < SHORTEST {
+                return Err("the rest of the budget does not pay for a summary".into());
+            }
             self.emit(Event::Summarizing);
             let aside = self.on_the_side();
             let (mut items, mut nobody_hears) = (aside.context(), |_| {});
             items.push(from_person(&ask, self.transcript.path()));
-            let (spent, started) = (Cell::new(None), Instant::now());
+            let spent = Cell::new(None);
             let failure = tokio::select! {
-                reply = aside.request(&items, &spent, &mut nobody_hears) => match reply {
+                reply = aside.request(&items, self.lull(), &spent, &mut nobody_hears) => match reply {
                     Ok(reply) => return Ok(reply),
-                    Err(failure) => {
-                        self.learn_pace(started.elapsed(), false);
-                        Some(failure)
-                    }
+                    Err(failure) => Some(failure),
                 },
                 _ = self.cancel.cancelled() => None,
             };
             self.meta.cost += aside.cost(&spent);
             let Some(failure) = failure else { return Err("it was stopped".into()) };
+            self.learn_from(&failure);
             tried += 1;
             if !failure.retry || tried == TRIES || long_wait(&failure).is_some() {
                 return Err(failure.text);

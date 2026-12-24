@@ -450,6 +450,7 @@ impl Agent {
             self.transcript.hand_over();
             self.meta.told.provider = self.model.provider.into();
             // Nothing of it is in the cache there.
+            self.cache_entry = None;
             self.begin_with_instructions();
             self.meta.told.effort.clear();
         }
@@ -486,6 +487,9 @@ impl Agent {
         self.model = chosen; // another one may have stood in for it
         self.meta.seconds = before + started.elapsed().as_secs_f64();
         self.adopt_edit(By::Person)?; // saving must not overwrite what the person changed during the last reply
+        if matches!(end, Ok(End::Interrupted)) {
+            self.note("the person interrupted you.");
+        }
         self.transcript.save()?;
         self.session.save(&self.meta)?;
         self.finish_turn().await;
@@ -538,7 +542,6 @@ impl Agent {
                 self.transcript.push(message("user", results));
                 self.adopt_edit(By::Model)?;
                 if stopped {
-                    self.meta.told.notes.push("[harness] the person interrupted you.".into());
                     return Ok(End::Interrupted);
                 }
             }
@@ -778,16 +781,18 @@ impl Agent {
             }
             self.emit(Event::Thinking);
             let started = Instant::now();
-            let outcome = self.send().await;
-            self.learn_pace(started.elapsed(), matches!(outcome, Some(Ok(_))));
-            let failure = match outcome {
+            let failure = match self.send().await {
                 Some(Ok(reply)) => {
+                    if started.elapsed() < self.settings.lull {
+                        self.stalls = self.stalls.saturating_sub(1);
+                    }
                     self.transcript.accepted()?;
                     return Ok(Ok(reply));
                 }
                 Some(Err(failure)) => failure,
                 None => return Ok(Err(End::Interrupted)),
             };
+            self.learn_from(&failure);
             if failure.rejects_thinking() && !stripped {
                 stripped = true;
                 self.transcript.strip_thinking(0);
@@ -829,18 +834,13 @@ impl Agent {
         }
     }
 
-    /// How long the next reply may stand still.
+    /// How long the next reply may stand still: twice as long after each that did, until the service is quick again.
     fn lull(&self) -> Duration {
         self.settings.lull * (1 << self.stalls)
     }
 
-    /// A reply took so long, and it came or not. Without a long wait there is no reason to be patient any more.
-    fn learn_pace(&mut self, took: Duration, came: bool) {
-        if !came && took >= self.lull() {
-            self.stalls = (self.stalls + 1).min(3);
-        } else if came && took < self.settings.lull {
-            self.stalls = 0;
-        }
+    fn learn_from(&mut self, failure: &Failure) {
+        self.stalls = (self.stalls + u32::from(failure.stalled)).min(2);
     }
 
     /// How long a reply may be now. Many services refuse a request if the context and the longest reply together do not
@@ -934,7 +934,6 @@ impl Agent {
                     self.transcript.push(said(heard.trim_end()));
                     self.log(Record::Answer { text: heard });
                 }
-                self.meta.told.notes.push("[harness] the person interrupted you.".into());
             }
         }
         outcome

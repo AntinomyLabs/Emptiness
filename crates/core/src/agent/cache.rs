@@ -15,6 +15,8 @@ const LONG_LIVED: Duration = Duration::from_secs(30 * 60);
 pub const WORTH_A_WORD: u64 = 4_000;
 /// How long a cache may be counted on whose provider only says that it keeps it for hours.
 const KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
+/// After a pause of so many minutes, the pause is the likely reason.
+const PAUSE: u64 = 5;
 
 /// What the model that answered last has in its cache and another one has to read again.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,9 +26,6 @@ pub struct Loss {
     /// What the next request pays for them, with that model and with the other. `None` where a price is not known.
     pub costs: Option<(f64, f64)>,
 }
-/// After a pause of so many minutes, the pause is the likely reason.
-const PAUSE: u64 = 5;
-
 /// The last request, as far as its cache entry can still be kept alive.
 pub(super) struct CacheEntry {
     /// How many messages it had, and where the ones before it ended: enough to send the same request again.
@@ -64,7 +63,9 @@ impl Agent {
     /// again. A refresh only reads it, which is far cheaper, until many of them together cost what they save.
     fn time_to_refresh(&self) -> Option<Duration> {
         let life = self.model.cache_life.filter(|life| *life < LONG_LIVED)?;
-        let (after, cache_entry) = (self.settings.refresh_after?, self.cache_entry.as_ref()?);
+        // Another model or effort finds nothing of it, and would only write it anew.
+        let cache_entry = self.cache_entry.as_ref().filter(|_| !self.cache_gone())?;
+        let after = self.settings.refresh_after?;
         let (read, write) = self.model.cache_cost(cache_entry.tokens);
         let age = cache_entry.read_at.elapsed().unwrap_or_default();
         let worth = cache_entry.spent + read < write - read && self.affordable() >= SHORTEST;
@@ -346,6 +347,7 @@ mod tests {
     fn the_cache_is_kept_only_while_that_is_worth_it() {
         let mut agent = agent("kept", "opus");
         assert!(agent.time_to_refresh().is_none(), "nothing was sent yet");
+        agent.meta.told.provider = "claude".into();
 
         let cache_entry = |age: u64, spent: f64| {
             let read_at = SystemTime::now() - Duration::from_secs(age);
@@ -369,7 +371,23 @@ mod tests {
         agent.model = Model::find("gpt").unwrap();
         assert!(agent.time_to_refresh().is_none(), "half an hour is long enough");
         agent.model = Model::find("opus").unwrap();
+        assert!(agent.time_to_refresh().is_some());
         agent.settings.refresh_after = None;
         assert!(agent.time_to_refresh().is_none());
+    }
+
+    #[test]
+    fn the_cache_is_not_kept_for_another_model() {
+        let mut agent = agent("kept-for", "opus");
+        let answered = agent.model;
+        agent.meta.told.provider = "claude".into();
+        agent.meta.asked = format!("{} {}", answered.id, agent.first_effort());
+        let read_at = SystemTime::now() - Duration::from_secs(250);
+        agent.cache_entry = Some(CacheEntry { sent: 1, ends: Vec::new(), read_at, tokens: 100_000, spent: 0.0 });
+        assert_eq!(agent.time_to_refresh(), Some(Duration::ZERO));
+        agent.model = Model::find("sonnet").unwrap();
+        assert_eq!(agent.time_to_refresh(), None, "it would write all of it");
+        agent.model = answered;
+        assert_eq!(agent.time_to_refresh(), Some(Duration::ZERO));
     }
 }

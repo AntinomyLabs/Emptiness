@@ -23,6 +23,7 @@ const UNKNOWN: Model = Model {
     max_tokens: 32_000,
     peak_hours: &[],
     efforts: &EFFORTS,
+    thinks_aloud: false,
     sees: false,
     ..DEEPSEEK
 };

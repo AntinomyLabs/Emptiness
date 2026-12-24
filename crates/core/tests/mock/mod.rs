@@ -29,6 +29,8 @@ pub enum Answer {
     Hang(&'static str),
     /// Says for so long only that the request waits for its turn, and then these words.
     Queued(Duration, &'static str),
+    /// Begins a stream, and then there is an error in its place.
+    Instead(&'static str),
     /// Says nothing at all for so long, and then these words.
     Slow(Duration, &'static str),
     /// Gives up with an error that has no type, as DeepSeek does when it is too busy to begin.
@@ -243,6 +245,11 @@ fn write(mut s: TcpStream, answer: Answer, mut usage: Value) -> std::io::Result<
             events(&mut s, &[say(text)], Duration::ZERO, usage, true)?;
             event(&mut s, json!({"type": "message_delta", "delta": whole(&[]), "usage": {"output_tokens": 9}}))?;
             return event(&mut s, json!({"type": "message_stop"}));
+        }
+        Answer::Instead(why) => {
+            let error = json!({"type": "error", "error": {"type": "invalid_request_error", "message": why}});
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")?;
+            return s.write_all(error.to_string().as_bytes());
         }
         Answer::Away => return Ok(()),
         Answer::GivesUp(why) => {
