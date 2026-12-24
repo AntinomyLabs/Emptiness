@@ -28,6 +28,10 @@ const ASKING: &str = "Work inside this needs nobody's consent, so plan to stay i
                       When a command cannot do its job there, set access on that call and give the reason, and the person is \
                       asked. If they say no, do without; never look for a way around.";
 
+/// Which browser the sandbox of macOS has room for: the model would try the one with windows first, and ask to leave.
+const BROWSER: &str = "To see a page, use Chromium's headless shell, which Playwright starts by itself for a headless \
+                       Chromium: it works inside, with --no-sandbox. Chrome and other browsers do not.";
+
 /// What the model is told about [`crate::search`], where it has it.
 const SEARCHING: &str = "To look something up on the web, run search 'WHAT YOU WANT TO KNOW' 'KEYWORDS': it prints what \
                          pages say about it, and where they are. search URL 'QUESTION' prints what that page says about \
@@ -240,6 +244,9 @@ impl Sandbox {
     pub fn describe(&self) -> String {
         let mut limits = self.limits();
         if self.mode != Mode::Yolo {
+            if cfg!(target_os = "macos") {
+                limits += &format!(" {BROWSER}");
+            }
             limits += &format!(" {ASKING}");
             if !self.outside.is_empty() {
                 let programs: Vec<String> = self.outside.iter().map(|p| format!("{p:?}")).collect();

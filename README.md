@@ -205,6 +205,7 @@ Good to know:
 - Downloading new Cargo or Go dependencies writes to your home directory, so it needs to leave the sandbox. npm, pip and uv only need the network.
 - On macOS, commands reach every server on your computer, also those of your other programs, such as a database. If one of these is a proxy, a command that names it gets to the network without asking. The usual variables for a proxy, such as `HTTPS_PROXY`, are only passed on once the network is open.
 - A server that listens on every address can also be reached by others in your local network, as when you start it yourself.
+- On macOS, Chromium without a window works inside the sandbox, so the agent can test a page and take pictures of it with Playwright without asking. Chrome and other browsers need to leave it.
 - Docker does not work inside the sandbox.
 - On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. Bubblewrap cannot keep a command from making files that are not there yet: a repository where the workspace has none, a submodule, or a `commondir` that points git elsewhere. Git would take settings from those.
 

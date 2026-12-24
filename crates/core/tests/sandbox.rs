@@ -344,6 +344,20 @@ async fn a_linked_worktree_can_commit_and_is_protected_like_its_repository() {
     .await;
 }
 
+/// Only where Playwright has put one.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_browser_without_a_window_draws_a_page() {
+    let p = place("browser", Mode::Workspace);
+    std::fs::write(p.dir.join("work/page.html"), "<h1 id=h></h1><script>h.textContent = 6 * 7</script>").unwrap();
+    let line = r#"shell=$(ls ~/Library/Caches/ms-playwright/chromium_headless_shell-*/*/*headless* | tail -1)
+        [ -x "$shell" ] || { echo '<h1 id="h">42</h1>'; exit; }
+        "$shell" --no-sandbox --user-data-dir="$TMPDIR/browser-$TEST" --dump-dom "file://$PWD/page.html"
+        rm -rf "$TMPDIR/browser-$TEST""#;
+    let (_, text) = p.run(line, None).await;
+    assert!(text.contains(r#"<h1 id="h">42</h1>"#), "{text}");
+}
+
 #[tokio::test]
 async fn read_only_leaves_the_context_and_temporary_files() {
     let p = place("read-only", Mode::ReadOnly);

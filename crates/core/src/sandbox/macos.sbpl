@@ -32,5 +32,11 @@
 ; start programs outside the sandbox.
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 
+; Chromium without a window, for tests and screenshots. Its parts find each other through a port named after the program
+; and its process number, and it wants to hear when the computer sleeps. A browser that could have a window needs the
+; window server and Launch Services instead, which lead out of the sandbox.
+(allow mach-register mach-lookup (global-name-regex #"[.]MachPortRendezvousServer[.][0-9]+$"))
+(allow iokit-open-user-client (iokit-user-client-class "RootDomainUserClient"))
+
 ; F_MAKECOMPRESSED (80) and F_TRANSFEREXTENTS (110) change files without asking for the right to write.
 (deny system-fcntl (fcntl-command 80) (fcntl-command 110))
