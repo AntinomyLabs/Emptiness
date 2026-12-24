@@ -183,13 +183,29 @@ pub struct Model {
 }
 
 impl Model {
-    /// By its ID, or by a part of it such as `sonnet`. The first match is the newest.
+    /// By its ID, or by a part of it such as `sonnet`. The first match is the newest. `vercel:` before it means the one of
+    /// that provider, since several can have a model of the same name.
     pub fn find(name: &str) -> Option<Self> {
         let name = name.trim().to_lowercase();
         let all = models();
-        let exact = all.iter().find(|m| m.id.eq_ignore_ascii_case(&name));
-        let part = || all.iter().find(|m| !name.is_empty() && m.id.to_lowercase().contains(&name));
-        exact.or_else(part).copied()
+        let whole = all.iter().find(|m| m.id.eq_ignore_ascii_case(&name));
+        let (provider, name) = match name.split_once(':') {
+            Some((provider, name)) if all.iter().any(|m| m.provider == provider) => (provider, name),
+            _ => ("", &*name),
+        };
+        let first = |fits: &dyn Fn(&str) -> bool| {
+            let mut theirs = all.iter().filter(|m| provider.is_empty() || m.provider == provider);
+            theirs.find(|m| !name.is_empty() && fits(&m.id.to_lowercase()))
+        };
+        let found = whole.or_else(|| first(&|id| id == name));
+        // Gateways have the maker before the name.
+        let found = found.or_else(|| first(&|id| id.rsplit_once('/').is_some_and(|(_, own)| own == name)));
+        found.or_else(|| first(&|id| id.contains(name))).copied()
+    }
+
+    /// With its provider: [`Self::find`] has no other under this name.
+    pub fn name(&self) -> String {
+        format!("{}:{}", self.provider, self.id)
     }
 
     /// `wanted`, if it knows that one.
@@ -200,7 +216,7 @@ impl Model {
     /// Who may answer after a refusal of this category. For these two the provider wants the refusal to stand.
     pub fn stand_in(&self, category: &str) -> Option<Self> {
         let stands = matches!(category, "general_harms" | "reasoning_extraction");
-        self.deputy.filter(|_| !stands).and_then(Self::find)
+        self.deputy.filter(|_| !stands).and_then(|deputy| Self::find(&format!("{}:{deputy}", self.provider)))
     }
 
     pub fn has_price(&self) -> bool {
@@ -466,5 +482,18 @@ mod tests {
         assert_eq!(Model::find("deepseek/deepseek-v4.1-flash-1214").unwrap().provider, "vercel");
         assert_eq!((old.effort("max"), old.effort("medium"), old.peak_hours.len()), ("max", "high", 0));
         assert!(Model::find("openai/gpt-6").is_none());
+    }
+
+    #[test]
+    fn a_name_leads_to_the_provider_that_was_meant() {
+        for model in models() {
+            let found = Model::find(&model.name()).unwrap();
+            assert_eq!((found.id, found.provider), (model.id, model.provider));
+        }
+        let id = |name| Model::find(name).map(|m| m.id);
+        assert_eq!(id("vercel:1017"), Some("deepseek/deepseek-v4.1-flash-1017"));
+        assert_eq!(id("deepseek-v4.1-flash-1017"), id("vercel:1017"), "the maker can be left out");
+        assert_eq!(id("DeepSeek:flash"), Some("deepseek-flash"));
+        assert!(id("deepseek:1017").is_none() && id("vercel:").is_none() && id("nobody:flash").is_none());
     }
 }

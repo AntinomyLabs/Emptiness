@@ -17,7 +17,15 @@ The idea comes from [FreeHand](https://github.com/microsoft/FreeHand) by Microso
 
 ## Quickstart
 
-Install on macOS or Linux with Rust 1.94.1 or newer:
+On Linux, take the program from the [latest release](https://github.com/AntinomyLabs/Emptiness/releases/latest). It runs on any distribution that has bash:
+
+```shell
+mkdir -p ~/.local/bin
+curl -fL "https://github.com/AntinomyLabs/Emptiness/releases/latest/download/emptiness-linux-$(uname -m)" -o ~/.local/bin/emptiness
+chmod +x ~/.local/bin/emptiness
+```
+
+On macOS, or to build it yourself, install it with Rust 1.94.1 or newer:
 
 ```shell
 cargo install --locked --git https://github.com/AntinomyLabs/Emptiness emptiness
@@ -72,12 +80,12 @@ With `-p`, what comes through a pipe or from a file is added to the message, as 
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017` |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017`; `vercel:1017` is the one of that provider (`claude`, `deepseek`, `openai` or `vercel`) |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
 | `--network` | Let sandboxed commands use the network |
-| `--search` | Let the model search the web without asking; with `-p` it cannot do that otherwise |
+| `--search` | Let the model search the web with `-p` too, where it cannot do that otherwise |
 | `--add-dir DIR` | Make another folder writable; can be repeated |
 | `--time-limit TIME` | How long the work may take, such as `15m`: the model is told, and hears it when a fifth is left, but nothing ends the work then |
 | `--budget DOLLARS` | With `--print`: end the work when it has cost that much |
@@ -87,12 +95,12 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | Command | |
 |---|---|
 | `/new`, `/resume` | Start a new session, or go back to an earlier one |
-| `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time. The models come from the providers you are signed in to, so a new one is there as soon as they have it |
+| `/model`, `/effort` | Choose the model and how much it thinks; remembered for next time. `/model` lists the models under their providers, and choosing one is also how you change the provider. The lists come from those you are signed in to, so a new model is there as soon as they have it |
 | `/context` | Show what fills the context; `/context edit` opens it in your editor |
 | `/compact` | Make the context shorter now: the model writes a summary of it. What you said stays word for word, and so do the last rounds. `/compact the login bug` says what matters most in it |
 | `/history` | Read everything that happened in the session, in your pager |
 | `/copy` | Copy the last answer |
-| `/btw QUESTION` | Talk on the side, also while the agent works. It opens a small window with an input of its own, and `/btw` alone brings the last talk back |
+| `/btw QUESTION` | Talk on the side, also while the agent works. It opens a small window with an input of its own; `/btw` alone brings the last talk back, and `/btw /new` starts over |
 | `/recap` | Say in a sentence or two where things stand; `/recap off` and `/recap on` choose whether that also comes by itself |
 | `/guess` | Switch the guess of your next message off, or on again |
 | `/mouse` | Take the mouse from the terminal: what you mark is copied, the wheel scrolls, and a click opens a thought or an output, chooses from a list or puts the cursor in the input; remembered for next time |
@@ -123,7 +131,11 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 
 The model can ask for several commands at once. They run one after another, so that a later one can build on an earlier one. Commands appear while the model writes them, and the last lines of what they print while they run. A thought is shown as its first line; with the mouse, a click opens it, or the rest of an output, and another closes it. Under each command, its changes to files are shown with added lines in green and removed lines in red. They are found by comparing the files a command names before and after it runs, so a file it changes without naming it, as a formatter does, is not listed.
 
-The window of `/btw` stands beside the conversation, or below it if the terminal is narrower than 100 columns or has the mouse. It stays open while the work goes on, and what you type there goes on with that talk. `tab` or a click takes you from one to the other, and `esc` closes it. The model answers with the conversation before it, but nothing of the talk stays in the context.
+What Emptiness says to a command, and a question that you have answered, go away with your next command or message, or with Esc. When something has changed, a line about it stays. Without the mouse, what your terminal has scrolled away already stays too.
+
+The window of `/btw` stands beside the conversation, or below it if the terminal is narrower than 100 columns or has the mouse. It stays open while the work goes on, and what you type there goes on with that talk. `tab` or a click takes you from one to the other, and `esc` closes it. The model answers with the conversation before it, but nothing of the talk stays in the context. `/new` in this window starts over.
+
+For such an answer the model can look something up, with commands and with `search`, while the work goes on. These commands only read, also after `/yolo`: they cannot change your files or the context, and they get no more access than that. They reach the network if you have opened it for the session, or after `/yolo`. If you want to be asked before the first search, that happens in this window; what you allow there holds for the work too. Each ends after 45 seconds, and there are at most eight rounds of them for a question. The window shows what is looked up, and closing it ends that. Where there is no sandbox, the model answers from what it knows.
 
 `/undo` takes back the last turn as if it had never been: the model forgets it, the files of your project are as they were before it, and your message is in the input again, to be changed and sent once more. It can be repeated for earlier turns, also after a restart, and the prompt cache stays valid. `/redo` brings a turn back until you send something new.
 
@@ -164,7 +176,7 @@ The workspace is the git repository you start in, or the current directory if th
 | Read files | Allowed, except Emptiness's sign-ins, the macOS Keychain and the journals of sessions |
 | Write in the workspace and temporary folders | Allowed |
 | Write anywhere else | Asks first |
-| Search the web and read pages with `search` | Asks once in a session |
+| Search the web and read pages with `search` | Allowed, unless you turn it off |
 | Start servers and connect to them on this computer | Allowed |
 | Use the network | Asks first |
 | Change git config or hooks | Asks first |
@@ -183,7 +195,7 @@ Limits are enforced by the system for the command and everything it starts: Seat
 
 Good to know:
 
-- Commands can read files outside the workspace, also what earlier sessions left in `~/.emptiness`, such as your messages. Once the network is open, they can also send what they read. What the model searches for, and the addresses it opens, leave your computer too once you have allowed that.
+- Commands can read files outside the workspace, also what earlier sessions left in `~/.emptiness`, such as your messages. Once the network is open, they can also send what they read. What the model searches for, and the addresses it opens, leave your computer too. A page or a file could talk the model into putting something private there: if that worries you, use `/sandbox search off`.
 - No command gets the environment variables of the providers, which begin with `ANTHROPIC_`, `DEEPSEEK_`, `OPENAI_`, `AI_GATEWAY_`, `PARALLEL_` or `EMPTINESS_SERVER_`: not in the sandbox, not outside it, not with `--yolo`. A program that needs one has to get it another way. This is no guarantee, because commands can still read a key in a file such as `~/.zshrc`, the variables a container was started with, or on macOS those of your other programs that are running. `/login` is the safer way.
 - A command or program you allow to leave the sandbox can do what you can, which includes reading your sign-ins. A program that is let out may also be told by a command to start others.
 - A command you allow finds programs by name only where no other command could have put them. What it names by a path, such as a script in the project, is as the agent left it: look at it first.
@@ -210,7 +222,7 @@ Large images are made smaller, to 2000 pixels at most. When there are too many f
 
 The model looks things up with a small program as well: `search 'a question' 'keywords'` prints what pages say about it and where they are, `search URL 'a question'` prints what one page says about it, and `search URL` prints a page as text. It works like any other command, so a long page can go into a file or through `grep` instead of into the context.
 
-The searches are done by [Parallel](https://parallel.ai), which receives what is searched for and the addresses of the pages. Commands get no network for it: Emptiness itself asks Parallel, after you have allowed it once in a session. `--search` or `/sandbox search on` allows it without a question, and in `yolo` mode nothing is asked. With `-p` it is off unless you give `--search`, so that a benchmark does not find its answers on the web by accident.
+The searches are done by [Parallel](https://parallel.ai), which receives what is searched for and the addresses of the pages. Commands get no network for it: Emptiness itself asks Parallel. The model can do this without asking you. After `/sandbox search off` you are asked before the first search of a session instead, also in later sessions, until `/sandbox search on`. In `yolo` mode nothing is asked. With `-p` the search is off unless you give `--search`, so that a benchmark does not find its answers on the web by accident.
 
 It works without an account, a few searches at a time. With `PARALLEL_API_KEY` set, more are possible, and Parallel charges your account for them. Emptiness does not count that in what a session costs.
 
@@ -241,7 +253,9 @@ Because the context is the model's to change, what happened is recorded separate
 
 What was sent before comes from the prompt cache and costs a fraction. Editing it means that everything after the edit has to be paid in full once; the model is told how many rounds it takes until that pays off. Messages that are only added, such as an image, leave the cache as it is, and so does updating Emptiness in the middle of a session.
 
-The status line shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. While the model works, the line above the input says how fast its last reply was written, in tokens a second, and below the answer that is said for the whole turn. The time counts from the first piece of a reply, or from the request where the thoughts are not shown, as with Claude and OpenAI. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. OpenAI keeps it for at least half an hour, DeepSeek for hours.
+Another model, or the same one at another provider, has nothing of the conversation in its cache. When that makes the next request dearer, Emptiness asks first, and offers a new session instead. A session that you take up again keeps the model it had, unless you name one with `--model` or in the environment, or are no longer signed in to its provider. New sessions get the one you chose last, and so does every run with `-p`.
+
+The status line names the model, and with sign-ins at more than one provider also who serves it, such as `VIA VERCEL`. It shows how much of the last request came from the cache, and `/context` has the numbers for the whole session. While the model works, the line above the input says how fast its last reply was written, in tokens a second, and below the answer that is said for the whole turn. The time counts from the first piece of a reply, or from the request where the thoughts are not shown, as with Claude and OpenAI. When a large part was not found there, a line says how much was paid for it and why. Claude forgets its cache after five minutes, so it is refreshed while a long command runs, for as long as that is cheaper than writing it again. OpenAI keeps it for at least half an hour, DeepSeek for hours.
 
 `/effort` leaves the cache as it is with Claude and OpenAI, which take the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
 
@@ -286,6 +300,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
 | [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
 | [`agent/room.rs`](crates/core/src/agent/room.rs), [`agent/summary.rs`](crates/core/src/agent/summary.rs), [`shorten.rs`](crates/core/src/shorten.rs) | When a context is too large, and what goes then |
+| [`agent/aside.rs`](crates/core/src/agent/aside.rs), [`agent/reader.rs`](crates/core/src/agent/reader.rs) | Questions on the side, and what can be looked up for them |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
 | [`sandbox.rs`](crates/core/src/sandbox.rs) | What commands may do, with [Seatbelt](crates/core/src/sandbox/macos.rs) or [bubblewrap](crates/core/src/sandbox/linux.rs) |
 | [`jobs.rs`](crates/core/src/jobs.rs) | What commands leave running, and how it ends |

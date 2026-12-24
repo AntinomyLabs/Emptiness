@@ -18,7 +18,7 @@ mod work;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -73,12 +73,13 @@ enum PressAgain {
     Clear,
 }
 
-/// What was printed last. A command stands close to the thought before it, and to a command that printed nothing.
-/// Everything else has an empty line before it.
+/// What was printed last. A command stands close to the thought before it, and to a command that printed nothing, and so
+/// do notes to each other. Everything else has an empty line before it.
 #[derive(PartialEq, Clone, Copy)]
 enum Block {
     Nothing,
     Command,
+    Note,
     Other,
 }
 
@@ -134,6 +135,8 @@ pub struct App<W: Write> {
     size: (usize, usize),
     width: usize,
     height: usize,
+    /// Whether it says that a request is made again.
+    retrying: bool,
     /// What is finished and not printed yet.
     pending: Vec<Entry>,
     /// What was printed since the person's last message, and how many rows of the window above the live lines it has.
@@ -164,6 +167,8 @@ pub struct App<W: Write> {
     stream: Option<Writing>,
     work: Option<Work>,
     agent: Standing,
+    /// Whether the person has more than one provider, and so has to see which one it is.
+    pub names_provider: bool,
     /// Where the meter is drawn while it moves to its new place.
     drawn_context: f64,
     turns: usize,
@@ -186,6 +191,7 @@ impl<W: Write> App<W> {
             size,
             width: size.0,
             height: size.1,
+            retrying: false,
             pending: Vec::new(),
             printed: Vec::new(),
             printed_rows: 0,
@@ -211,6 +217,7 @@ impl<W: Write> App<W> {
             work: None,
             drawn_context: agent.meter.context as f64,
             agent,
+            names_provider: false,
             turns: 0,
             rests: None,
             guess: Guess::Nothing,
@@ -280,10 +287,33 @@ impl<W: Write> App<W> {
         if from_harness(text).is_none() {
             self.input.keep(text);
         }
-        self.begin_message();
+        // News comes by itself, and must not take away what someone is reading.
+        if from_harness(text).is_none() {
+            self.keep_unseen();
+            self.begin_message();
+        }
         self.print_user_message(text);
         (self.work, self.rests) = (Some(Work::new(self.agent.meter.cost)), None);
         self.guess = Guess::Nothing;
+    }
+
+    /// What was said just before a message that did not wait for it stays: nobody has seen it.
+    fn keep_unseen(&mut self) {
+        for entry in &mut self.pending {
+            if let Entry::Passing(lines, _) = entry {
+                *entry = Entry::Lines(std::mem::take(lines));
+            }
+        }
+    }
+
+    /// Something else is about to have the terminal, and what it leaves there moves the rows above.
+    pub fn step_aside(&mut self) -> io::Result<()> {
+        self.clear();
+        self.draw()?;
+        if self.screen.window.is_none() {
+            self.printed_rows = 0;
+        }
+        self.screen.clear()
     }
 
     /// The person runs a command themself.
@@ -309,13 +339,14 @@ impl<W: Write> App<W> {
         let mut work = Work::new(self.agent.meter.cost);
         work.quiet = true;
         work.set_label(what);
-        self.start_block(Block::Nothing); // the first screen would hide it
+        self.end_opening(); // it would hide this
         (self.work, self.dirty) = (Some(work), true);
     }
 
     /// What the tab or the window of the terminal is called: where this runs, and whether it needs the person.
     pub fn title(&self) -> String {
         let state = match (&self.question, &self.work) {
+            _ if self.side.has_question() => '?',
             (Some(_), _) => '?',
             (_, Some(_)) => '●',
             _ => '○',
@@ -326,6 +357,7 @@ impl<W: Write> App<W> {
     }
 
     pub fn end_turn(&mut self, end: End) {
+        self.end_retry();
         self.end_stream();
         self.end_thought(Block::Other);
         let work = self.work.take();
@@ -419,6 +451,7 @@ impl<W: Write> App<W> {
         };
         if let Event::Text(_) | Event::Update(_) | Event::Thought(_) | Event::Writing(_) = &event {
             self.work.iter_mut().for_each(Work::hear);
+            self.end_retry();
         }
         match event {
             Event::Thinking => {
@@ -468,9 +501,9 @@ impl<W: Write> App<W> {
             Event::EditRefused(why) => self.print_refused_edit(&why),
             Event::Missed(miss) => self.print_miss(&miss),
             Event::Retrying { why, wait } => {
-                self.begin_again(format!("↳ Retrying in {}", seconds(wait).to_lowercase()), &why)
+                self.begin_again(format!("↳ Retrying in {}", seconds(wait).to_lowercase()), &why, false)
             }
-            Event::Declined(why) => self.begin_again("↳ Asking another model".into(), &why),
+            Event::Declined(why) => self.begin_again("↳ Asking another model".into(), &why, true),
             Event::Delivered(text) => {
                 self.input.keep(&text);
                 self.print_user_message(&text);
@@ -486,12 +519,27 @@ impl<W: Write> App<W> {
         }
     }
 
+    /// There is a reply, or no hope of one: nobody has to know any more what it took.
+    fn end_retry(&mut self) {
+        if std::mem::take(&mut self.retrying) {
+            self.clear();
+        }
+    }
+
     /// The reply so far counts for nothing, and another one is to come.
-    fn begin_again(&mut self, text: String, why: &str) {
-        let note = if self.stream.is_some() { "  the reply starts over" } else { "" };
+    fn begin_again(&mut self, text: String, why: &str, lasts: bool) {
+        self.end_retry();
+        let twice = self.stream.is_some();
+        let note = if twice { "  the reply starts over" } else { "" };
         let mut lines = vec![Line::of(text, Ink::Ochre).with(note, Ink::Dim)];
         lines.extend(indented(why, Ink::Dim, self.width));
-        self.print(lines);
+        // Only what explains a text that stands there twice, or who answers, is of use later.
+        self.retrying = !(twice || lasts);
+        if self.retrying {
+            self.show(lines)
+        } else {
+            self.print(lines)
+        }
         if let Some(work) = &mut self.work {
             work.start_over(Some("WAITING"));
         }

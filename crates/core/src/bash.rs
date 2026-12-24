@@ -201,6 +201,25 @@ pub async fn run(
     }
 }
 
+/// Runs a command that is only to look something up: `limit` seconds at most, and no longer than somebody waits for it.
+/// Nothing it started stays behind.
+pub async fn run_within(command: Command, limit: u64, out: &Path) -> io::Result<Output> {
+    struct Ends(i32);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            if !alive_in(self.0).is_empty() {
+                kill(self.0);
+            }
+        }
+    }
+    let running = Running::start(command, Some(limit), out)?;
+    let _ends = Ends(running.session);
+    match running.wait(std::future::pending(), &Cancel::new()).await? {
+        Waited::For(output) => Ok(output),
+        Waited::Cancelled(_) => Err(io::ErrorKind::Interrupted.into()),
+    }
+}
+
 /// A command from its start until the model knows how it ended.
 #[derive(Debug)]
 pub struct Running {
@@ -450,6 +469,24 @@ mod tests {
         for (end, _) in whole.char_indices() {
             assert!(command.starts_with(&unfinished(&whole[..end])), "{}", &whole[..end]);
         }
+    }
+
+    #[tokio::test]
+    async fn what_nobody_waits_for_any_more_ends() {
+        let out = std::env::temp_dir().join(format!("emptiness-bash-within-{}", std::process::id()));
+        let started = |line: &str| {
+            let mut bash = Command::new("bash");
+            bash.args(["-c", line]);
+            run_within(bash, 1, &out)
+        };
+        let session = || std::fs::read_to_string(&out).unwrap().lines().next().unwrap().parse::<i32>().unwrap();
+        let waiting = started("echo $$; sleep 60 & sleep 60");
+        assert!(tokio::time::timeout(Duration::from_millis(500), waiting).await.is_err());
+        assert!(alive_in(session()).is_empty());
+        let over = started("echo $$; sleep 60 & exit 3").await.unwrap();
+        assert!(over.text.contains("[exit 3") && alive_in(session()).is_empty(), "nor does it leave anything");
+        assert_eq!(started("echo $$; sleep 60").await.unwrap().killed, Some("timeout"));
+        let _ = std::fs::remove_file(&out);
     }
 
     #[tokio::test]

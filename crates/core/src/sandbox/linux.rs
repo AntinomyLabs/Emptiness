@@ -121,10 +121,15 @@ fn bubblewrap() -> Option<&'static str> {
 
 /// Bash, in a view of the file system where only what is open can be written. Later mounts cover earlier ones.
 pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Result<Command> {
+    // SAFETY: it only asks who runs this.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    // Not for root: the kernel shows no new processes to someone who gave root's rights away, as below.
+    let apart = sandbox.apart && !is_root;
     let mut m = Mounts::default();
     m.ro(Path::new("/"));
     // Devices of its own: the person's terminals are out of reach.
-    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm", "--bind", PROCESSES, "/proc"]);
+    m.args(&["--dev", "/dev", "--tmpfs", "/dev/shm"]);
+    m.args(if apart { &["--unshare-pid", "--proc", "/proc"] } else { &["--bind", PROCESSES, "/proc"] });
     let (open, repositories) = sandbox.open();
     open.iter().for_each(|dir| m.rw(dir));
     // A sandbox that could change the place its own limits are read from would be none.
@@ -152,27 +157,27 @@ pub(super) fn command(sandbox: &Sandbox, session: &Path, online: bool) -> io::Re
     }
     // With root's rights over its mounts a command could open them again, and as the same user as the holder it could
     // reach all files through it. Nobody else has any here, and bubblewrap makes them another user by itself.
-    // SAFETY: it only asks who runs this.
-    if unsafe { libc::geteuid() } == 0 {
+    if is_root {
         m.args(&["--unshare-user", "--cap-drop", "ALL"]);
     }
     let mut command = Command::new(bubblewrap().unwrap_or(BUBBLEWRAP[0]));
     command.args(m.0).args(["--", "bash"]);
-    confine(&mut command, shared()?, online);
+    confine(&mut command, shared()?, online, apart);
     Ok(command)
 }
 
 /// Before bubblewrap starts: the processes of the other commands, the files that show them and, without the network,
-/// their network, which bubblewrap cannot join by itself; and no Unix sockets.
+/// their network, which bubblewrap cannot join by itself; and no Unix sockets. Whoever has joined processes cannot make
+/// new ones for itself, so a command that is to be apart joins none.
 #[cfg(target_os = "linux")]
-fn confine(command: &mut Command, shared: &'static Shared, online: bool) {
+fn confine(command: &mut Command, shared: &'static Shared, online: bool, apart: bool) {
     use std::os::fd::AsRawFd;
     // The processes are joined last: that holds only for those the command starts, which bubblewrap does.
     let namespaces = [
         Some((shared.user.as_raw_fd(), libc::CLONE_NEWUSER)),
         (!online).then_some((shared.net.as_raw_fd(), libc::CLONE_NEWNET)),
         Some((shared.files.as_raw_fd(), libc::CLONE_NEWNS)),
-        Some((shared.pid.as_raw_fd(), libc::CLONE_NEWPID)),
+        (!apart).then_some((shared.pid.as_raw_fd(), libc::CLONE_NEWPID)),
     ];
     let filter = kernel::no_unix_sockets();
     // SAFETY: between fork and exec there are only system calls. The handles are never closed.
@@ -200,7 +205,7 @@ fn confine(command: &mut Command, shared: &'static Shared, online: bool) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn confine(_: &mut Command, _: &Shared, _: bool) {}
+fn confine(_: &mut Command, _: &Shared, _: bool, _: bool) {}
 
 /// The filter of system calls. It is set between fork and exec, where nothing may be allocated.
 #[cfg(target_os = "linux")]

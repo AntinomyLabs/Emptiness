@@ -39,7 +39,7 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
     let mut ui = Ui::new(&host.agent)?;
     ui.app.load_history(home().join("history.jsonl"));
     if options.resume {
-        commands::show_session(&mut ui, host);
+        commands::take_up(&mut ui, host);
     } else {
         commands::show_opening(&mut ui, host);
     }
@@ -88,6 +88,8 @@ async fn run(host: &mut Host, options: Options) -> io::Result<()> {
             })?,
         }
     }
+    ui.app.clear();
+    ui.app.draw()?;
     ui.app.screen.leave_window()?;
     if !host.agent.transcript().is_empty() {
         print!("To continue this session, run emptiness -c\r\n");

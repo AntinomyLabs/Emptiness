@@ -31,7 +31,7 @@ mod shorten;
 pub mod transcript;
 mod undo;
 
-pub use agent::{Agent, Answer, Aside, End, Event, Inbox, Meter, Settings};
+pub use agent::{Agent, Answer, Aside, End, Event, Inbox, Look, Meter, Progress, Settings};
 pub use ask::{Person, Question};
 pub use auth::Accounts;
 pub use changes::Change;

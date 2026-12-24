@@ -37,7 +37,7 @@ impl<W: Write> App<W> {
             _ if self.stream.as_ref().is_some_and(|s| !s.coming.is_empty()) => SMOOTH,
             _ if self.drawn_context != self.agent.meter.context as f64 => SMOOTH,
             _ if self.side.open && self.side.is_writing() => SMOOTH,
-            _ if self.side.open && self.side.is_waiting() && self.moves() => motion::FRAME,
+            _ if self.side.open && self.side.is_at_it() && self.moves() => motion::FRAME,
             _ if self.files.busy() => Duration::from_millis(30),
             _ if self.is_animating() => Duration::from_millis(50),
             _ if self.question.is_some() => return self.hint_ends,
@@ -63,6 +63,11 @@ impl<W: Write> App<W> {
         if self.hint_ends.take_if(|end| *end <= Instant::now()).is_some() {
             self.hint = None;
         }
+        self.update_suggestions();
+        if self.screen.window.is_none() && self.suggesting == Suggest::Commands {
+            // It goes with the command. The list would push some of it out of the window, where it stays.
+            self.clear();
+        }
         let mut done = Vec::new();
         for entry in std::mem::take(&mut self.pending) {
             if matches!(entry, Entry::Turn) {
@@ -76,15 +81,14 @@ impl<W: Write> App<W> {
             done.extend(lines);
             self.printed.push(entry);
         }
-        self.update_suggestions();
         let (mut bottom, (mut row, mut column)) = self.bottom();
         let room = self.height.saturating_sub(bottom.len() + 1);
         if let Some(asked) = &mut self.question {
             asked.in_sight = asked.fits(room);
             if !asked.in_sight {
                 let way = match (self.height < self.size.1, self.side.focused) {
-                    (true, true) => "esc closes the talk below",
-                    (true, false) => "tab, then esc closes the talk below",
+                    (true, true) => "esc closes the talk",
+                    (true, false) => "tab, then esc closes the talk",
                     _ => "enlarge the window, or press esc",
                 };
                 bottom.pop();
@@ -103,6 +107,10 @@ impl<W: Write> App<W> {
             self.screen.pane = Some(self.side.pane(self.moves(), waits));
         }
         self.screen.draw(&done, lines, pinned, (row, column))?;
+        if self.screen.window.is_none() {
+            // What the live lines have pushed out does not come back when there are fewer again.
+            self.printed_rows = self.printed_rows.min(self.size.1.saturating_sub(self.screen.live_rows()));
+        }
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
     }
@@ -268,8 +276,11 @@ impl<W: Write> App<W> {
             lines.push(help(enter, "esc close").cut(self.width));
             return lines;
         }
-        let model = Line::of(self.agent.model.to_uppercase(), Ink::Azure)
-            .with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
+        // The maker, which gateways put before the name, would look like the provider.
+        let name = self.agent.model.rsplit('/').next().unwrap_or_default().to_uppercase();
+        let model = Line::of(name, Ink::Azure).with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
+        let via = if self.names_provider { format!("  VIA {}", self.agent.provider.to_uppercase()) } else { "".into() };
+        let whole = model.clone().with(via, Ink::Dim);
         let mut reach = self.agent.reach.clone();
         match self.agent.jobs.iter().filter(|job| job.is_running()).count() {
             0 => {}
@@ -280,7 +291,11 @@ impl<W: Write> App<W> {
         let room = |right: &Line| self.width.saturating_sub(INDENT + reach.width() + right.width() + 5);
         let size = Line::of(short(self.agent.meter.context), Ink::Mute);
         let full = self.usage(size.clone().with(format!(" / {}", short(self.agent.meter.window)), Ink::Dim));
-        let right = if model.width() <= room(&full) { full } else { self.usage(size) };
+        let less = self.usage(size);
+        let choices = [(&whole, &full), (&whole, &less), (&model, &full)];
+        let best = choices.into_iter().find(|(model, right)| model.width() <= room(right));
+        let (model, right) = best.unwrap_or((&model, &less));
+        let (model, right) = (model.clone(), right.clone());
         let fits = INDENT + reach.width() + right.width() + 2 <= self.width;
         // The line above the input shows the size too.
         let right = if fits { right } else { self.usage(Line::new()) };
@@ -311,7 +326,7 @@ impl<W: Write> App<W> {
     fn activity(&self, room: usize) -> Vec<Line> {
         if let Some(asked) = &self.question {
             let esc = if self.work.is_some() { "esc stop" } else { "esc cancel" };
-            return asked.lines(self.width, room, esc);
+            return asked.lines(self.width, room, (!self.side.focused).then_some(esc));
         }
         let mut lines = Vec::new();
         let Some(work) = &self.work else { return lines };

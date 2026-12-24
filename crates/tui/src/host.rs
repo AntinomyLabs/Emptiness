@@ -3,8 +3,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use emptiness_core::provider::Model;
 use emptiness_core::session::{Past, home};
-use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Session, helpers};
+use emptiness_core::{Accounts, Agent, Event, Person, Question, Sandbox, Search, Session, helpers};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::format::{ago, tilde};
@@ -17,6 +18,12 @@ pub struct Host {
     pub feed: Feed,
     pub person: Person,
     pub agent: Agent,
+    /// The model that new sessions get. One that was taken up may go on with its own.
+    pub usual: Model,
+    /// Whether that was named for this start. Then the session that is taken up at the start gets it too.
+    pub names_model: bool,
+    /// Whether the model may search the web in a new session.
+    pub search: Search,
 }
 
 /// What comes in from work under way.
@@ -58,7 +65,9 @@ impl Host {
         if !options.print {
             agent.person = person.clone();
         }
-        Ok(Self { accounts, cwd, feed: Feed { events, questions }, person, agent })
+        let names_model = options.names_model && (options.resume || options.choose);
+        let (usual, search) = (options.model, options.search);
+        Ok(Self { accounts, cwd, feed: Feed { events, questions }, person, agent, usual, search, names_model })
     }
 
     /// A new session with the same settings. What was allowed for the old one is over.
@@ -68,6 +77,8 @@ impl Host {
 
     pub fn open_session(&mut self, session: Session) -> io::Result<()> {
         self.agent = self.agent.for_session(session)?;
+        self.agent.model = self.usual;
+        self.agent.sandbox.search = self.search;
         Ok(())
     }
 }

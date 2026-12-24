@@ -74,6 +74,9 @@ pub struct Told {
     pub effort: String,
     /// Who wrote the last replies.
     pub provider: String,
+    /// The model of the last turn that got a reply, as the person chose it, with its provider. Another may have stood in
+    /// for it.
+    pub model: String,
     /// Its size in tokens.
     pub context: u64,
     /// The limits of the sandbox as the model last heard them.

@@ -103,10 +103,11 @@ impl Agent {
         loop {
             self.emit(Event::Summarizing);
             let aside = self.on_the_side();
-            let (ask, mut nobody_hears) = (vec![from_person(&ask, self.transcript.path())], |_| {});
+            let (mut items, mut nobody_hears) = (aside.context(), |_| {});
+            items.push(from_person(&ask, self.transcript.path()));
             let spent = Cell::new(None);
             let failure = tokio::select! {
-                reply = aside.request(ask, &spent, &mut nobody_hears) => match reply {
+                reply = aside.request(&items, &spent, &mut nobody_hears) => match reply {
                     Ok(reply) => return Ok(reply),
                     Err(failure) => Some(failure),
                 },

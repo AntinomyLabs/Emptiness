@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Agent, By, listed};
+use super::{Agent, By, Doing, listed};
 use crate::journal::Record;
 use crate::session::Told;
 use crate::transcript::{Raw, text_of};
@@ -32,6 +32,7 @@ impl Agent {
         let tool = self.transcript.is_empty().then(|| self.meta.told.tool.clone());
         self.log(Record::Began { context, tool });
         self.in_turn = true;
+        self.is_doing(Doing::Next);
         Ok(())
     }
 
@@ -50,6 +51,7 @@ impl Agent {
     fn write_down(&mut self, records: Vec<Record>) {
         records.into_iter().chain([Record::Ended]).for_each(|record| self.log(record));
         self.in_turn = false;
+        self.is_doing(Doing::Nothing);
     }
 
     /// The program ends, maybe in the middle of a turn, whose commands are over by now. What it changed until then can be

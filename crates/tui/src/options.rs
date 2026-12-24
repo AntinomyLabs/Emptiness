@@ -21,15 +21,17 @@ usage: emptiness [options] [message]
   -r, --resume          choose an earlier session of this directory
   -p, --print           print the answer to the message and exit; what comes through a
                         pipe is added to it, and with - or no message it is the message
-      --model NAME      opus (default), sonnet, fable, deepseek, gpt, or a full model ID
+      --model NAME      opus (default), sonnet, fable, deepseek, gpt, or a full model ID;
+                        PROVIDER:NAME for the one of claude, deepseek, openai or
+                        vercel
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
                         read-only: they change nothing   yolo: no limits
       --yolo            the same as --sandbox yolo: commands can do anything you
                         can, and nothing is asked
       --network         open the network to sandboxed commands
-      --search          let the model search the web without asking; with --print it
-                        cannot do that otherwise
+      --search          with --print: let the model search the web, which it can
+                        do without this only where somebody is there
       --add-dir DIR     another folder that commands may write in; can be repeated
       --time-limit TIME how long the work may take, such as 15m or 900s: the
                         model is told, and hears it when little is left, but
@@ -58,6 +60,8 @@ pub struct Options {
     pub choose: bool,
     pub print: bool,
     pub model: Model,
+    /// Whether it was named for this start, and not only remembered.
+    pub names_model: bool,
     pub effort: String,
     pub keep_cache: Option<Duration>,
     pub context_limit: Option<u64>,
@@ -74,8 +78,8 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
     let (mut model, mut effort) = (set("EMPTINESS_MODEL"), set("EMPTINESS_EFFORT"));
     let (mut message, mut resume, mut choose, mut print) = (Vec::new(), false, false, false);
-    let (mut sandbox, mut network, mut folders) = (set("EMPTINESS_SANDBOX"), false, Vec::new());
-    let mut search = Search::Ask;
+    let (mut sandbox, mut folders) = (set("EMPTINESS_SANDBOX"), Vec::new());
+    let (mut network, mut search) = (false, false);
     let (mut time_limit, mut budget) = (None, None);
     let mut args = arguments()?.into_iter();
     while let Some(arg) = args.next() {
@@ -99,7 +103,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
             "--sandbox" => sandbox = Some(value("--sandbox")?),
             "--yolo" => sandbox = Some("yolo".into()),
             "--network" => network = true,
-            "--search" => search = Search::On,
+            "--search" => search = true,
             "--add-dir" => folders.push(value("--add-dir")?.into()),
             "--time-limit" => time_limit = Some(duration(&value("--time-limit")?)?),
             "--budget" => budget = Some(dollars(&value("--budget")?)?),
@@ -117,6 +121,7 @@ pub async fn parse() -> Result<Option<Options>, String> {
     let named = server::named().as_ref().map_err(Clone::clone)?;
     // What was chosen the last time, or else a model there is a sign-in for.
     let accounts = Accounts::new(&home());
+    let names_model = model.is_some() || named.is_some();
     let model = match (model, named) {
         (Some(name), _) => pick_model(&name, &accounts).await?,
         (None, Some(named)) => named.model,
@@ -140,16 +145,28 @@ pub async fn parse() -> Result<Option<Options>, String> {
         choose,
         print,
         model,
+        names_model,
         effort,
         keep_cache: keep_cache(set("EMPTINESS_KEEP_CACHE").as_deref())?,
         context_limit: context_limit(set("EMPTINESS_CONTEXT").as_deref())?,
         sandbox: pick_mode(sandbox.as_deref())?,
         network,
-        search,
+        search: who_searches(search, print, settings::get("search").as_deref()),
         folders,
         time_limit,
         budget,
     }))
+}
+
+/// Whether the model may search the web. Where nobody is there, only if that was `said`: a benchmark is not to find its
+/// answers there by accident.
+fn who_searches(said: bool, print: bool, kept: Option<&str>) -> Search {
+    match (said, print, kept) {
+        (true, ..) => Search::On,
+        (_, true, _) => Search::Off,
+        (.., Some("ask")) => Search::Ask,
+        _ => Search::On,
+    }
 }
 
 /// Such as 90s, 15m or 2h. A number alone is seconds.
@@ -209,9 +226,8 @@ pub fn pick_mode(name: Option<&str>) -> Result<Mode, String> {
 
 /// Asks everyone there is a sign-in for which models they have now. Says who did not answer, and why.
 pub async fn ask_for_models(accounts: &Accounts) -> Vec<String> {
-    let signed_in = accounts.providers().iter().filter(|p| accounts.source(&***p).is_some());
-    let asked = signed_in.map(|p| async {
-        let why = accounts.ask_for_models(&**p).await.err()?;
+    let asked = accounts.signed_in().into_iter().map(|p| async move {
+        let why = accounts.ask_for_models(&*p).await.err()?;
         Some(format!("{}: {}", p.name(), why.text))
     });
     join_all(asked).await.into_iter().flatten().collect()
@@ -243,6 +259,19 @@ mod tests {
         let read = |text| duration(text).map(|d| d.as_secs());
         assert_eq!((read("900"), read("90s"), read("15m"), read("2h")), (Ok(900), Ok(90), Ok(900), Ok(7200)));
         assert!(read("15 minutes").is_err() && read("0s").is_err() && read("m").is_err());
+    }
+
+    #[test]
+    fn the_model_searches_the_web_unless_nobody_is_there_or_wants_that() {
+        assert_eq!(
+            (who_searches(false, false, None), who_searches(false, false, Some("ask"))),
+            (Search::On, Search::Ask)
+        );
+        assert_eq!(
+            (who_searches(false, true, None), who_searches(false, true, Some("on"))),
+            (Search::Off, Search::Off)
+        );
+        assert_eq!((who_searches(true, true, None), who_searches(true, false, Some("ask"))), (Search::On, Search::On));
     }
 
     #[test]

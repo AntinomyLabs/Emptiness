@@ -14,7 +14,9 @@ use emptiness_core::provider::vercel::Vercel;
 use emptiness_core::search::Searches;
 use emptiness_core::session::{Meta, Told};
 use emptiness_core::transcript::{self, SAID};
-use emptiness_core::{Accounts, Agent, End, Event, Mode, Model, Person, Record, Sandbox, Search, Session, picture};
+use emptiness_core::{
+    Accounts, Agent, End, Event, Mode, Model, Person, Progress, Record, Sandbox, Search, Session, picture,
+};
 use mock::{Answer, Mock, Script, bash, now, say, think, thought};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -307,6 +309,7 @@ async fn another_model_answers_when_a_classifier_declines() {
     assert!(costs[1] > 0.0 && costs[2] == 0.0, "free only before the first word: {costs:?}");
 
     assert_eq!(r.agent.model, asked);
+    assert_eq!(r.agent.answered_by(), Some(asked), "whoever goes on with this wants that one");
     r.agent.turn("again").await.unwrap();
     assert_eq!(r.sent(5)["model"], "claude-opus-5-6", "the next turn begins with the one that was chosen");
 }
@@ -2221,8 +2224,8 @@ fn with_search(name: &str, commands: &'static [&'static str]) -> (Rig, Arc<Atomi
     let mut r = rig(
         name,
         Box::new(move |n, _| match commands.get(n) {
-            Some(command) => now(vec![bash(&format!("t{n}"), "look it up", command)]),
-            None => now(vec![say("Done.")]),
+            Some(command) if !command.is_empty() => now(vec![bash(&format!("t{n}"), "look it up", command)]),
+            _ => now(vec![say("Done.")]),
         }),
     );
     let program = r.home.join("bin/search");
@@ -2429,9 +2432,14 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
     let cancel = r.agent.cancel.clone();
     let ask = async {
         tokio::time::sleep(Duration::from_millis(500)).await; // a command is running
-        let answer = aside.clone().ask("which file was it?".into()).await;
+        let first = "which file was it?".to_string();
+        let answer = aside.clone().go_on(Vec::new(), first, Person::default(), |_| {}).await;
         let (before, mut heard) = (vec![("which file was it?".into(), "parse.rs".into())], String::new());
-        let next = aside.go_on(before, "which line?".into(), |piece| heard.push_str(piece)).await;
+        let on = |progress| match progress {
+            Progress::Text(piece) => heard.push_str(&piece),
+            Progress::Look(look) => panic!("{look:?}"),
+        };
+        let next = aside.go_on(before, "which line?".into(), Person::default(), on).await;
         cancel.cancel();
         assert_eq!((next.text, heard.as_str()), (Ok("Line 7.".into()), "Line 7."), "it is heard while it is written");
         answer
@@ -2441,7 +2449,12 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
     let talk: Vec<_> =
         all[all.len() - 3..].iter().map(|m| (m["role"].as_str().unwrap(), m["content"].to_string())).collect();
     assert_eq!([talk[0].0, talk[1].0, talk[2].0], ["user", "assistant", "user"]);
-    assert!(talk[0].1.contains("on the side. Answer") && talk[1].1.contains("parse.rs"), "{talk:?}");
+    let before = &all[all.len() - 5..all.len() - 3];
+    assert!(
+        before[0]["role"] == "user" && before[1]["content"][0]["text"].to_string().contains("sleep 1"),
+        "{before:?}"
+    );
+    assert!(talk[0].1.contains("a question on the side") && talk[1].1.contains("parse.rs"), "{talk:?}");
     assert!(talk[2].1.contains("which line?") && !talk[2].1.contains("[harness]"), "{talk:?}");
     assert_eq!(r.sent(1)["messages"].as_array().unwrap().last(), Some(&all[all.len() - 3]), "the cache has it");
     assert_eq!((answer.text, answer.question.as_str()), (Ok("parse.rs".into()), "which file was it?"));
@@ -2453,6 +2466,213 @@ async fn a_question_on_the_side_leaves_nothing_behind() {
     assert!(!r.agent.transcript().items().iter().any(|m| m.get().contains("which file")));
     let aside = r.agent.meter().cost - cost_of_rounds(&r.agent);
     assert!(answer.cost > 0.0 && aside > answer.cost && aside < answer.cost * 3.0, "but it is paid for");
+}
+
+#[tokio::test]
+async fn a_question_on_the_side_is_answered_in_words_though_the_model_tries_a_command() {
+    let script = |n, _: &Value| match n {
+        0 => now(vec![say("Done.")]),
+        1 => now(vec![thought("I should look."), say("\n\n"), bash("t1", "look", "ls")]),
+        2 => now(vec![thought("Hm.")]),
+        3 => now(vec![say("Yes.")]),
+        4 => now(vec![say("I will look."), bash("t1", "look", "ls")]),
+        5 => now(vec![say("I cannot see it from here.")]),
+        _ => now(vec![bash("t1", "look", "ls")]),
+    };
+    let mut r = rig("aside-words", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    let before = r.agent.meter().cost;
+    let answer = r.agent.on_the_side().ask("is it there?".into()).await;
+    assert_eq!(answer.text.as_deref(), Ok("Yes."));
+    assert!((r.agent.meter().cost - before - answer.cost).abs() < 1e-9, "each of them is paid for");
+    let [first, next, last] = [1, 2, 3].map(|n| r.sent(n)["messages"].as_array().unwrap().clone());
+    assert_eq!((next.len(), &next[..first.len()]), (first.len() + 2, &first[..]), "the cache has what is before it");
+    let result = &next.last().unwrap()["content"][0];
+    assert_eq!((&result["type"], &result["tool_use_id"]), (&json!("tool_result"), &json!("t1")));
+    assert!(result["content"].to_string().contains("not run"), "{result}");
+    assert_eq!(next, last, "thoughts alone say nothing, so it is asked as before");
+
+    let answer = r.agent.on_the_side().ask("and there?".into()).await;
+    assert_eq!(answer.text.as_deref(), Ok("I will look.\n\nI cannot see it from here."));
+    let answer = r.agent.on_the_side().ask("really?".into()).await;
+    let asked = r.mock.requests.lock().unwrap().len();
+    assert_eq!((answer.text.is_err(), asked), (true, 9), "but not for ever");
+}
+
+#[tokio::test]
+async fn a_question_on_the_side_looks_something_up_and_changes_nothing() {
+    if !Sandbox::supported() {
+        return;
+    }
+    const LOOK: &str = "cat note.txt; of=$EMPTINESS_SESSION/../..; for f in note.txt $of/transcript.json $of/new; do \
+                        (echo x >>$f) 2>/dev/null && echo CHANGED $f; done; echo x >$TMPDIR/x && echo kept";
+    for mode in [Mode::Workspace, Mode::Yolo] {
+        let script = |n, _: &Value| match n {
+            0 => now(vec![say("Done.")]),
+            1 => now(vec![say("I will look."), bash("t1", "read the note", LOOK)]),
+            2 => {
+                let mut more = bash("t2", "leave", "echo out");
+                more["input"]["access"] = "full".into();
+                now(vec![more, bash("t3", "say more", "exit 3")])
+            }
+            3 => now(vec![say("It says seven.")]),
+            4..12 => now(vec![bash("t", "again", "true")]),
+            _ => now(vec![bash("t", "again", "echo ran >$TMPDIR/ran")]),
+        };
+        let mut r = rig(&format!("aside-look-{}", mode.name()), Box::new(script));
+        r.agent.sandbox.mode = mode;
+        std::fs::write(r.dir.join("note.txt"), "seven\n").unwrap();
+        r.agent.turn("go").await.unwrap();
+        let session = r.agent.session.dir.clone();
+        let before = std::fs::read(session.join("transcript.json")).unwrap();
+        // The context names files in it.
+        let place = format!("places in it is in {}.", session.display());
+        let mut looks = Vec::new();
+        let on = |progress| {
+            if let Progress::Look(look) = progress {
+                looks.push(look.description);
+            }
+        };
+        let question = "what does the note say?".to_string();
+        let answer = r.agent.on_the_side().go_on(Vec::new(), question, Person::default(), on).await;
+        assert_eq!(answer.text.as_deref(), Ok("I will look.\n\nIt says seven."));
+        assert_eq!(looks, ["read the note", "say more"]);
+        assert!(r.sent(1)["messages"].to_string().contains(&place), "{place}");
+        let result =
+            |n: usize, i: usize| r.sent(n)["messages"].as_array().unwrap().last().unwrap()["content"][i].clone();
+        let read = result(2, 0)["content"].as_str().unwrap().to_string();
+        assert!(read.starts_with("seven\nkept\n[exit 0"), "{mode:?}: {read}");
+        assert!(result(3, 0)["content"].as_str().unwrap().contains("no command gets more access"));
+        assert!(result(3, 1)["content"].as_str().unwrap().contains("[exit 3"));
+        assert_eq!(std::fs::read_to_string(r.dir.join("note.txt")).unwrap(), "seven\n");
+        assert!(std::fs::read(session.join("transcript.json")).unwrap() == before && !session.join("new").exists());
+        assert!(r.agent.history().iter().all(|record| !matches!(record, Record::Command(_))));
+
+        let answer = r.agent.on_the_side().go_on(Vec::new(), "and now?".into(), Person::default(), |_| {}).await;
+        let asked = r.mock.requests.lock().unwrap().len();
+        assert_eq!((answer.text.is_err(), asked), (true, 4 + 8 + 3), "it does not look for ever");
+        assert!(!session.join("outputs/side/tmp/ran").exists());
+    }
+}
+
+/// The work goes on between two requests for one answer. What comes before the talk stays as it was.
+#[tokio::test]
+async fn a_question_on_the_side_knows_what_the_work_is_at() {
+    if !Sandbox::supported() {
+        return;
+    }
+    let is_side = |body: &Value| body["messages"].to_string().contains("a question on the side");
+    let (mut work, mut side) = (0, 0);
+    let script = move |_: usize, body: &Value| {
+        let step = if is_side(body) { &mut side } else { &mut work };
+        *step += 1;
+        match (is_side(body), *step) {
+            (true, 1) => now(vec![bash("s1", "look", "sleep 1.2; echo seen")]),
+            (false, 1) => now(vec![bash("t1", "quick", "echo quick")]),
+            (false, 2) => now(vec![bash("t2", "slow", "sleep 0.71")]),
+            _ => now(vec![say("Done.")]),
+        }
+    };
+    let mut r = rig("aside-doing", Box::new(script));
+    let (aside, requests) = (r.agent.on_the_side(), r.mock.requests.clone());
+    let ask = async {
+        while requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        aside.go_on(Vec::new(), "what runs now?".into(), Person::default(), |_| {}).await
+    };
+    let (end, answer) = tokio::join!(r.agent.turn("go"), ask);
+    assert_eq!((end.unwrap(), answer.text.as_deref()), (End::Done, Ok("Done.")));
+    let texts = |body: &Value| -> Vec<String> {
+        let text = |m: &Value| m.to_string().replace(r#""cache_control":{"type":"ephemeral"},"#, "");
+        body["messages"].as_array().unwrap().iter().map(text).collect()
+    };
+    let asked: Vec<Vec<String>> = requests.lock().unwrap().iter().filter(|b| is_side(b)).map(texts).collect();
+    let [first, second] = &asked[..] else { panic!("{asked:#?}") };
+    assert!(first.iter().any(|m| m.contains("sleep 0.71")), "{first:#?}");
+    assert_eq!(first[..], second[..first.len()]);
+}
+
+/// On the side nothing of the work can be ended, and nothing stays behind.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn commands_on_the_side_have_processes_of_their_own() {
+    // SAFETY: it only asks who runs this. Root shares them.
+    if !Sandbox::supported() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let runs = |seconds: &str| {
+        let line = format!("sleep\0{seconds}\0");
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .any(|p| std::fs::read(p.path().join("cmdline")).is_ok_and(|all| all == line.as_bytes()))
+    };
+    let script = |n, _: &Value| match n {
+        0 => now(vec![bash("t1", "serve", "sleep 41.5 > /dev/null 2>&1 & sleep 0.3")]),
+        2 => {
+            now(vec![bash("s1", "end them", "(setsid sleep 42.5 > /dev/null 2>&1 &); sleep 0.3; kill -9 -1; echo $?")])
+        }
+        _ => now(vec![say("Done.")]),
+    };
+    let mut r = rig("aside-processes", Box::new(script));
+    r.agent.turn("go").await.unwrap();
+    assert!(runs("41.5"));
+    r.agent.on_the_side().go_on(Vec::new(), "q".into(), Person::default(), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(runs("41.5") && !runs("42.5"));
+}
+
+#[tokio::test]
+async fn whoever_allows_a_search_on_the_side_is_not_asked_again() {
+    let commands = &["search 'is it so?'", "echo ok", "search 'and this?'", "echo ok"];
+    let (mut r, asked) = with_search("search-side", commands);
+    if !Sandbox::supported() {
+        return;
+    }
+    let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+    let answers = tokio::spawn(async move {
+        let mut all = Vec::new();
+        while let Some(question) = questions.recv().await {
+            all.push(question.title);
+            question.answer.send("y".into()).unwrap();
+        }
+        all
+    });
+    let answer = r.agent.on_the_side().go_on(Vec::new(), "is it so?".into(), Person::at(tx), |_| {}).await;
+    assert_eq!((answer.text.as_deref(), asked.load(Ordering::SeqCst)), (Ok("Done."), 2));
+    assert!(r.result(0).contains("It is so.") && !r.result(0).contains("FORGED"), "{}", r.result(0));
+    assert_eq!(answers.await.unwrap(), ["wants to search the web"]);
+    assert!(r.agent.may_search() && r.agent.sandbox.search == Search::Ask);
+    r.agent.let_search(false);
+    assert!(!r.agent.may_search());
+}
+
+#[tokio::test]
+async fn a_refused_search_on_the_side_is_not_sent_and_an_allowed_one_counts_for_the_work() {
+    if !Sandbox::supported() {
+        return;
+    }
+    for (key, sent, asks) in [("n", 0, 2), ("y", 1, 1)] {
+        let commands = &["search 'is it so?'", "", "sh -c \"search 'in a script'\"", "search 'and this?'"];
+        let (mut r, asked) = with_search(&format!("search-side-{key}"), commands);
+        let (tx, mut questions) = unbounded_channel::<emptiness_core::Question>();
+        let answers = tokio::spawn(async move {
+            let mut all = 0;
+            while let Some(question) = questions.recv().await {
+                all += 1;
+                question.answer.send(key.into()).unwrap();
+            }
+            all
+        });
+        r.agent.on_the_side().go_on(Vec::new(), "is it so?".into(), Person::at(tx.clone()), |_| {}).await;
+        assert_eq!((asked.load(Ordering::SeqCst), r.agent.may_search()), (sent, key == "y"));
+        r.agent.person = Person::at(tx);
+        r.agent.turn("go").await.unwrap();
+        r.agent.person = Person::default();
+        assert_eq!((answers.await.unwrap(), asked.load(Ordering::SeqCst)), (asks, 3 * sent), "{key}");
+    }
 }
 
 fn cost_of_rounds(agent: &Agent) -> f64 {

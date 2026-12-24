@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crossterm::event::{self, EventStream};
 use crossterm::{execute, terminal};
-use emptiness_core::{Agent, Answer, Aside, Cancel, Mode};
+use emptiness_core::{Agent, Answer, Aside, Cancel, Mode, Person, Progress, Question};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -50,14 +50,16 @@ impl Drop for Raw {
 /// What to change on the screen once some work is done.
 type News = Box<dyn FnOnce(&mut App<Stdout>)>;
 
-/// An answer on its way to the talk on the side, and the pieces of it that are there.
+/// An answer on its way to the talk on the side, how it comes about, and what the person has to say to that.
 struct Asking {
     answer: Pin<Box<dyn Future<Output = Answer>>>,
-    pieces: UnboundedReceiver<String>,
+    progress: UnboundedReceiver<Progress>,
+    questions: UnboundedReceiver<Question>,
 }
 
 enum Heard {
-    Piece(String),
+    Progress(Progress),
+    Question(Question),
     All(Answer),
 }
 
@@ -179,24 +181,34 @@ impl Ui {
     /// Asks something in the talk on the side. An answer that somebody still waited for in another one is given up.
     pub fn ask_beside(&mut self, aside: Aside, question: &str) {
         let before = self.app.ask_beside(question);
-        let (send, pieces) = unbounded_channel();
-        let answer = aside.go_on(before, question.into(), move |piece| drop(send.send(piece.to_string())));
-        self.asking = Some(Asking { answer: Box::pin(answer), pieces });
+        let ((send, progress), (asks, questions)) = (unbounded_channel(), unbounded_channel());
+        let answer = aside.go_on(before, question.into(), Person::at(asks), move |heard| drop(send.send(heard)));
+        self.asking = Some(Asking { answer: Box::pin(answer), progress, questions });
     }
 
     fn tell(&mut self, heard: Heard) {
         match heard {
-            Heard::Piece(piece) => self.app.hear_beside(&piece),
+            Heard::Progress(progress) => self.app.hear_beside(progress),
+            Heard::Question(question) => self.app.ask_in_side(question),
             Heard::All(answer) => {
                 self.asking = None;
                 self.app.end_beside(answer);
             }
+        }
+        self.give_up_beside();
+    }
+
+    /// Ends what is under way on the side if nobody waits for it any more.
+    fn give_up_beside(&mut self) {
+        if !self.app.awaits_beside() {
+            self.asking = None;
         }
     }
 
     fn handle(&mut self, event: event::Event) -> io::Result<Option<Action>> {
         let before = self.app.unfolded;
         let action = self.app.handle_terminal(event)?;
+        self.give_up_beside();
         if action.as_ref().is_some_and(|action| !matches!(action, Action::Command("/btw", _))) {
             self.app.show_end();
         }
@@ -211,7 +223,7 @@ impl Ui {
 
     /// Leaves the terminal to something else until that is done.
     pub fn release<T>(&mut self, work: impl FnOnce() -> T) -> io::Result<T> {
-        self.app.screen.clear()?;
+        self.app.step_aside()?;
         self.keys = None;
         self.title.clear();
         Raw::leave();
@@ -251,10 +263,11 @@ async fn next(keys: &mut Option<EventStream>) -> io::Result<Option<event::Event>
 
 /// The next piece of an answer on its way, or all of it once it is there.
 async fn hear(asking: &mut Option<Asking>) -> Heard {
-    let Some(Asking { answer, pieces }) = asking else { return std::future::pending().await };
+    let Some(Asking { answer, progress, questions }) = asking else { return std::future::pending().await };
     tokio::select! {
         biased;
-        Some(piece) = pieces.recv() => Heard::Piece(piece),
+        Some(progress) = progress.recv() => Heard::Progress(progress),
+        Some(question) = questions.recv() => Heard::Question(question),
         answer = answer => Heard::All(answer),
     }
 }

@@ -23,6 +23,8 @@ pub enum OnPick {
 /// A list in the place of the input.
 pub(super) struct Picker {
     title: String,
+    /// Something to know about all of them.
+    note: &'static str,
     menu: Menu,
     then: OnPick,
     /// What was typed to narrow the list down, and everything that can be found.
@@ -38,7 +40,8 @@ impl Picker {
     /// Its lines, and where the cursor belongs: at what is typed, or else at the choice.
     pub(super) fn view(&mut self, width: usize, rows: usize) -> (Vec<Line>, (usize, usize)) {
         let bold = Style { bold: true, ..Style::default() };
-        let mut lines = vec![Line::of("■ ", Ink::Azure).with(&self.title, bold).cut(width)];
+        let mut lines = vec![Line::of("■ ", Ink::Azure).with(&self.title, bold)];
+        lines[0] = lines[0].clone().with(format!("   {}", self.note), Ink::Dim).cut(width);
         let mut typing = None;
         if let Some((typed, _)) = &self.search {
             let text = if typed.is_empty() { "Type to search" } else { typed };
@@ -61,8 +64,13 @@ impl<W: Write> App<W> {
     /// Puts up a list to choose from. With `search` it can be narrowed down by typing.
     pub fn show_picker(&mut self, title: &str, items: Vec<Item>, search: bool, then: OnPick) {
         let search = search.then(|| (String::new(), items.clone()));
-        self.picker = Some(Picker { title: title.to_uppercase(), menu: Menu::new(items), then, search });
+        self.picker = Some(Picker { title: title.to_uppercase(), note: "", menu: Menu::new(items), then, search });
         (self.dirty, self.side.focused) = (true, false);
+    }
+
+    /// Says something about all that is in the list.
+    pub fn note_on_picker(&mut self, note: &'static str) {
+        self.picker.iter_mut().for_each(|picker| picker.note = note);
     }
 
     /// Puts other items in the list with this title and leaves the choice where it is. `false` if it is closed.
@@ -94,8 +102,10 @@ impl<W: Write> App<W> {
             KeyCode::Char('n' | 'r') if ctrl => picker.menu.go(1),
             KeyCode::PageUp => picker.menu.go(1 - MAX_LIST_ROWS as isize),
             KeyCode::PageDown => picker.menu.go(MAX_LIST_ROWS as isize - 1),
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Esc | KeyCode::Char('c') if ctrl || key.code == KeyCode::Esc => {
+                self.picker = None;
+                self.clear(); // what was said about the list
+            }
             KeyCode::Enter => {
                 let picker = self.picker.take()?;
                 let value = picker.menu.chosen().map(|i| i.value.clone()).filter(|v| !v.is_empty())?;
@@ -130,7 +140,10 @@ impl<W: Write> App<W> {
         let Some((typed, all)) = &mut picker.search else { return };
         change(typed);
         let typed = typed.to_lowercase();
-        let found = all.iter().filter(|i| format!("{} {}", i.label, i.note).to_lowercase().contains(&typed));
-        picker.menu.set(found.cloned().collect());
+        let fits = |item: &&Item| {
+            let text = format!("{} {} {}", item.group.0, item.label, item.note).to_lowercase();
+            typed.split_whitespace().all(|word| text.contains(word))
+        };
+        picker.menu.set(all.iter().filter(fits).cloned().collect());
     }
 }

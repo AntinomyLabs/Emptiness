@@ -265,9 +265,17 @@ impl Accounts {
         provider.balance(&self.auth(provider).await.ok()?).await.ok()?
     }
 
+    /// The providers that have a [`Self::source`]. The store is read only once for that, since the Keychain takes its time.
+    pub fn signed_in(&self) -> Vec<Arc<dyn Provider>> {
+        let stored = self.store.load();
+        let is_stored = |p: &dyn Provider| stored.as_ref().map_or(true, |all| all.contains_key(p.id()));
+        let is_there = |p: &dyn Provider| for_elsewhere(p).is_some() || is_stored(p) || p.ambient().is_some();
+        self.providers.iter().filter(|p| is_there(&***p)).cloned().collect()
+    }
+
     /// The first model there is a sign-in for.
     pub fn first_model(&self) -> Option<Model> {
-        let signed_in = self.providers.iter().find(|p| self.source(&***p).is_some())?;
+        let signed_in = self.signed_in().into_iter().next()?;
         provider::models().into_iter().find(|m| m.provider == signed_in.id())
     }
 
@@ -333,7 +341,7 @@ impl Accounts {
                 }
                 Some(kept.map(|()| said).map_err(|e| e.to_string()))
             }
-            SignIn::Elsewhere(how) => Some(Ok(how)),
+            SignIn::Elsewhere(how) => Some(Err(how)),
             SignIn::Failed(why) => Some(Err(why)),
             SignIn::Cancelled => None,
         }
@@ -341,14 +349,12 @@ impl Accounts {
 
     /// Forgets the stored sign-in and says what is left.
     pub async fn sign_out(&self, provider: &dyn Provider) -> Result<String, String> {
-        let had = self.store.read(provider.id()).map_or(true, |c| c.is_some());
-        if had {
-            self.store.write(provider.id(), None).await.map_err(|e| e.to_string())?;
+        let still = provider.ambient().map(|auth| format!("\nStill signed in through {}.", auth.source));
+        let still = still.unwrap_or_default();
+        if !self.store.read(provider.id()).map_or(true, |c| c.is_some()) {
+            return Err(format!("There is no stored sign-in.{still}"));
         }
-        let first = if had { "The stored sign-in is gone." } else { "There is no stored sign-in." };
-        Ok(match provider.ambient() {
-            Some(auth) => format!("{first}\nStill signed in through {}.", auth.source),
-            None => first.into(),
-        })
+        self.store.write(provider.id(), None).await.map_err(|e| e.to_string())?;
+        Ok(format!("The stored sign-in is gone.{still}"))
     }
 }

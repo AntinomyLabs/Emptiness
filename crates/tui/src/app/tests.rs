@@ -1,6 +1,6 @@
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use emptiness_core::changes::{Change, Kind};
-use emptiness_core::{Access, Answer, Edit, Finished, Meter, Miss, Question, Record, Remedy};
+use emptiness_core::{Access, Answer, Edit, Finished, Look, Meter, Miss, Progress, Question, Record, Remedy};
 
 use super::question::TYPING_GUARD;
 use super::*;
@@ -87,7 +87,7 @@ fn finished(ok: bool) -> Finished {
 fn the_mouse_scrolls_marks_and_clicks() {
     use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind as Mouse};
     let mut r = rig("mouse", 14, 60);
-    r.app.notice("before", "It stays in the terminal.");
+    r.app.print([Line::of("It stays in the terminal.", Ink::Full)]);
     r.draw();
     r.app.screen.clear().unwrap();
     r.app.take_mouse();
@@ -402,6 +402,42 @@ fn a_list_is_put_up_and_chosen_from() {
     assert!(r.press(KeyCode::Enter).is_none() && r.app.picker.is_none());
 }
 
+#[test]
+fn a_model_is_found_by_its_provider_too() {
+    let mut r = rig("providers", 20, 70);
+    let item = |id: &str, to: &str, group: &str| Item::new(id, "$1.00 in", to).under(group, "");
+    let items = vec![
+        item("deepseek-flash", "deepseek:deepseek-flash", "DeepSeek"),
+        item("deepseek/flash-1214", "vercel:deepseek/flash-1214", "Vercel AI Gateway"),
+        item("zai/glm", "vercel:zai/glm", "Vercel AI Gateway"),
+    ];
+    r.app.show_picker("model", items, true, OnPick::RunCommand("/model"));
+    r.app.note_on_picker("dollars per million tokens");
+    let shown = r.shown().join("\n");
+    let list = "■ MODEL   dollars per million tokens\n› Type to search\n  DEEPSEEK\n  deepseek-flash       $1.00 in\n\
+                \x20 VERCEL AI GATEWAY\n  deepseek/flash-1214  $1.00 in\n  zai/glm              $1.00 in\n";
+    assert!(shown.contains(list), "{shown}");
+    r.enter("vercel flash");
+    let shown = r.shown().join("\n");
+    assert!(shown.contains("GATEWAY\n  deepseek/flash-1214") && !shown.contains("deepseek-flash"), "{shown}");
+    let chosen = Some(Action::Command("/model", "vercel:deepseek/flash-1214".into()));
+    assert_eq!(r.press(KeyCode::Enter), chosen);
+}
+
+#[test]
+fn the_status_line_says_who_serves_the_model_where_there_is_a_choice() {
+    let last = |several: bool, cols: u16| {
+        let mut r = rig("via", 20, cols);
+        (r.app.agent.model, r.app.agent.provider) = ("deepseek/deepseek-v4.1-flash-1214".into(), "vercel");
+        r.app.names_provider = several;
+        r.shown().pop().unwrap()
+    };
+    assert!(last(false, 90).starts_with("  DEEPSEEK-V4.1-FLASH-1214 / HIGH   WORKSPACE "));
+    assert!(last(true, 90).starts_with("  DEEPSEEK-V4.1-FLASH-1214 / HIGH  VIA VERCEL   WORKSPACE "));
+    let narrow = last(true, 60);
+    assert!(narrow.starts_with("  DEEPSEEK-V4.1-FLASH-1214 / HIGH   WORKSPACE"), "{narrow}");
+}
+
 /// A turn can begin by itself while a list is open, and what is typed while something short is under way waits like in a
 /// turn.
 #[test]
@@ -668,7 +704,7 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     assert_eq!(answer.try_recv().unwrap(), "y");
     let shown = r.shown();
     assert!(shown.iter().any(|l| l.contains("half a thou")), "what was being written is still there");
-    assert!(shown.contains(&"  (Y) allow once".to_string()), "the answer stays in the record");
+    assert!(!shown.iter().any(|l| l.contains("NEEDS") || l.contains("(Y)")), "nobody has to read it again: {shown:#?}");
 
     // With the arrow keys: the pause counts before the first of them.
     let (q, mut answer) = question(Some("ls"), &[('y', "allow once"), ('a', "always"), ('n', "no")]);
@@ -681,12 +717,221 @@ fn a_question_shows_the_whole_command_and_is_not_answered_by_accident() {
     r.press(KeyCode::Down);
     r.press(KeyCode::Enter);
     assert_eq!(answer.try_recv().unwrap(), "n");
-    assert!(r.shown().contains(&"  (N) no".to_string()));
+    assert!(!r.shown().iter().any(|l| l.contains("(N) no")) && r.shown().iter().any(|l| l.ends_with("no: ls")));
 
     let (q, mut answer) = question(Some("ls"), &[('y', "allow once")]);
     r.app.ask(q);
     r.press(KeyCode::Esc);
     assert!(answer.try_recv().is_err() && r.app.agent.cancel.is_cancelled() && r.app.question.is_none());
+}
+
+/// What is of no use any more goes away, however it is drawn. The conversation stays, and a line on what has changed.
+#[test]
+fn what_was_only_to_be_read_once_goes_away() {
+    for mouse in [false, true] {
+        let mut r = rig(if mouse { "passing-window" } else { "passing" }, 40, 60);
+        if mouse {
+            r.app.take_mouse();
+        }
+        let ask = |r: &mut Rig, key| {
+            let (q, _answer) =
+                question(Some("curl x"), &[('y', "allow once"), ('a', "open it for this session"), ('n', "no")]);
+            r.app.ask(q);
+            let shown = r.shown().join("\n");
+            assert!(shown.contains("■ NEEDS THE NETWORK\n  To fetch a package.\n  $ curl x"), "{shown}");
+            r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+            r.press(KeyCode::Char(key));
+        };
+        r.app.begin_turn("go");
+        r.command(true, &[]);
+        let before = r.shown();
+        ask(&mut r, 'y');
+        assert_eq!(r.shown(), before);
+        r.command(true, &[]);
+        let heads: Vec<usize> = r.shown().iter().enumerate().filter(|l| l.1.starts_with('↳')).map(|l| l.0).collect();
+        assert_eq!(heads[1] - heads[0], 2, "commands stand together as if nothing had been asked");
+        ask(&mut r, 'a');
+        let line = "■ NEEDS THE NETWORK  You said: open it for this session".to_string();
+        assert!(r.shown().contains(&line), "{:#?}", r.shown());
+        ask(&mut r, 'n');
+        assert!(
+            r.shown().contains(&"■ NEEDS THE NETWORK  You said no: curl x".to_string()),
+            "a refused command is not printed"
+        );
+
+        r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(1) });
+        r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(2) });
+        let retries = |r: &mut Rig| r.shown().iter().filter(|l| l.contains("Retrying") || l.contains("over")).count();
+        assert_eq!(retries(&mut r), 2, "only the last one");
+        r.app.handle_event(Event::Text("All green.".into()));
+        r.app.end_turn(End::Done);
+        assert_eq!(retries(&mut r), 0);
+
+        // What the program says to a command, until the next one, a message, or esc.
+        let before = r.shown();
+        r.app.notice("copy", "Copied the last answer.");
+        assert!(r.shown().contains(&"  Copied the last answer.".to_string()));
+        r.press(KeyCode::Esc);
+        assert_eq!(r.shown(), before);
+        r.app.note("effort", "Now max.");
+        r.app.explain("The cache is lost.");
+        r.app.note("model", "Now opus.");
+        r.app.handle_terminal(Terminal::Resize(if mouse { 58 } else { 60 }, 40)).unwrap();
+        r.app.notice("help", "/new  start over");
+        r.draw();
+        r.app.begin_turn("more");
+        let shown = r.shown();
+        let has = |part: &str| shown.iter().filter(|l| l.contains(part)).count();
+        assert_eq!([has("■ EFFORT  Now max."), has("■ MODEL  Now opus."), has("/new"), has("Copied")], [1, 1, 0, 0]);
+        assert_eq!([has("All green."), has(&line), has("▎ go"), has("▎ more")], [1; 4], "{shown:#?}");
+        assert!(!mouse || has("The cache is lost.") == 0);
+    }
+}
+
+/// All that the terminal has, from the first row on.
+fn everything(r: &mut Rig) -> String {
+    r.draw();
+    let mut all = Vec::new();
+    r.term.screen_mut().set_scrollback(usize::MAX);
+    for back in (0..=r.term.screen().scrollback()).rev() {
+        r.term.screen_mut().set_scrollback(back);
+        let shown = r.term.screen().contents();
+        let mut rows = shown.lines().map(|line| line.trim_end().to_string());
+        if back == 0 { all.extend(rows) } else { all.push(rows.next().unwrap_or_default()) }
+    }
+    all.join("\n")
+}
+
+#[test]
+fn what_nobody_has_seen_yet_does_not_go_away() {
+    let mut r = rig("unseen", 30, 60);
+    r.app.replay(&[Record::Message { text: "before".into() }, Record::Answer { text: "Yes.".into() }], 50);
+    r.app.notice("model", "This goes on with opus.");
+    r.app.begin_turn("go on");
+    assert!(r.shown().contains(&"  This goes on with opus.".to_string()), "a message came with the start");
+    r.app.end_turn(End::Done);
+
+    // What someone reads stays when a turn begins by itself, and goes when they go on.
+    r.app.notice("help", "/new  start over");
+    r.draw();
+    r.app.begin_turn(&format!("{}a job has ended", emptiness_core::agent::HARNESS));
+    r.app.handle_event(Event::Text("I see.".into()));
+    r.app.end_turn(End::Done);
+    assert!(r.shown().join("\n").contains("/new  start over"));
+    r.app.begin_turn("more");
+    let shown = r.shown().join("\n");
+    assert!(!shown.contains("/new  start over") && shown.matches("I see.").count() == 1, "{shown}");
+}
+
+#[test]
+fn what_is_partly_out_of_reach_goes_as_far_as_it_can() {
+    let mut r = rig("tall", 24, 60);
+    r.app.begin_turn("go");
+    r.app.handle_event(Event::Text("Done.".into()));
+    r.app.end_turn(End::Done);
+    r.app.notice("help", &(0..40).map(|i| format!("help {i}\n")).collect::<String>());
+    r.draw();
+    r.press(KeyCode::Esc);
+    assert!(!r.shown().join("\n").contains("help"), "{:#?}", r.shown());
+    ctrl(&mut r, 't');
+    assert!(!r.shown().join("\n").contains("help"), "it does not come back");
+
+    // A list pushed rows out, which do not come back when it is gone.
+    let mut r = rig("pushed", 24, 80);
+    r.app.begin_turn("go");
+    r.app.handle_event(Event::Text("Done.".into()));
+    r.app.end_turn(End::Done);
+    r.app.notice("copy", "Copied the last answer.");
+    r.draw();
+    r.app.print(["RECAP one", "  two", "  three", "  four"].map(|l| Line::of(l, Ink::Full)));
+    r.draw();
+    for c in "/effort max".chars() {
+        r.press(KeyCode::Char(c));
+        r.draw();
+    }
+    assert!(matches!(r.press(KeyCode::Enter), Some(Action::Command(..))));
+    r.app.clear();
+    r.draw();
+    r.app.note("effort", "Now max.");
+    let all = everything(&mut r);
+    assert_eq!([all.matches("RECAP one").count(), all.matches("Done.").count()], [1, 1], "{all}");
+    assert!(!all.contains("Copied"), "it went before the list came: {all}");
+}
+
+#[test]
+fn what_is_to_go_away_goes_before_something_else_has_the_terminal() {
+    let mut r = rig("editor", 30, 80);
+    r.app.begin_turn("go");
+    r.app.end_turn(End::Done);
+    r.app.note("undo", "“go” is taken back.");
+    r.app.explain("/redo brings it back.");
+    r.draw();
+    r.app.step_aside().unwrap();
+    r.app.handle_terminal(Terminal::Resize(80, 30)).unwrap();
+    r.app.begin_turn("go differently");
+    r.app.end_turn(End::Done);
+    let shown = r.shown().join("\n");
+    assert!(!shown.contains("/redo brings it back.") && shown.contains("is taken back."), "{shown}");
+
+    // With another height the rows are still where they were.
+    r.app.notice("help", "/new  start over");
+    r.draw();
+    r.app.handle_terminal(Terminal::Resize(80, 29)).unwrap();
+    r.app.clear();
+    assert!(!r.shown().join("\n").contains("/new"));
+
+    // Nothing is left of a wait, and of a retry that was declined.
+    let before = r.shown();
+    r.app.begin_wait("SIGNING IN");
+    r.draw();
+    r.app.end_turn(End::Done);
+    assert_eq!(r.shown()[..before.len() - 4], before[..before.len() - 4]);
+    r.app.begin_turn("go");
+    r.app.handle_event(Event::Retrying { why: "overloaded".into(), wait: Duration::from_secs(1) });
+    r.draw();
+    r.app.handle_event(Event::Declined("declined by a safety classifier".into()));
+    let shown = r.shown().join("\n");
+    assert!(!shown.contains("Retrying") && shown.contains("Asking another model"), "{shown}");
+}
+
+/// The rows that the terminal has scrolled away are its own.
+#[test]
+fn what_is_out_of_reach_stays_and_nothing_is_printed_twice() {
+    let lines = |name: &'static str, n: usize| (0..n).map(move |i| Line::of(format!("{name} {i}."), Ink::Full));
+    let mut r = rig("passing-far", 20, 60);
+    r.app.notice("help", "far away");
+    r.draw();
+    r.app.print(lines("row", 30));
+    r.app.notice("copy", "close by");
+    r.draw();
+    r.app.clear();
+    r.draw();
+    r.app.print(lines("last", 1));
+    r.draw();
+    r.term.screen_mut().set_scrollback(1000);
+    let first = r.term.screen().contents();
+    r.term.screen_mut().set_scrollback(0);
+    let last = r.shown().join("\n");
+    assert!(first.contains("far away") && !last.contains("close by"), "{first}\n---\n{last}");
+    assert!(last.contains("row 29.\n\nlast 0.") && last.matches("row 29.").count() == 1, "{last}");
+
+    // In a window of its own it goes wherever it is, and what someone is reading stays where it is.
+    let mut r = rig("passing-far-window", 20, 60);
+    r.app.take_mouse();
+    r.app.notice("help", &"far away ".repeat(20));
+    r.draw();
+    r.app.print(lines("row", 60));
+    r.draw();
+    r.app.handle_terminal(Terminal::Resize(40, 20)).unwrap();
+    r.press(KeyCode::PageUp);
+    let before = r.shown();
+    r.app.clear();
+    assert_eq!(r.shown()[..12], before[..12]);
+    for _ in 0..9 {
+        r.press(KeyCode::PageUp);
+    }
+    let shown = r.shown().join("\n");
+    assert!(shown.contains("row 0.") && !shown.contains("far") && !shown.contains("HELP"), "{shown}");
 }
 
 /// Nobody agrees to what they cannot see: everything else gives way to a question, and without room no key answers it.
@@ -751,7 +996,7 @@ fn a_question_is_answered_only_while_it_is_in_sight() {
     r.app.begin_turn("go");
     r.app.open_side();
     let mut answer = ask(&mut r);
-    assert!(r.shown().join("\n").contains("No room for the question: esc closes the talk below"));
+    assert!(r.shown().join("\n").contains("No room for the question: esc closes the talk"));
     r.press(KeyCode::Esc);
     r.press(KeyCode::PageUp);
     assert!(!in_sight(&r.shown()));
@@ -1239,7 +1484,7 @@ fn a_picture_that_is_dropped_goes_with_the_message() {
     r.write(&format!("'{}'", file.display()));
     assert_eq!(r.app.draft(), format!("!open '{}'", file.display()), "a command needs the path");
     r.app.input.clear();
-    r.app.agent.model = "deepseek-v4-pro".into();
+    (r.app.agent.model, r.app.agent.sees) = ("deepseek-v4-pro".into(), false);
     r.write(&format!("'{}'", file.display()));
     assert!(r.shown().last().unwrap().contains("cannot see images"), "{:#?}", r.shown());
 }
@@ -1320,13 +1565,13 @@ fn a_talk_on_the_side_stands_beside_the_work() {
     r.write("/btw which file?");
     assert_eq!(r.press(KeyCode::Enter), Some(Action::Command("/btw", "which file?".into())));
     assert!(r.app.ask_beside("which file?").is_empty());
-    r.app.hear_beside("In `pa");
+    r.app.hear_beside(Progress::Text("In `pa".into()));
     r.app.handle_event(Event::Text("The answer is being ".into()));
     let (work, talk) = halves(&r.shown());
     assert!(work.contains(&"The answer is being".to_string()), "{work:#?}");
     assert!(talk[0].starts_with("── BY THE WAY ──") && talk[0].ends_with("(ESC) CLOSE ──"), "{talk:#?}");
     assert_eq!(talk[1..4], ["▎ which file?", "", "In `pa"]);
-    assert_eq!(talk[14..], ["› Ask further", "tab back to the work"]);
+    assert_eq!(talk[14..], ["› Ask further, or /new to start over", "tab back to the work"]);
 
     r.app.end_beside(answered("which file?", "In `parse.rs`."));
     r.enter("why?");
@@ -1360,6 +1605,272 @@ fn a_talk_on_the_side_stands_beside_the_work() {
     assert!(talk.contains(&"It drops the last item.".to_string()) && talk[14] == "› and", "it is as it was left");
     r.press(KeyCode::Esc);
     assert!(r.app.ask_beside("something else").is_empty(), "another one begins");
+}
+
+#[test]
+fn the_talk_shows_what_it_looks_up_and_ends_with_the_window() {
+    let mut r = rig("btw-look", 24, 120);
+    r.app.take_mouse();
+    let look = |command: &str, description: &str| {
+        Progress::Look(Look { command: command.into(), description: description.into() })
+    };
+    r.app.ask_beside("who starred it?");
+    r.app.hear_beside(Progress::Text("I will look.".into()));
+    r.app.hear_beside(look("search 'stars'", "Look for the stars"));
+    r.app.hear_beside(Progress::Text("\n\n".into()));
+    let (_, talk) = halves(&r.shown());
+    assert_eq!(talk[1..7], ["▎ who starred it?", "", "↳ Look for the stars", "search 'stars'", "", "I will look."]);
+    assert!(talk[8].starts_with(['■', '◐', '◓', '◑', '◒', '○', '●']) && r.app.awaits_beside(), "{talk:#?}");
+    r.app.hear_beside(Progress::Text("Three did.".into()));
+    r.press(KeyCode::Esc);
+    assert!(r.app.awaits_beside(), "an answer that is being written is there later");
+    r.app.end_beside(answered("who starred it?", "I will look.\n\nThree did."));
+    r.app.open_side();
+    let (_, talk) = halves(&r.shown());
+    assert!(
+        talk[3..9] == ["↳ Look for the stars", "search 'stars'", "", "I will look.", "", "Three did."],
+        "{talk:#?}"
+    );
+
+    r.app.ask_beside("and now?");
+    r.app.hear_beside(look("search 'now'", "Look again"));
+    r.press(KeyCode::Esc);
+    assert!(!r.app.awaits_beside());
+    r.app.open_side();
+    assert!(r.shown().join("\n").contains("It stopped looking this up"), "{:#?}", r.shown());
+    assert_eq!(r.app.ask_beside("once more?").len(), 1, "what has no answer is not told");
+}
+
+#[test]
+fn the_talk_can_start_over() {
+    let mut r = rig("btw-new", 16, 120);
+    r.app.take_mouse();
+    for in_the_window in [true, false] {
+        r.app.ask_beside("which file?");
+        r.app.end_beside(answered("which file?", "In parse.rs."));
+        r.app.ask_beside("why?");
+        if !in_the_window {
+            r.press(KeyCode::Tab);
+        }
+        r.enter(if in_the_window { "/new" } else { "/btw /new" });
+        assert!(r.press(KeyCode::Enter).is_none());
+        let (_, talk) = halves(&r.shown());
+        assert!(talk[1..13].iter().all(String::is_empty), "{talk:#?}");
+        assert_eq!((talk[14].as_str(), r.app.awaits_beside()), ("› Ask something on the side", false));
+        assert!(r.app.input.is_empty() && r.app.ask_beside("something else").is_empty());
+    }
+}
+
+#[test]
+fn the_talk_asks_in_its_own_window() {
+    let mut r = rig("btw-asks", 20, 120);
+    r.app.take_mouse();
+    r.app.begin_turn("go");
+    let ask = |r: &mut Rig| {
+        r.app.ask_beside("who starred it?");
+        let choices = [('y', "allow searches in this session"), ('n', "no")];
+        let (question, answer) = question(Some("search 'stars'"), &choices);
+        r.app.ask_in_side(question);
+        answer
+    };
+    let mut answer = ask(&mut r);
+    r.enter("yes");
+    r.press(KeyCode::Enter);
+    let (work, talk) = halves(&r.shown());
+    assert!(answer.try_recv().is_err(), "whoever is typing does not agree by accident");
+    assert_eq!(talk[1..6], ["▎ who starred it?", "", "■ NEEDS THE NETWORK", "To fetch a package.", "$ search 'stars'"]);
+    assert_eq!(talk[17..], ["(Y) allow searches in this session", "(N) no", "↑↓ move   enter choose   esc close"]);
+    assert!(!work.iter().any(|line| line.contains("NEEDS") || line.contains("(Y)")), "{work:#?}");
+    assert!(r.app.title().starts_with('?'));
+
+    r.press(KeyCode::Tab);
+    assert!(r.shown().last().unwrap().contains("tab   to answer this"));
+    r.enter("n");
+    r.press(KeyCode::Tab);
+    std::thread::sleep(TYPING_GUARD);
+    r.press(KeyCode::Char('y'));
+    assert_eq!((answer.try_recv().unwrap().as_str(), r.app.draft()), ("y", "n".into()), "the work has its own keys");
+    let (_, talk) = halves(&r.shown());
+    assert_eq!(
+        (talk[18].as_str(), talk[19].as_str()),
+        ("› Ask further, or /new to start over", "tab back to the work")
+    );
+
+    r.app.end_beside(answered("who starred it?", "Three did."));
+    let mut answer = ask(&mut r);
+    r.press(KeyCode::Esc);
+    assert!(
+        !r.app.awaits_beside() && !r.app.side.has_question() && answer.try_recv().is_err(),
+        "it goes with the window"
+    );
+    assert!(!r.app.agent.cancel.is_cancelled(), "and the work goes on");
+}
+
+fn mouse(r: &mut Rig, kind: MouseEventKind, row: usize, column: usize) {
+    let (row, column, modifiers) = (row as u16, column as u16, KeyModifiers::NONE);
+    r.app.handle_terminal(Terminal::Mouse(MouseEvent { kind, row, column, modifiers })).unwrap();
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(crossterm::event::MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(crossterm::event::MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(crossterm::event::MouseButton::Left);
+
+/// Someone agreed to a command with a click. A click on the talk is not the same click again.
+#[test]
+fn a_click_on_the_head_of_the_talk_does_nothing_in_the_work() {
+    for column in [80, 112] {
+        let mut r = rig("btw-head", 30, 120);
+        r.app.take_mouse();
+        r.app.begin_turn("go");
+        r.app.open_side();
+        let ask = |r: &mut Rig, command| {
+            let (question, answer) = question(Some(command), &[('y', "allow once"), ('n', "no")]);
+            r.app.ask(question);
+            let row = r.shown().iter().position(|line| line.contains("(Y) allow once")).unwrap();
+            r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+            (answer, row)
+        };
+        let (mut answer, row) = ask(&mut r, "ls");
+        mouse(&mut r, DOWN, row, 6);
+        mouse(&mut r, UP, row, 6);
+        assert_eq!(answer.try_recv().as_deref(), Ok("y"));
+        let (mut answer, _) = ask(&mut r, "rm -rf /");
+        mouse(&mut r, DOWN, 0, column);
+        mouse(&mut r, DRAG, 3, column);
+        mouse(&mut r, UP, 3, column);
+        assert!(answer.try_recv().is_err() && r.app.marked.is_none(), "nobody has agreed to this one");
+    }
+}
+
+#[test]
+fn what_was_meant_for_something_else_answers_no_question() {
+    let choices = [('y', "allow searches in this session"), ('n', "no")];
+    let set_up = |name: &str| {
+        let mut r = rig(name, 30, 120);
+        r.app.take_mouse();
+        r.app.begin_turn("go");
+        r.app.ask_beside("who?");
+        r
+    };
+    let ask = |r: &mut Rig| {
+        let (question, answer) = question(Some("search 'stars'"), &choices);
+        r.app.ask_in_side(question);
+        r.draw();
+        r.app.side.question().unwrap().last_key -= TYPING_GUARD;
+        answer
+    };
+
+    let mut r = set_up("btw-paste");
+    let mut answer = ask(&mut r);
+    r.write("and the others?");
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err() && r.app.side.input.is_empty(), "pasting is typing too");
+
+    // To the talk with one key, and enter right after it.
+    r.press(KeyCode::Tab);
+    r.app.side.question().unwrap().last_key -= TYPING_GUARD;
+    r.press(KeyCode::Tab);
+    r.press(KeyCode::Enter);
+    assert!(answer.try_recv().is_err());
+
+    // Away from the talk, and still typing.
+    let (q, mut work) = question(Some("ls"), &[('y', "allow once"), ('n', "no")]);
+    r.app.ask(q);
+    let shown = r.shown();
+    assert_eq!(shown.join("\n").matches("tab   to answer this").count(), 1, "{shown:#?}");
+    r.app.question.as_mut().unwrap().last_key -= TYPING_GUARD;
+    r.press(KeyCode::Esc);
+    r.press(KeyCode::Char('y'));
+    assert!(work.try_recv().is_err() && !r.app.agent.cancel.is_cancelled());
+
+    // A click where the choice has just come up.
+    let mut r = set_up("btw-click");
+    let mut answer = ask(&mut r);
+    let row = r.shown().iter().position(|line| line.contains("(Y) allow")).unwrap();
+    r.app.side.question().unwrap().last_key = Instant::now();
+    for (agrees, column) in [(false, 90), (true, 92)] {
+        mouse(&mut r, DOWN, row, column);
+        mouse(&mut r, UP, row, column);
+        assert_eq!(answer.try_recv().is_ok(), agrees);
+        r.app.side.question().into_iter().for_each(|asked| asked.last_key -= TYPING_GUARD);
+    }
+
+    // Away without an answer, whatever was typed before. The work goes on.
+    let mut r = set_up("btw-ctrl-c");
+    r.enter("next");
+    let _answer = ask(&mut r);
+    ctrl(&mut r, 'c');
+    assert!(!r.app.awaits_beside() && !r.app.side.has_question() && !r.app.agent.cancel.is_cancelled());
+}
+
+#[test]
+fn the_talk_is_found_beside_a_list_and_calls_nobody_when_it_is_closed() {
+    let mut r = rig("btw-list", 30, 120);
+    r.app.ask_beside("who?");
+    r.press(KeyCode::Tab);
+    r.app.show_picker("model", vec![Item::new("a", "", "a")], true, OnPick::RunCommand("/model"));
+    r.press(KeyCode::Tab);
+    assert!(r.app.side.focused);
+    r.press(KeyCode::Esc);
+    r.press(KeyCode::Esc);
+    r.app.handle_terminal(Terminal::FocusLost).unwrap();
+    r.draw();
+    r.app.ask_in_side(question(None, &[('y', "yes"), ('n', "no")]).0);
+    assert!(r.app.screen.out.is_empty(), "the question is dropped, so nobody has to come");
+
+    r.enter("/btw /clear");
+    assert!(r.press(KeyCode::Enter).is_none() && r.app.side.open, "the model is not asked that");
+
+    // In a low terminal, the way out for whoever has the keys elsewhere.
+    let mut r = rig("btw-low", 12, 60);
+    r.app.begin_turn("go");
+    r.app.ask_beside("who?");
+    r.press(KeyCode::Tab);
+    r.app.ask_in_side(question(Some("search 'stars'"), &[('y', "yes"), ('n', "no")]).0);
+    assert!(r.shown().join("\n").contains("No room for the question: tab, then esc closes this"));
+}
+
+#[test]
+fn a_question_in_a_small_window_can_be_read_or_is_not_answered() {
+    let command = (1..=12).map(|n| format!("search {n}\n")).collect::<String>();
+    for (rows, fits) in [(24, true), (16, true), (12, false)] {
+        let mut r = rig("btw-asks-small", rows, 60);
+        r.app.take_mouse();
+        r.app.ask_beside("who starred it?");
+        let (question, mut answer) = question(Some(&command), &[('y', "allow searches"), ('n', "no")]);
+        r.app.ask_in_side(question);
+        let shown = r.shown().join("\n");
+        assert_eq!(
+            shown.contains("Scroll up to read all of it.") && shown.contains("(Y) allow searches"),
+            fits,
+            "{shown}"
+        );
+        assert_eq!(shown.contains("No room for the question"), !fits, "{shown}");
+        std::thread::sleep(TYPING_GUARD);
+        r.press(KeyCode::Char('y'));
+        assert_eq!(answer.try_recv().is_ok(), fits);
+    }
+}
+
+#[test]
+fn the_talk_says_which_command_it_has() {
+    let mut r = rig("btw-slash", 16, 120);
+    r.app.take_mouse();
+    r.app.ask_beside("which file?");
+    r.app.end_beside(answered("which file?", "In parse.rs."));
+    for (typed, offered) in [("/", true), ("/n", true), ("/cl", true), ("/etc/hosts", false), ("n", false)] {
+        r.enter(typed);
+        let (_, talk) = halves(&r.shown());
+        assert_eq!(talk[15].starts_with("/new  start over"), offered, "{typed}: {talk:#?}");
+        r.app.side.input.clear();
+    }
+    r.enter("/");
+    r.press(KeyCode::Tab);
+    assert!(r.app.side.focused && r.app.side.input.text() == "/new");
+    r.press(KeyCode::Backspace);
+    assert!(r.press(KeyCode::Enter).is_none());
+    let (_, talk) = halves(&r.shown());
+    assert!(talk[1..13].iter().all(String::is_empty) && talk[14] == "› Ask something on the side", "{talk:#?}");
 }
 
 #[test]
@@ -1522,6 +2033,10 @@ fn images_are_shown_where_they_belong() {
         (out.matches("a=T,").count(), out.matches("a=d,").count())
     };
     assert_eq!(sent(&mut r.app, key('o')), (2, 2));
+    // Nor is it sent again when something below it goes away.
+    r.app.notice("copy", "Copied.");
+    r.draw();
+    assert_eq!(sent(&mut r.app, Terminal::Key(KeyCode::Esc.into())), (0, 0));
 
     // In the window of the mouse it moves with the text, and is in points when only a part is in sight.
     r.app.take_mouse();

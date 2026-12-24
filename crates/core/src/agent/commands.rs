@@ -2,6 +2,7 @@
 
 use std::future::pending;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -19,7 +20,12 @@ use crate::sandbox::{Access, Mode, Search};
 use crate::search;
 
 const INTERRUPTED: &str = "[not run: interrupted by the person]";
-const SAID_NO: &str = "[not run: the person said no]";
+/// Said and offered before the first search of a session.
+pub(super) const SEARCHES: &str = "wants to search the web";
+pub(super) const SENT_TO: &str =
+    "What it looks for is sent to parallel.ai, a search service. The network stays closed to commands.";
+pub(super) const TO_SEARCH: [(char, &str); 2] = [('y', "allow searches in this session"), ('n', "no")];
+pub(super) const SAID_NO: &str = "[not run: the person said no]";
 const NOT_YET: &str = "[not run: what the call before it waited for goes on]";
 const ONLY_PROGRAMS: &str = "\n[only the programs that were let out ran outside the sandbox. If the rest of the \
                              command needs to leave it too, send the same command again, and the person is asked]";
@@ -64,11 +70,7 @@ impl Agent {
                 _ => String::new(),
             };
             let (content, failed) = match outcome {
-                Outcome::Ran(text, pictures) if pictures.is_empty() => ((text + &news).into(), false),
-                Outcome::Ran(text, pictures) => {
-                    let shown = pictures.iter().map(|path| picture::block(path));
-                    ([json!({"type": "text", "text": text + &news})].into_iter().chain(shown).collect(), false)
-                }
+                Outcome::Ran(text, pictures) => (with_pictures(text + &news, &pictures), false),
                 Outcome::GoesOn(text) => {
                     goes_on = true;
                     ((text + &news).into(), false)
@@ -79,11 +81,7 @@ impl Agent {
                     (Value::from(why), true)
                 }
             };
-            let mut result = json!({"type": "tool_result", "tool_use_id": call.id, "content": content});
-            if failed {
-                result["is_error"] = true.into();
-            }
-            results.push(result);
+            results.push(result(&call, content, failed));
         }
         self.call.clear();
         Ok((results.into(), stopped))
@@ -338,15 +336,15 @@ impl Agent {
 
     /// The first search of a session. What it asks for leaves this computer.
     async fn permission_to_search(&mut self, input: &bash::Input) -> Result<(), Outcome> {
-        if !self.person.is_there() {
-            return Err(Outcome::NotRun("[not run: it searches the web, and there is nobody to ask]".into()));
+        if !self.may_search() {
+            if !self.person.is_there() {
+                return Err(Outcome::NotRun("[not run: it searches the web, and there is nobody to ask]".into()));
+            }
+            if self.ask_person(SEARCHES, SENT_TO, &input.command, &TO_SEARCH).await? != 'y' {
+                return Err(Outcome::NotRun(SAID_NO.into()));
+            }
         }
-        let text = "What it looks for is sent to parallel.ai, a search service. The network stays closed to commands.";
-        let choices = [('y', "allow searches in this session"), ('n', "no")];
-        if self.ask_person("wants to search the web", text, &input.command, &choices).await? != 'y' {
-            return Err(Outcome::NotRun(SAID_NO.into()));
-        }
-        self.sandbox.search = Search::On;
+        self.let_search(true);
         self.emit(Event::Allowed(self.sandbox.clone()));
         Ok(())
     }
@@ -370,21 +368,44 @@ impl Agent {
         answer.await
     }
 
-    /// Why a command with this access cannot search the web, where it cannot.
-    pub(super) fn no_search(&self, access: Option<Access>) -> Option<&'static str> {
-        match self.sandbox.search {
-            Search::Off => Some("it is off in this run"),
-            Search::Ask if access.is_none() && self.sandbox.asks_to_search() => Some(
-                "the person has not allowed it yet, and is asked when a command starts search itself, not a script",
-            ),
-            _ => None,
-        }
+    /// Whether the person has allowed searches in this session, in the work or on the side.
+    pub fn may_search(&self) -> bool {
+        self.sandbox.search == Search::On || self.searching.load(Ordering::Relaxed)
     }
+
+    /// Why a command cannot search the web, where it cannot. Nobody is asked again who has allowed it on the side.
+    pub(super) fn no_search(&self, access: Option<Access>) -> Option<&'static str> {
+        self.sandbox.no_search(access).filter(|_| !self.may_search())
+    }
+
+    /// Whether the model searches from now on without anybody being asked.
+    pub fn let_search(&mut self, yes: bool) {
+        self.sandbox.search = if yes { Search::On } else { Search::Ask };
+        self.searching.store(yes, Ordering::Relaxed);
+    }
+}
+
+/// What the model reads about a call.
+pub(super) fn result(call: &Call, content: Value, failed: bool) -> Value {
+    let mut result = json!({"type": "tool_result", "tool_use_id": call.id, "content": content});
+    if failed {
+        result["is_error"] = true.into();
+    }
+    result
+}
+
+/// What a command printed, with the pictures it was to show.
+pub(super) fn with_pictures(text: String, pictures: &[PathBuf]) -> Value {
+    if pictures.is_empty() {
+        return text.into();
+    }
+    let shown = pictures.iter().map(|path| picture::block(path));
+    [json!({"type": "text", "text": text})].into_iter().chain(shown).collect()
 }
 
 /// The command, with programs looked for where this one finds them, and in its own folder. A login shell puts its
 /// folders first, or sets all of them anew: then the tools of an image or an active environment would be out of reach.
-fn with_programs(home: &Path, path: &str, command: &str) -> String {
+pub(super) fn with_programs(home: &Path, path: &str, command: &str) -> String {
     let quoted = |text: &str| text.replace('\'', r"'\''");
     let own = quoted(&home.join("bin").display().to_string());
     let path = if path.is_empty() { String::new() } else { format!("'{}':", quoted(path)) };

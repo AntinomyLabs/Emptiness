@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use emptiness_core::{Access, Finished, picture};
 
+use super::Block;
 use crate::diff::Diff;
 use crate::format::{indented, tenths, tilde};
 use crate::highlight;
@@ -57,14 +58,16 @@ pub(super) enum Entry {
     Command(Box<Finished>, Vec<Diff>, Tail),
     /// Lines, and more of them for when it is open.
     More(Vec<Line>, Vec<Line>),
+    /// Lines that are of no use any more once the person goes on, and what was printed before them.
+    Passing(Vec<Line>, Block),
 }
 
 impl Entry {
-    /// Whether it can be opened and closed.
-    pub(super) fn folds(&self) -> bool {
+    /// Whether it can change after it was printed: be opened, closed or taken away.
+    pub(super) fn changes(&self) -> bool {
         match self {
             Self::More(_, more) => !more.is_empty(),
-            _ => matches!(self, Self::Said(..) | Self::Thought { .. } | Self::Command(..)),
+            _ => matches!(self, Self::Said(..) | Self::Thought { .. } | Self::Command(..) | Self::Passing(..)),
         }
     }
 
@@ -77,7 +80,7 @@ impl Entry {
     pub(super) fn lines(&self, open: bool, number: u32, width: usize) -> Vec<Line> {
         let click = Click::Entry(number);
         match self {
-            Self::Lines(lines) => lines.clone(),
+            Self::Lines(lines) | Self::Passing(lines, _) => lines.clone(),
             Self::Details(lines) if open => lines.clone(),
             Self::Turn | Self::Kept(_) | Self::Details(_) => Vec::new(),
             Self::Said(text, number) => said_lines(text, *number, open, click, width),

@@ -61,7 +61,11 @@ fn git(dir: &Path, args: &[&str]) {
 
 impl Place {
     async fn run(&self, line: &str, access: Option<Access>) -> (bool, String) {
-        let mut command = self.sandbox.command(line, access, &self.dir.join("home/sessions/one")).unwrap();
+        self.run_in("home/sessions/one", line, access).await
+    }
+
+    async fn run_in(&self, session: &str, line: &str, access: Option<Access>) -> (bool, String) {
+        let mut command = self.sandbox.command(line, access, &self.dir.join(session)).unwrap();
         command.current_dir(self.dir.join("work")).env("PLACE", &*self.dir).stdin(std::process::Stdio::null());
         command.env("TEST", std::process::id().to_string());
         let out = command.output().await.unwrap();
@@ -349,6 +353,29 @@ async fn read_only_leaves_the_context_and_temporary_files() {
         &["cat $PLACE/outside/file", "echo x > $TMPDIR/x", "mktemp", "touch $PLACE/home/sessions/one/transcript.json"],
     )
     .await;
+}
+
+/// A question on the side runs its commands in a folder of its own, inside that of the session.
+#[tokio::test]
+async fn commands_on_the_side_have_only_their_own_folder() {
+    let p = place("side", Mode::ReadOnly);
+    std::fs::create_dir_all(p.dir.join("home/sessions/one/outputs/side/outputs")).unwrap();
+    for (expected, line) in [
+        (true, "echo x > $TMPDIR/x && cat $PLACE/outside/file"),
+        (true, "touch $PLACE/home/sessions/one/outputs/side/x"),
+        (false, "touch $PLACE/home/sessions/one/outputs/side/outputs/x"),
+        (false, "touch $PLACE/home/sessions/one/transcript.json"),
+        (false, "touch $PLACE/home/sessions/one/outputs/x"),
+        (false, "touch x"),
+        (false, "cat $PLACE/home/sessions/one/.state/good.json"),
+        (false, "cat $PLACE/home/sign-ins/auth.json"),
+    ] {
+        let (worked, text) = p.run_in("home/sessions/one/outputs/side", line, None).await;
+        assert_eq!(worked, expected, "`{line}`: {text}");
+    }
+    // Those of the work cannot lead them elsewhere.
+    let p = place("side-link", Mode::Workspace);
+    p.check(false, &["ln -s $PLACE/outside $PLACE/home/sessions/one/outputs/side"]).await;
 }
 
 #[tokio::test]

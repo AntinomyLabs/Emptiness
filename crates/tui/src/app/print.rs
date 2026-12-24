@@ -1,7 +1,9 @@
 //! What goes into the scrollback: messages, answers, commands, and what the program itself has to say.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use super::entry::{Entry, OUTPUT_ROWS, Unfolded};
 use super::work::Work;
 use super::{App, Block, Fold, LookBack, Writing};
 use crate::diff::Diff;
-use crate::format::{advice, dollars, indented, names, seconds, short};
+use crate::format::{advice, and_files, dollars, indented, names, seconds, short};
 use crate::line::{Ink, Line, Style};
 use crate::markdown::Stream;
 use crate::motion;
@@ -32,6 +34,68 @@ impl<W: Write> App<W> {
         self.start_block(Block::Other);
         self.put(lines);
         self.dirty = true;
+    }
+
+    /// Prints what is only of use until the person goes on: a question, or what the program says to a command.
+    pub fn show(&mut self, lines: impl IntoIterator<Item = Line>) {
+        self.end_stream();
+        self.end_opening();
+        let before = self.last_block;
+        let apart = (before != Block::Nothing).then(Line::new);
+        self.pending.push(Entry::Passing(apart.into_iter().chain(lines).collect(), before));
+        (self.last_block, self.dirty) = (Block::Other, true);
+    }
+
+    /// Takes away everything of that kind. What stays is the conversation, and a note on what was changed.
+    pub fn clear(&mut self) {
+        let before = self.printed.iter().chain(&self.pending).rev().map_while(|entry| self.passing(entry)).last();
+        if self.screen.window.is_some() {
+            for entry in std::mem::take(&mut self.printed) {
+                match (&entry, self.passing(&entry), &mut self.screen.window) {
+                    (Entry::Kept(number), Some(_), Some(window)) => {
+                        self.printed_rows = self.printed_rows.saturating_sub(window.remove(*number));
+                        self.folds.remove(number);
+                    }
+                    _ => self.printed.push(entry),
+                }
+            }
+        } else if let Some((from, rows)) = self.first_in_reach() {
+            self.screen.replace(rows);
+            self.printed_rows -= rows;
+            let mut again = self.printed.split_off(from);
+            again.append(&mut self.pending);
+            self.pending = again;
+        }
+        let rest = self.printed.last().is_some_and(|entry| self.passing(entry).is_some());
+        for entries in [&mut self.pending, &mut self.printed] {
+            entries.retain(|entry| passing(&self.folds, entry).is_none());
+        }
+        if let Some(before) = before.filter(|_| !rest && self.stream.is_none()) {
+            self.last_block = before;
+        }
+        self.dirty = true;
+    }
+
+    fn passing(&self, entry: &Entry) -> Option<Block> {
+        passing(&self.folds, entry)
+    }
+
+    /// The first entry to be taken away of which the terminal still has something in its window, and how many rows there
+    /// are from there on.
+    fn first_in_reach(&self) -> Option<(usize, usize)> {
+        let from = self.printed.iter().position(|entry| self.passing(entry).is_some())?;
+        let reach = self.printed_rows.min(self.size.1.saturating_sub(self.screen.live_rows()));
+        let (mut rows, mut first) = (0, None);
+        for (i, entry) in self.printed.iter().enumerate().skip(from).rev() {
+            if rows >= reach {
+                break;
+            }
+            rows += self.rows_of(entry).len();
+            if self.passing(entry).is_some() {
+                first = Some((i, rows.min(reach)));
+            }
+        }
+        first
     }
 
     /// Hands over lines that are finished.
@@ -73,9 +137,9 @@ impl<W: Write> App<W> {
         }
     }
 
-    /// Gives an entry that folds a number, under which it can be opened and closed.
+    /// Gives an entry that can change a number, under which it is found again.
     pub(super) fn keep_entry(&mut self, entry: Entry) -> Entry {
-        if !entry.folds() {
+        if !entry.changes() {
             return entry;
         }
         self.last_fold += 1;
@@ -110,6 +174,7 @@ impl<W: Write> App<W> {
 
     /// The person said something new: what is in the window stays as it is from now on.
     pub(super) fn begin_message(&mut self) {
+        self.clear();
         self.pending.push(Entry::Turn);
         while self.folds.len() > MOST_FOLDS {
             self.folds.pop_first();
@@ -132,31 +197,50 @@ impl<W: Write> App<W> {
         }
     }
 
-    pub(super) fn start_block(&mut self, next: Block) {
+    /// The first screen makes room for something: what it says stays.
+    pub(super) fn end_opening(&mut self) {
         if let Some(opening) = self.opening.take() {
             self.put([Line::new()]);
             self.put(opening.text);
             self.last_block = Block::Other;
         }
-        if self.last_block != Block::Nothing && !(self.last_block == Block::Command && next == Block::Command) {
+    }
+
+    pub(super) fn start_block(&mut self, next: Block) {
+        self.end_opening();
+        let close = self.last_block == next && next != Block::Other;
+        if self.last_block != Block::Nothing && !close {
             self.put([Line::new()]);
         }
         self.last_block = next;
     }
 
-    /// Prints text under a label, as everything the program itself has to say.
+    /// Says something to the person, for as long as they do nothing else.
     pub fn notice(&mut self, label: &str, text: &str) {
-        let mut lines = vec![Line::of("■ ", Ink::Azure).with(label.to_uppercase(), Ink::Full)];
-        for line in text.lines() {
-            lines.extend(indented(line, Ink::Mute, self.width));
-        }
-        self.print(lines);
+        self.show(labelled(label, text, self.width));
+    }
+
+    /// What there is to know about the note above it, for as long as the person does nothing else.
+    pub fn explain(&mut self, text: &str) {
+        let lines = text.lines().flat_map(|line| indented(line, Ink::Mute, self.width)).collect();
+        self.pending.push(Entry::Passing(lines, self.last_block));
+        self.last_block = Block::Other;
+    }
+
+    /// Says in a line what is different from now on. That stays.
+    pub fn note(&mut self, label: &str, text: &str) {
+        self.end_stream();
+        self.start_block(Block::Note);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = Line::of(format!("{}  ", label.to_uppercase()), Ink::Full).with(words, Ink::Mute);
+        self.put(line.wrap(self.width, &Line::of("■ ", Ink::Azure), &Line::of("  ", Ink::Full)));
+        self.dirty = true;
     }
 
     /// What a turn begins with: the person's message, or news of a command that went on.
     pub(super) fn print_user_message(&mut self, text: &str) {
         if let Some(news) = from_harness(text) {
-            return self.notice("a command is over", news);
+            return self.print(labelled("a command is over", news, self.width));
         }
         self.turns += 1;
         self.end_stream();
@@ -340,10 +424,8 @@ impl<W: Write> App<W> {
                 Record::Missed(miss) => self.print_miss(miss),
                 Record::Interrupted => self.print([Line::of("□ STOPPED", Ink::Mute)]),
                 Record::Stopped { why, remedy } => self.print_stopped(why, *remedy),
-                Record::Undone { files, .. } => {
-                    self.notice("undo", format!("Taken back.\n{}", names(files)).trim_end())
-                }
-                Record::Redone { files } => self.notice("redo", format!("Brought back.\n{}", names(files)).trim_end()),
+                Record::Undone { files, .. } => self.replay_files("undo", "Taken back", files),
+                Record::Redone { files } => self.replay_files("redo", "Brought back", files),
                 Record::Began { .. }
                 | Record::Note { .. }
                 | Record::Retried { .. }
@@ -353,6 +435,13 @@ impl<W: Write> App<W> {
             }
         }
         self.end_stream();
+    }
+
+    /// A turn that was taken back, or came again. Which files went with it is a detail.
+    fn replay_files(&mut self, label: &str, what: &str, files: &[PathBuf]) {
+        self.note(label, &format!("{what}{}.", and_files(files)));
+        let lines = names(files).lines().map(|name| Line::of(name, Ink::Dim).cut(self.width)).collect();
+        self.pending.push(Entry::Details(lines));
     }
 
     /// What an answered request took.
@@ -369,4 +458,20 @@ impl<W: Write> App<W> {
             self.pending.iter().flat_map(|e| e.lines(e.is_open(self.unfolded), 0, self.width)).collect();
         self.screen.text(&lines)
     }
+}
+
+/// If this is only to be read once: what was printed before it.
+fn passing(folds: &BTreeMap<u32, Fold>, entry: &Entry) -> Option<Block> {
+    match entry {
+        Entry::Passing(_, before) => Some(*before),
+        Entry::Kept(number) => folds.get(number).and_then(|fold| passing(folds, &fold.entry)),
+        _ => None,
+    }
+}
+
+/// Text under a label.
+fn labelled(label: &str, text: &str, width: usize) -> Vec<Line> {
+    let mut lines = vec![Line::of("■ ", Ink::Azure).with(label.to_uppercase(), Ink::Full)];
+    lines.extend(text.lines().flat_map(|line| indented(line, Ink::Mute, width)));
+    lines
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Agent, Event, SHORTEST, grouped};
 use crate::journal::Miss;
-use crate::provider::{Request, Usage};
+use crate::provider::{Model, Request, Usage};
 use crate::transcript::Edit;
 
 /// When an entry is refreshed, counted from the last time it was read.
@@ -13,6 +13,17 @@ pub const REFRESH_AFTER: Duration = Duration::from_secs(240);
 const LONG_LIVED: Duration = Duration::from_secs(30 * 60);
 /// Fewer tokens than this are not worth a word when the cache did not have them.
 pub const WORTH_A_WORD: u64 = 4_000;
+/// How long a cache may be counted on whose provider only says that it keeps it for hours.
+const KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
+
+/// What the model that answered last has in its cache and another one has to read again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loss {
+    pub from: Model,
+    pub tokens: u64,
+    /// What the next request pays for them, with that model and with the other. `None` where a price is not known.
+    pub costs: Option<(f64, f64)>,
+}
 /// After a pause of so many minutes, the pause is the likely reason.
 const PAUSE: u64 = 5;
 
@@ -144,10 +155,42 @@ impl Agent {
     pub(super) fn cache_gone(&self) -> bool {
         let asked = format!("{} {}", self.model.id, self.first_effort());
         let other = !self.meta.asked.is_empty() && self.meta.asked != asked;
-        let answered = UNIX_EPOCH + Duration::from_secs(self.meta.answered_at);
-        let read_at = self.cache_entry.as_ref().map_or(answered, |entry| entry.read_at);
-        let expired = self.model.cache_life.is_some_and(|life| read_at.elapsed().unwrap_or_default() > life);
+        let expired = self.model.cache_life.is_some_and(|life| self.read_at().elapsed().unwrap_or_default() > life);
         other || expired || self.meta.told.provider != self.model.provider
+    }
+
+    /// When the cache was read last, as far as that is known.
+    fn read_at(&self) -> SystemTime {
+        let answered = UNIX_EPOCH + Duration::from_secs(self.meta.answered_at);
+        self.cache_entry.as_ref().map_or(answered, |entry| entry.read_at)
+    }
+
+    /// The model that answered last, or for which another one stood in. It need not be the one in use: a session can be
+    /// taken up with another.
+    pub fn answered_by(&self) -> Option<Model> {
+        let told = &self.meta.told;
+        let name = match told.model.as_str() {
+            // Of a session from before this was kept.
+            "" => format!("{}:{}", told.provider, self.meta.asked.rsplit_once(' ')?.0),
+            name => name.into(),
+        };
+        Model::find(&name).filter(|m| m.name() == name)
+    }
+
+    /// What is lost when `other` answers next. `None` if that is not worth a word.
+    pub fn loss_with(&self, other: &Model) -> Option<Loss> {
+        let from = self.answered_by().filter(|from| from.name() != other.name())?;
+        let effort = from.effort(if from.effort_inside { &self.meta.told.effort } else { &self.effort });
+        // Another provider may have been asked since, for which the context was changed, and has not answered.
+        let same = !self.edited && self.meta.told.provider == from.provider;
+        let there = same
+            && self.meta.asked.ends_with(&format!(" {effort}"))
+            && self.read_at().elapsed().unwrap_or_default() <= from.cache_life.unwrap_or(KEPT_FOR);
+        let tokens = self.meter().context;
+        let costs =
+            (from.has_price() && other.has_price()).then(|| (from.cache_cost(tokens).0, other.cache_cost(tokens).1));
+        let dearer = costs.is_none_or(|(stay, switch)| switch > stay);
+        (there && tokens >= WORTH_A_WORD && dearer).then_some(Loss { from, tokens, costs })
     }
 
     /// What an edit of the context costs, so that the model can tell whether the next one is worth it.
@@ -178,7 +221,7 @@ async fn sleep(time: Option<Duration>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Accounts, Model, Sandbox, Session};
+    use crate::{Accounts, Sandbox, Session};
 
     fn agent(name: &str, model: &str) -> Agent {
         let dir = std::env::temp_dir().join(format!("emptiness-agent-{name}-{}", std::process::id()));
@@ -235,6 +278,67 @@ mod tests {
         assert!(agent.price_of(&edit).ends_with("are paid in full once more."));
         edit.tokens_resent = 0;
         assert_eq!(agent.price_of(&edit), "");
+    }
+
+    #[test]
+    fn another_model_loses_the_cache_only_where_there_is_one() {
+        let mut agent = agent("switched", "deepseek:deepseek-flash");
+        let find = |name| Model::find(name).unwrap();
+        let (pro, gateway) = (find("deepseek-v4-pro"), find("vercel:deepseek/deepseek-v4.1-flash-1214"));
+        let answered = |agent: &mut Agent, seconds: u64| {
+            agent.meta.told.provider = agent.model.provider.into();
+            agent.meta.told.model = agent.model.name();
+            agent.meta.asked = format!("{} {}", agent.model.id, agent.first_effort());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            agent.meta.answered_at = now - seconds;
+        };
+        agent.meta.told.context = 100_000;
+        assert_eq!(agent.loss_with(&pro), None, "nothing was sent yet");
+
+        answered(&mut agent, 3600);
+        let flash = agent.model;
+        let loss = agent.loss_with(&pro).unwrap();
+        let (stay, switch) = loss.costs.unwrap();
+        assert!((loss.from.name(), loss.tokens) == (flash.name(), 100_000) && switch > 10.0 * stay, "{loss:?}");
+        assert!(agent.loss_with(&gateway).is_some(), "each provider has a cache of its own");
+        assert_eq!(agent.loss_with(&flash), None);
+
+        // Chosen, or taken up with another, but not used yet.
+        agent.model = pro;
+        assert_eq!(agent.loss_with(&gateway).unwrap().from.name(), flash.name());
+        assert_eq!(agent.loss_with(&flash), None, "the way back is free");
+        agent.model = flash;
+
+        // Another one stood in for it, which the person never chose.
+        agent.meta.asked = agent.meta.asked.replace("flash", "other");
+        assert_eq!(agent.answered_by().unwrap().name(), flash.name());
+        assert!(agent.loss_with(&pro).is_some());
+        agent.edited = true;
+        assert_eq!(agent.loss_with(&pro), None, "after an edit both read it anew");
+        agent.edited = false;
+        // Another provider was asked, for which the context was changed, and did not answer.
+        agent.meta.told.provider = "openai".into();
+        assert_eq!((agent.answered_by(), agent.loss_with(&pro)), (Some(flash), None));
+        agent.meta.told.model.clear();
+        assert_eq!(agent.answered_by(), None);
+        answered(&mut agent, 3600);
+        agent.meta.told.model.clear();
+        assert_eq!(agent.answered_by(), Some(flash), "a session from before the name was kept");
+        answered(&mut agent, 3600);
+
+        agent.model = find("claude:claude-opus-5");
+        answered(&mut agent, 60);
+        assert_eq!(agent.loss_with(&flash), None, "the other one costs less all the same");
+
+        agent.meta.told.context = 1000;
+        assert_eq!(agent.loss_with(&gateway), None, "not worth a word");
+        agent.meta.told.context = 100_000;
+        agent.model = flash;
+        answered(&mut agent, 2 * 24 * 3600);
+        assert_eq!(agent.loss_with(&gateway), None, "it is not there any more");
+        agent.model = find("opus");
+        answered(&mut agent, 3600);
+        assert_eq!(agent.loss_with(&pro), None, "Claude forgets sooner");
     }
 
     #[test]

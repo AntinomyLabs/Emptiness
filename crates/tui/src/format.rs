@@ -91,6 +91,15 @@ pub fn program_name(program: &Path) -> String {
     program.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
+/// How many files went with something.
+pub fn and_files(files: &[PathBuf]) -> String {
+    match files.len() {
+        0 => String::new(),
+        1 => ", with 1 file".into(),
+        n => format!(", with {n} files"),
+    }
+}
+
 /// Files below each other, and only the first of many.
 pub fn names(files: &[PathBuf]) -> String {
     const MOST: usize = 12;

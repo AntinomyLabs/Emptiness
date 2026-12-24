@@ -7,11 +7,11 @@ use std::time::Instant;
 
 use crossterm::event::{Event as Terminal, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use emptiness_core::{Model, picture};
+use emptiness_core::picture;
 
 use super::picker::OnPick;
 use super::suggest::Suggest;
-use super::{Action, App, PressAgain, Unfolded};
+use super::{Action, App, PressAgain, Unfolded, side};
 use crate::commands::{ALIASES, COMMANDS};
 use crate::images;
 use crate::input::Input;
@@ -50,10 +50,11 @@ impl<W: Write> App<W> {
             Terminal::FocusLost => self.focused = false,
             Terminal::Key(key) if key.kind != KeyEventKind::Release => return Ok(self.handle_key(key)),
             Terminal::Paste(text) => {
-                if self.side.focused {
-                    self.paste(&text);
-                } else if let Some(asked) = &mut self.question {
+                let asked = if self.side.focused { self.side.question() } else { self.question.as_mut() };
+                if let Some(asked) = asked {
                     asked.paste(&text);
+                } else if self.side.focused {
+                    self.paste(&text);
                 } else if self.picker.is_some() {
                     self.filter_picker(|typed| typed.extend(text.chars().filter(|c| !c.is_control())));
                 } else {
@@ -62,8 +63,8 @@ impl<W: Write> App<W> {
                 }
             }
             Terminal::Resize(width, height) => {
-                self.size = (width as usize, height as usize);
-                if self.screen.window.is_none() {
+                let before = std::mem::replace(&mut self.size, (width as usize, height as usize));
+                if self.screen.window.is_none() && before.0 != self.size.0 {
                     // The terminal may have wrapped its rows again, so where they begin is not known.
                     self.printed_rows = 0;
                 }
@@ -80,8 +81,8 @@ impl<W: Write> App<W> {
             if let Some(action) = self.handle_side_key(key) {
                 return action;
             }
-        } else if self.side.open && self.question.is_some() && key.code == KeyCode::Tab {
-            self.side.focused = true;
+        } else if self.side.open && (self.question.is_some() || self.picker.is_some()) && key.code == KeyCode::Tab {
+            self.focus_side(true);
             return None;
         }
         if self.scroll_by_key(key.code) {
@@ -142,9 +143,10 @@ impl<W: Write> App<W> {
                     self.close_side();
                 } else {
                     self.forget_guess();
+                    self.clear();
                 }
             }
-            KeyCode::Tab if self.side.open => self.side.focused = true,
+            KeyCode::Tab if self.side.open => self.focus_side(true),
             KeyCode::Char('r') if ctrl => {
                 let mut seen = HashSet::new();
                 let earlier = input.history().iter().rev().filter(|t| seen.insert(t.as_str()));
@@ -221,7 +223,7 @@ impl<W: Write> App<W> {
             Ok(path) => self.input_in_use().insert_picture(&path),
             Err(why) => return self.hint = Some(why),
         }
-        if Model::find(&self.agent.model).is_some_and(|model| !model.sees) {
+        if !self.agent.sees {
             self.hint = Some(format!("{} cannot see images; /model has others", self.agent.model));
         }
     }
@@ -253,6 +255,11 @@ impl<W: Write> App<W> {
     /// Runs a command, unless there is work under way.
     pub(super) fn start_command(&mut self, name: &'static str, rest: &str) -> Option<Action> {
         if self.has_to_wait(name) {
+            return None;
+        }
+        if name == "/btw" && side::NAMES.contains(&rest.trim()) {
+            self.input.clear();
+            self.start_over();
             return None;
         }
         if name == "/btw" && self.side.open && self.side.is_waiting() && !rest.trim().is_empty() {

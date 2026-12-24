@@ -14,15 +14,22 @@ pub struct Item {
     pub current: bool,
     /// A colour of its own, for what has to stand out.
     pub ink: Option<Ink>,
+    /// What it stands under together with its neighbours, and a note to that. Empty where there are no headings.
+    pub group: (String, String),
 }
 
 impl Item {
     pub fn new(label: impl Into<String>, note: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { label: label.into(), note: note.into(), value: value.into(), current: false, ink: None }
+        Self { label: label.into(), note: note.into(), value: value.into(), ..Self::default() }
     }
 
     pub fn current(mut self, current: bool) -> Self {
         self.current = current;
+        self
+    }
+
+    pub fn under(mut self, group: impl Into<String>, note: impl Into<String>) -> Self {
+        self.group = (group.into(), note.into());
         self
     }
 
@@ -100,18 +107,32 @@ impl Menu {
     /// At most `rows` lines, and which of them is chosen.
     pub fn view(&mut self, width: usize, rows: usize) -> (Vec<Line>, usize) {
         let rows = rows.max(1);
-        self.first = self.first.clamp((self.at + 1).saturating_sub(rows), self.at);
-        self.first = self.first.min(self.items.len().saturating_sub(rows));
-        let shown = self.lines(width).into_iter().skip(self.first).take(rows);
-        (shown.collect(), self.at - self.first)
+        let lines = self.lines(width);
+        let at = lines.iter().position(|line| line.click == Some(Click::Item(self.at))).unwrap_or(0);
+        // A heading comes into sight with the first item under it.
+        let top = if rows > 1 && self.has_heading(self.at) { at - 1 } else { at };
+        self.first = self.first.clamp((at + 1).saturating_sub(rows), top);
+        self.first = self.first.min(lines.len().saturating_sub(rows));
+        (lines.into_iter().skip(self.first).take(rows).collect(), at - self.first)
+    }
+
+    fn has_heading(&self, item: usize) -> bool {
+        let group = |i: usize| self.items.get(i).map_or("", |item| &item.group.0);
+        !group(item).is_empty() && (item == 0 || group(item - 1) != group(item))
     }
 
     /// All of it.
     pub fn lines(&self, width: usize) -> Vec<Line> {
         let longest = self.items.iter().map(|i| i.label.width() + 2 * usize::from(i.current)).max().unwrap_or(0);
         // The notes stand in a column, unless long labels leave no room for one.
-        let column = longest.min(width / 2) + 2;
-        let shown = self.items.iter().enumerate().map(|(i, item)| {
+        let column = longest.min(width * 2 / 3) + 2;
+        let mut lines = Vec::with_capacity(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            if self.has_heading(i) {
+                let (group, note) = &item.group;
+                let heading = Line::of(format!("  {}", group.to_uppercase()), Ink::Azure);
+                lines.push(heading.with(format!("   {note}"), Ink::Dim).cut(width));
+            }
             let chosen = i == self.at;
             let style = |ink| Style { ink: if chosen { Ink::Full } else { ink }, block: chosen, ..Style::default() };
             let mut bold = Style { bold: chosen, ..style(Ink::Mute) };
@@ -126,9 +147,9 @@ impl Menu {
             }
             let line = line.cut(width);
             let rest = if chosen { width - line.width() } else { 0 };
-            line.with(" ".repeat(rest), style(Ink::Full)).on_click(Click::Item(i))
-        });
-        shown.collect()
+            lines.push(line.with(" ".repeat(rest), style(Ink::Full)).on_click(Click::Item(i)));
+        }
+        lines
     }
 }
 
@@ -168,6 +189,26 @@ mod tests {
 
     fn menu(n: usize) -> Menu {
         Menu::new((0..n).map(|i| Item::new(format!("item {i}"), "note", "")).collect())
+    }
+
+    #[test]
+    fn headings_stand_above_their_items_and_are_not_chosen() {
+        let item = |name: &str, group: &str| Item::new(name, "", name).under(group, "new");
+        let mut m = Menu::new(vec![item("a", "One"), item("b", "One"), item("c", "Two"), Item::new("d", "", "")]);
+        let shown = |m: &mut Menu, rows| {
+            let (lines, at) = m.view(30, rows);
+            (lines.iter().map(|l| l.text().trim().to_string()).collect::<Vec<_>>(), at)
+        };
+        let all = ["ONE   new", "a", "b", "TWO   new", "c", "d"].map(String::from).to_vec();
+        assert_eq!(shown(&mut m, 9), (all.clone(), 1));
+        m.go(1);
+        m.go(1);
+        assert_eq!((shown(&mut m, 9), &*m.chosen().unwrap().label), ((all.clone(), 4), "c"));
+        assert_eq!(shown(&mut m, 2), (all[3..5].to_vec(), 1));
+        assert_eq!(shown(&mut m, 1), (all[4..5].to_vec(), 0));
+        m.go(-1);
+        m.go(-1);
+        assert_eq!(shown(&mut m, 3), (all[..3].to_vec(), 1), "the first one comes with its heading");
     }
 
     #[test]

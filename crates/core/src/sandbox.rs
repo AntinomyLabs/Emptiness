@@ -97,6 +97,8 @@ pub struct Sandbox {
     added: Vec<PathBuf>,
     /// Programs that run without it, whatever command starts them.
     pub outside: Vec<PathBuf>,
+    /// Whether its commands neither see nor end those of the others.
+    apart: bool,
     /// This program's own directory, with every session and the sign-ins.
     home: PathBuf,
 }
@@ -112,6 +114,7 @@ impl Sandbox {
             root: Some(root).filter(|r| !too_wide(r)),
             added: Vec::new(),
             outside: Vec::new(),
+            apart: false,
             home: real(home),
         }
     }
@@ -168,6 +171,24 @@ impl Sandbox {
         self.search == Search::Ask && self.lacks(Access::Network)
     }
 
+    /// Why a command with this access cannot search the web, where it cannot.
+    pub(crate) fn no_search(&self, access: Option<Access>) -> Option<&'static str> {
+        match self.search {
+            Search::Off => Some("it is off in this run"),
+            Search::Ask if access.is_none() && self.asks_to_search() => Some(
+                "the person has not allowed it yet, and is asked when a command starts search itself, not a script",
+            ),
+            _ => None,
+        }
+    }
+
+    /// The same for commands that only look, whatever others may do: nothing can be written, no program gets out, and on
+    /// Linux they have processes of their own, which all end with the first, unless root runs them.
+    pub(crate) fn for_looking(&self) -> Self {
+        let network = !self.lacks(Access::Network);
+        Self { mode: Mode::ReadOnly, network, outside: Vec::new(), apart: true, ..self.clone() }
+    }
+
     /// The programs in a command that the person could let out, or has let out. Only Seatbelt can let one out.
     pub fn programs(&self, command: &str) -> Vec<PathBuf> {
         if cfg!(target_os = "macos") { programs::named(command, &self.writable()) } else { Vec::new() }
@@ -210,7 +231,9 @@ impl Sandbox {
     /// that a command only has a link to.
     pub(crate) fn hidden(&self, session: &Path) -> Vec<PathBuf> {
         let ant = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/anthropic/credentials");
-        vec![self.home.join(auth::FOLDER), self.home.join("trace"), real(session).join(".state"), real(&ant)]
+        // Commands on the side have a folder of their own, two below that of the session.
+        let states = real(session).ancestors().take(3).map(|dir| dir.join(".state")).collect::<Vec<_>>();
+        [self.home.join(auth::FOLDER), self.home.join("trace"), real(&ant)].into_iter().chain(states).collect()
     }
 
     /// The limits, as the model is told about them.
@@ -230,7 +253,8 @@ impl Sandbox {
         limits
     }
 
-    fn limits(&self) -> String {
+    /// What commands reach beyond the files.
+    pub(crate) fn describe_network(&self) -> String {
         let network = if self.network {
             "The network is open."
         } else if cfg!(target_os = "linux") {
@@ -239,11 +263,15 @@ impl Sandbox {
         } else {
             "No network, except that commands reach servers on this computer, on localhost."
         };
-        let network = if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") {
             format!("{network} Commands share processes of their own, numbered apart from this computer's others.")
         } else {
             network.into()
-        };
+        }
+    }
+
+    fn limits(&self) -> String {
+        let network = self.describe_network();
         let list = |dirs: &[&Path]| dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
         match self.mode {
             Mode::Yolo => "none, commands have all the rights of the person".into(),

@@ -3,6 +3,7 @@
 //! the rest scrolls above it.
 
 use std::io::{self, Write};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ pub struct Window {
     /// Where marking began, and the cell it has come to.
     marked: Option<(Place, Place)>,
     clicked: Option<(Instant, Place)>,
+    /// Whether the button went down here and is not up yet.
+    pressed: bool,
     /// What a click does there. Until the button is up, other lines may be in that place.
     click: Option<Click>,
     clicks: usize,
@@ -99,6 +102,7 @@ impl Window {
             smooth,
             marked: None,
             clicked: None,
+            pressed: false,
             click: None,
             clicks: 0,
             shown: Vec::new(),
@@ -153,6 +157,7 @@ impl Window {
                 self.lines.extend(rows);
                 continue;
             }
+            let number = line.entry;
             let first = line.part(0, margin(&line.text()));
             let mut rest = Line::of(" ".repeat(hang(&line.text())), Ink::Full);
             while let Some(broken) = old.peek().and_then(|(_, next)| next.broken()) {
@@ -165,7 +170,9 @@ impl Window {
                 self.lines.push(line);
             } else {
                 let text = line.part(first.width(), usize::MAX);
-                self.lines.extend(text.wrap(width.saturating_sub(INDENT), &first, &rest));
+                let mut rows = text.wrap(width.saturating_sub(INDENT), &first, &rest);
+                rows.iter_mut().for_each(|row| row.entry = number);
+                self.lines.append(&mut rows);
             }
         }
         let away = self.top.is_some();
@@ -194,15 +201,31 @@ impl Window {
     /// Puts other lines in the place of an entry, wherever it is. What is in sight above it stays where it is. Says by how
     /// many rows there are more now, or fewer.
     pub fn rewrite(&mut self, entry: u32, lines: Vec<Line>) -> isize {
-        let belongs = |line: &Line| line.entry == Some(entry);
-        let Some(last) = self.lines[..self.printed].iter().rposition(belongs) else { return 0 };
-        let first = self.lines[..last].iter().rposition(|line| !belongs(line)).map_or(0, |i| i + 1);
-        let (top, before, now) = (self.top().min(first), last + 1 - first, lines.len());
-        self.lines.splice(first..=last, lines);
+        let Some(place) = self.rows_of(entry) else { return 0 };
+        let (top, before, now) = (self.top().min(place.start), place.len(), lines.len());
+        self.lines.splice(place, lines);
         self.printed = self.printed - before + now;
         self.follow();
         self.look_at(top);
         now as isize - before as isize
+    }
+
+    /// Where the lines of an entry are.
+    fn rows_of(&self, entry: u32) -> Option<Range<usize>> {
+        let belongs = |line: &Line| line.entry == Some(entry);
+        let last = self.lines[..self.printed].iter().rposition(belongs)?;
+        let first = self.lines[..last].iter().rposition(|line| !belongs(line)).map_or(0, |i| i + 1);
+        Some(first..last + 1)
+    }
+
+    /// Takes an entry out, wherever it is. What is in sight stays there. Says how many rows it had.
+    pub fn remove(&mut self, entry: u32) -> usize {
+        let Some(place) = self.rows_of(entry) else { return 0 };
+        let above = |top: usize| top - place.len().min(top.saturating_sub(place.start));
+        (self.top, self.goal, self.marked) = (self.top.map(above), None, None);
+        self.printed -= place.len();
+        self.lines.drain(place.clone());
+        place.len()
     }
 
     /// Forgets the last lines that were printed, which are about to be printed again.
@@ -326,7 +349,7 @@ impl Window {
         let place = self.place(row, column);
         let again = self.clicked.is_some_and(|(at, before)| at.elapsed() < DOUBLE_CLICK && before == place);
         self.clicks = if again { self.clicks % 3 + 1 } else { 1 };
-        self.clicked = Some((Instant::now(), place));
+        (self.clicked, self.pressed) = (Some((Instant::now(), place)), true);
         self.click = self.lines.get(place.0).and_then(|line| line.click);
         self.marked = match (self.clicks, self.lines.get(place.0)) {
             (2, Some(line)) => line.word_at(column).map(|(from, to)| ((place.0, from), (place.0, to - 1))),
@@ -338,7 +361,7 @@ impl Window {
     /// The mouse moves with the button down. At the edges the text comes to meet it. What scrolls and what stays at the
     /// bottom are marked apart: there may be much between them that is out of sight.
     pub fn drag(&mut self, row: usize, column: usize) {
-        let Some((_, from)) = self.clicked else { return };
+        let Some((_, from)) = self.clicked.filter(|_| self.pressed) else { return };
         let (above, last) = (self.above(), self.height.saturating_sub(1));
         let row = if from.0 < self.end() {
             let top = self.top();
@@ -356,7 +379,11 @@ impl Window {
         self.marked = (from != to || self.marked.is_some()).then_some((from, to));
     }
 
+    /// The button is up again. Where it went down somewhere else, that is no click here.
     pub fn release(&mut self) -> Released {
+        if !std::mem::take(&mut self.pressed) {
+            return Released::Nothing;
+        }
         match (self.marked, self.clicked) {
             (Some(_), _) => Released::Marked(self.text()).not_empty(),
             (None, Some((_, (_, column)))) => Released::Click(self.click, column),

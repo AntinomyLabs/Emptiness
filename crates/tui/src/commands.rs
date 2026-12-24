@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::terminal;
-use emptiness_core::agent::{WORTH_A_WORD, from_harness};
+use emptiness_core::agent::{Loss, WORTH_A_WORD, from_harness};
 use emptiness_core::picture;
 use emptiness_core::provider::{Provider, old};
 use emptiness_core::sandbox::projects;
 use emptiness_core::session::{Past, home};
-use emptiness_core::{EFFORTS, End, Job, Mode, Model, Search, Session, models};
+use emptiness_core::{EFFORTS, End, Job, Mode, Model, Session, models};
 use futures_util::future::join_all;
 
 use crate::app::{App, KEYS, OnPick, Unfolded};
-use crate::format::{ago, dollars, names, program_name, short, tilde};
+use crate::format::{ago, and_files, dollars, names, program_name, short, tilde};
 use crate::host::{Host, no_session};
 use crate::line::{Ink, Line};
 use crate::menu::Item;
@@ -56,6 +56,8 @@ pub const ALIASES: [(&str, &str); 3] = [("/exit", "/quit"), ("/clear", "/new"), 
 
 /// Runs a command. Without anything after their name, many of them show a list to choose from.
 pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Result<()> {
+    ui.app.clear();
+    ui.app.draw()?;
     match name {
         "/new" => {
             host.new_session()?;
@@ -83,13 +85,20 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
             change_sandbox(ui, host, if on { ui.before_yolo.name() } else { "yolo" });
         }
         "/login" => match find_provider(host, rest) {
-            Some(provider) => sign_in(ui, host, &*provider).await?,
+            Some(provider) => {
+                if sign_in(ui, host, &*provider).await? {
+                    use_first_of(ui, host, &*provider);
+                }
+            }
             None => list_providers(ui, host, "/login"),
         },
         "/logout" => match find_provider(host, rest) {
             Some(provider) => {
-                let (Ok(said) | Err(said)) = host.accounts.sign_out(&*provider).await;
-                ui.app.notice("sign-in", &said);
+                match host.accounts.sign_out(&*provider).await {
+                    Ok(said) => ui.app.note("sign-in", &format!("{}: {said}", provider.name())),
+                    Err(why) => ui.app.notice("sign-in", &why),
+                }
+                see_sign_ins(ui, host);
             }
             None => list_providers(ui, host, "/logout"),
         },
@@ -102,9 +111,8 @@ pub async fn run(ui: &mut Ui, host: &mut Host, name: &str, rest: &str) -> io::Re
 pub fn show_opening(ui: &mut Ui, host: &Host) {
     let mut notes = vec![describe_sandbox(host)];
     notes.extend(describe_projects(host));
-    let provider = host.accounts.provider(&host.agent.model);
-    if host.accounts.source(&*provider).is_none() {
-        notes.push(format!("Not signed in to {}. Type /login.", provider.name()));
+    if !see_sign_ins(ui, host).contains(&host.agent.model.provider) {
+        notes.push(format!("Not signed in to {}. Type /login.", host.accounts.provider(&host.agent.model).name()));
     }
     notes.extend(describe_retirement(&host.agent.model));
     ui.app.show_opening(&tilde(&host.cwd), &notes);
@@ -120,7 +128,7 @@ pub fn look_for_models(ui: &mut Ui, host: &Host) {
         let (accounts, model) = (host.accounts.clone(), host.agent.model);
         ui.beside(async move {
             ask_for_models(&accounts).await;
-            let now = Model::find(model.id).filter(|now| now.retires != model.retires);
+            let now = Model::find(&model.name()).filter(|now| now.retires != model.retires);
             move |app: &mut App<Stdout>| {
                 if let Some(text) = now.as_ref().and_then(describe_retirement) {
                     app.notice("model", &text);
@@ -130,8 +138,24 @@ pub fn look_for_models(ui: &mut Ui, host: &Host) {
     }
 }
 
-/// Goes on with a session: the end of what was said in it.
-pub fn show_session(ui: &mut Ui, host: &Host) {
+/// Takes up a session. Unless the person `chose` the model, it keeps the one that answered there: another would have to
+/// read all of it again.
+pub fn take_up(ui: &mut Ui, host: &mut Host) {
+    let chose = std::mem::take(&mut host.names_model);
+    let signed_in = see_sign_ins(ui, host);
+    let before = host.agent.answered_by().filter(|m| !chose && signed_in.contains(&m.provider));
+    host.agent.model = before.unwrap_or(host.usual);
+    ui.app.sync(&host.agent);
+    show_session(ui, host);
+    if host.agent.model.name() != host.usual.name() {
+        let (old, new) = tell_apart(&host.agent.model, &host.usual);
+        let text = format!("This conversation goes on with {old}, as before, and not with {new}. /model changes that.");
+        ui.app.notice("model", &text);
+    }
+}
+
+/// The end of what was said in a session.
+fn show_session(ui: &mut Ui, host: &Host) {
     ui.app.replay(&host.agent.history(), REPLAYED);
     if let Some(text) = describe_projects(host) {
         ui.app.notice("workspace", &text);
@@ -145,14 +169,14 @@ pub fn show_session(ui: &mut Ui, host: &Host) {
 fn look_back(ui: &mut Ui, host: &Host, rest: &str) {
     match rest {
         "on" | "off" => {
-            ui.recaps = rest == "on";
+            let before = std::mem::replace(&mut ui.recaps, rest == "on");
             recap::turn(ui.recaps);
             let text = if ui.recaps {
                 "Comes after four minutes in which nothing happened."
             } else {
                 "Comes only with /recap."
             };
-            ui.app.notice("recap", text);
+            if ui.recaps == before { ui.app.notice("recap", text) } else { ui.app.note("recap", text) }
         }
         "" if host.agent.transcript().is_empty() => ui.app.notice("recap", "Nothing has been said yet."),
         "" => recap::ask(ui, host.agent.on_the_side(), true),
@@ -166,6 +190,7 @@ fn switch_guess(ui: &mut Ui, rest: &str) {
     if !matches!(rest, "" | "on" | "off") {
         return ui.app.notice("guess", "/guess on or off");
     }
+    let before = guess::is_on();
     guess::turn(on);
     if !on {
         ui.app.forget_guess();
@@ -175,7 +200,7 @@ fn switch_guess(ui: &mut Ui, rest: &str) {
     } else {
         "The input stays empty after a turn."
     };
-    ui.app.notice("guess", text);
+    if on == before { ui.app.notice("guess", text) } else { ui.app.note("guess", text) }
 }
 
 fn show_help(ui: &mut Ui) {
@@ -185,12 +210,12 @@ fn show_help(ui: &mut Ui) {
 
 async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()> {
     if name.is_empty() {
-        let used = host.agent.model.id;
-        let items = move || {
-            let item = |m: &Model| Item::new(m.id, price(m), m.id).current(m.id == used);
-            models().iter().map(item).collect()
-        };
+        let used = host.agent.model.name();
+        let there = see_sign_ins(ui, host);
+        let names: Vec<_> = host.accounts.providers().iter().map(|p| (p.id(), p.name())).collect();
+        let items = move || list_models(&names, &there, &used);
         ui.app.show_picker("model", items(), true, OnPick::RunCommand("/model"));
+        ui.app.note_on_picker("dollars per million tokens");
         // There may be others by now.
         let accounts = host.accounts.clone();
         ui.beside(async move {
@@ -207,14 +232,32 @@ async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()
         Some(model) => Some(Ok(model)),
         None => ask_for_model(ui, host, name).await?,
     };
-    match picked {
-        Some(Ok(model)) => use_model(ui, host, model),
-        Some(Err(why)) => ui.app.notice("model", &why),
+    let model = match picked {
+        Some(Ok(model)) => model,
+        Some(Err(why)) => {
+            ui.app.notice("model", &why);
+            return Ok(());
+        }
         None => return Ok(()),
+    };
+    let answer = confirm_model(ui, host, &model).await?;
+    let anew = answer == Some('s');
+    let goes = anew || answer == Some('y');
+    // Without a sign-in nothing could be asked of it, now or at the next start.
+    let provider = host.accounts.provider(&model);
+    let ready = goes && (host.accounts.source(&*provider).is_some() || sign_in(ui, host, &*provider).await?);
+    if anew || !ready {
+        ui.app.restore_queued(); // typed while the model was looked for, and meant for it
     }
-    let provider = host.accounts.provider(&host.agent.model);
-    if host.accounts.source(&*provider).is_none() {
-        sign_in(ui, host, &*provider).await?;
+    if !ready {
+        return Ok(());
+    }
+    if anew {
+        host.new_session()?;
+    }
+    use_model(ui, host, model);
+    if anew {
+        show_opening(ui, host);
     }
     Ok(())
 }
@@ -234,14 +277,111 @@ async fn ask_for_model(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<O
     if !matches!(picked, Some(Ok(_))) {
         ui.app.restore_queued(); // it was meant for the new model, so no other gets it
     }
-    ui.app.end_turn(if picked.is_some() { End::Done } else { End::Interrupted });
+    ui.app.end_turn(End::Done);
     Ok(picked)
 }
 
+/// The models by their providers, those with a sign-in first.
+fn list_models(names: &[(&str, &str)], there: &[&str], used: &str) -> Vec<Item> {
+    let mut models = models();
+    models.sort_by_key(|m| !there.contains(&m.provider));
+    let item = |m: &Model| {
+        let provider = names.iter().find(|name| name.0 == m.provider).map_or(m.provider, |name| name.1);
+        let note = if there.contains(&m.provider) { "" } else { "not signed in" };
+        Item::new(m.id, price(m), m.name()).current(m.name() == used).under(provider, note)
+    };
+    models.iter().map(item).collect()
+}
+
+/// Looks up who there is a sign-in for. With several of them the status line says which one it is.
+fn see_sign_ins(ui: &mut Ui, host: &Host) -> Vec<&'static str> {
+    let there: Vec<_> = host.accounts.signed_in().iter().map(|p| p.id()).collect();
+    ui.app.names_provider = there.len() > 1;
+    there
+}
+
+/// In the middle of a conversation another model has to read all of it again. The person decides whether that is worth
+/// it: `y` is to switch, `s` to do so in a new session.
+async fn confirm_model(ui: &mut Ui, host: &mut Host, model: &Model) -> io::Result<Option<char>> {
+    // It is in use already, or nobody could go back to the one before.
+    let there = see_sign_ins(ui, host);
+    let is_choice = |loss: &Loss| host.agent.model.name() != model.name() && there.contains(&loss.from.provider);
+    let Some(loss) = host.agent.loss_with(model).filter(is_choice) else { return Ok(Some('y')) };
+    let (old, new) = tell_apart(&loss.from, model);
+    let choices = [
+        ('n', &*format!("go on with {old}")),
+        ('s', &format!("start a new session with {new}")),
+        ('y', "switch in this conversation anyway"),
+    ];
+    let text = what_a_switch_costs(&new, &loss);
+    let answer = ask(ui, host, "you are about to switch the model", &text, &choices).await?;
+    // Another one may be chosen already that was not used yet.
+    if answer == Some('n') && host.agent.model.name() != loss.from.name() {
+        use_model(ui, host, loss.from);
+    }
+    Ok(answer)
+}
+
+/// Without the maker, which gateways put before it.
+fn short_name(model: &Model) -> &'static str {
+    model.id.rsplit('/').next().unwrap_or(model.id)
+}
+
+/// Two models by their short names, and with their providers where those are the same.
+fn tell_apart(one: &Model, other: &Model) -> (String, String) {
+    let same = short_name(one) == short_name(other);
+    let name = |m: &Model| if same { format!("{} via {}", short_name(m), m.provider) } else { short_name(m).into() };
+    (name(one), name(other))
+}
+
+fn what_a_switch_costs(new: &str, loss: &Loss) -> String {
+    let price = |cost: f64| if cost < 0.0005 { "less than $0.001".into() } else { format!("about {}", dollars(cost)) };
+    let costs = loss
+        .costs
+        .map(|(stay, switch)| format!(", and the next request costs {} instead of {}", price(switch), price(stay)));
+    format!(
+        "Not recommended in the middle of a conversation. The cache is lost: {new} has to read all {} tokens again{}. \
+         Better start a new session with it.",
+        short(loss.tokens),
+        costs.unwrap_or_default()
+    )
+}
+
+/// Asks the person something between two turns. `None` when they would rather not say.
+async fn ask(
+    ui: &mut Ui,
+    host: &mut Host,
+    title: &str,
+    text: &str,
+    choices: &[(char, &str)],
+) -> io::Result<Option<char>> {
+    host.agent.cancel.reset();
+    let (person, cancel) = (host.person.clone(), host.agent.cancel.clone());
+    let question = async {
+        tokio::select! {
+            answer = person.choose(title, text, None, choices) => answer,
+            _ = cancel.cancelled() => None,
+        }
+    };
+    ui.drive(&mut host.feed, &cancel, question).await
+}
+
 fn use_model(ui: &mut Ui, host: &mut Host, model: Model) {
-    host.agent.model = model;
-    settings::set("model", model.id);
+    let before = std::mem::replace(&mut host.agent.model, model);
+    host.usual = model;
+    settings::set("model", &name_to_keep(&model));
     ui.app.sync(&host.agent);
+    if before.name() != model.name() {
+        let provider = host.accounts.provider(&model);
+        let via = if ui.app.names_provider { format!(" via {}", provider.name()) } else { String::new() };
+        ui.app.note("model", &format!("Now {}{via}.", short_name(&model)));
+    }
+}
+
+/// Without the provider where that is clear: version 0.1.0 does not know the longer names, and would take another model.
+fn name_to_keep(model: &Model) -> String {
+    let is_clear = Model::find(model.id).is_some_and(|found| found.name() == model.name());
+    if is_clear { model.id.into() } else { model.name() }
 }
 
 fn price(m: &Model) -> String {
@@ -251,7 +391,7 @@ fn price(m: &Model) -> String {
     }
     let peak = if m.peak_hours.is_empty() { "" } else { "; twice that at peak hours" };
     let long = m.long_from.map_or_else(String::new, |most| format!("; more with over {} of context", short(most)));
-    format!("{} in, {} out per million tokens{peak}{long}{end}", dollars(m.input), dollars(m.output))
+    format!("{} in, {} out{peak}{long}{end}", dollars(m.input), dollars(m.output))
 }
 
 fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
@@ -270,10 +410,13 @@ fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
             let changed = model.effort(&host.agent.effort) != effort;
             let price = price_of_new_effort(model, host.agent.meter().context).filter(|_| changed);
             settings::set("effort", &effort);
+            if changed {
+                ui.app.note("effort", &format!("Now {effort}."));
+            }
             host.agent.effort = effort;
             ui.app.sync(&host.agent);
             if let Some(price) = price {
-                ui.app.notice("effort", &price);
+                ui.app.explain(&price);
             }
         }
         Err(why) => ui.app.notice("effort", &why),
@@ -293,23 +436,28 @@ fn price_of_new_effort(model: &Model, context: u64) -> Option<String> {
     })
 }
 
-async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<()> {
+/// Asks for a sign-in. Says whether there is one now.
+async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<bool> {
     let cancel = host.agent.cancel.clone();
     ui.app.begin_wait("SIGNING IN");
     let outcome = ui.drive(&mut host.feed, &cancel, host.accounts.sign_in(provider, &host.person)).await?;
     ui.app.end_turn(End::Done);
-    if let Some(Ok(said) | Err(said)) = &outcome {
-        ui.app.notice("sign-in", said);
+    let there = see_sign_ins(ui, host);
+    match &outcome {
+        Some(Ok(said)) => ui.app.note("sign-in", said),
+        Some(Err(said)) => ui.app.notice("sign-in", said),
+        None => {}
     }
-    // Whoever signs in for the first time wants to use it.
-    let signed_in = |p: &dyn Provider| host.accounts.source(p).is_some();
-    if signed_in(provider)
-        && !signed_in(&*host.accounts.provider(&host.agent.model))
+    Ok(there.contains(&provider.id()))
+}
+
+/// Whoever signs in for the first time wants to use it.
+fn use_first_of(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) {
+    if !see_sign_ins(ui, host).contains(&host.agent.model.provider)
         && let Some(first) = models().into_iter().find(|m| m.provider == provider.id())
     {
         use_model(ui, host, first);
     }
-    Ok(())
 }
 
 fn find_provider(host: &Host, name: &str) -> Option<Arc<dyn Provider>> {
@@ -346,7 +494,7 @@ fn resume_session(ui: &mut Ui, host: &mut Host, id: &str) -> io::Result<()> {
             return Ok(());
         }
         ui.app.sync(&host.agent);
-        show_session(ui, host);
+        take_up(ui, host);
         return Ok(());
     }
     if past.is_empty() {
@@ -399,42 +547,48 @@ fn take_back(ui: &mut Ui, host: &mut Host, again: bool) {
         let why = turn.unkept.unwrap_or_default();
         return ui.app.notice(label, &format!("“{said}” stays: nothing was kept from before it. {why}"));
     }
-    let mut text = format!("“{said}” is {}.", if again { "back" } else { "taken back" });
+    let done = if again { "back" } else { "taken back" };
+    let whole = turn.context.is_some() && turn.unkept.is_none() && restored.kept.is_empty();
+    let part = if whole { "" } else { ", but not all of it" };
+    ui.app.note(label, &format!("“{said}” is {done}{}{part}.", and_files(&restored.files)));
+    let mut more = Vec::new();
     if turn.context.is_none() {
-        text += " What was said stays in the context, because the one before was not kept.";
+        more.push("What was said stays in the context, because the one before was not kept.".into());
     }
     if !restored.files.is_empty() {
-        text += &format!(
-            " These files are as they were {} it:\n{}",
-            if again { "after" } else { "before" },
-            names(&restored.files)
-        );
+        let when = if again { "after" } else { "before" };
+        more.push(format!("These files are as they were {when} it:\n{}", names(&restored.files)));
     }
     if !restored.kept.is_empty() {
-        text += &format!(
-            "\nThese stay as they are: they were changed since, are older than that turn, or are too large.\n{}",
+        more.push(format!(
+            "These stay as they are: they were changed since, are older than that turn, or are too large.\n{}",
             names(&restored.kept)
-        );
+        ));
     }
     if let Some(why) = &turn.unkept {
-        text += &format!("\nOther files it may have changed stay as they are. {why}");
+        more.push(format!("Other files it may have changed stay as they are. {why}"));
     }
     if !again {
-        text += "\n/redo brings it back.";
+        more.push("/redo brings it back.".into());
         if from_harness(&turn.message).is_none() {
             ui.app.set_draft(&turn.message);
         }
     }
-    ui.app.notice(label, &text);
+    if !more.is_empty() {
+        ui.app.explain(&more.join("\n"));
+    }
 }
 
 /// Shows what commands have left running, or ends one of them.
 async fn end_job(ui: &mut Ui, host: &mut Host, id: &str) {
+    if !id.is_empty() && describe_jobs(host).iter().all(|job| job.0 != id) {
+        return ui.app.notice("jobs", "That is not running any more.");
+    }
     if let Ok(id) = id.parse() {
         let said = host.agent.stop_jobs(&[id]).await.join("\n");
         host.agent.note(&format!("the person ended a job: {said}"));
         ui.app.sync(&host.agent);
-        return ui.app.notice("jobs", &said);
+        return ui.app.note("jobs", &said);
     }
     let running = describe_jobs(host);
     let items: Vec<Item> = running.into_iter().map(|(id, name, command)| Item::new(name, command, id)).collect();
@@ -463,16 +617,7 @@ pub async fn leave_jobs(ui: &mut Ui, host: &mut Host) -> io::Result<bool> {
         _ => [('e', "end them"), ('l', "leave them running")],
     };
     ui.leaving = false;
-    host.agent.cancel.reset();
-    let (person, cancel) = (host.person.clone(), host.agent.cancel.clone());
-    let running = running.join("\n");
-    let question = async {
-        tokio::select! {
-            answer = person.choose("still running", &running, None, &choices) => answer,
-            _ = cancel.cancelled() => None,
-        }
-    };
-    let answer = ui.drive(&mut host.feed, &cancel, question).await?;
+    let answer = ask(ui, host, "still running", &running.join("\n"), &choices).await?;
     if answer == Some('e') {
         let ids: Vec<i32> = host.agent.jobs().iter().flat_map(Job::heads).map(|p| p.id).collect();
         host.agent.stop_jobs(&ids).await;
@@ -499,7 +644,7 @@ fn switch_mouse(ui: &mut Ui, host: &Host) -> io::Result<()> {
     settings::set("mouse", if on { "on" } else { "off" });
     if !on {
         ui.app.give_mouse_back()?;
-        ui.app.notice("mouse", "The terminal has the mouse again: it scrolls and marks as it does elsewhere.");
+        ui.app.note("mouse", "The terminal has it again, and scrolls and marks as it does elsewhere.");
         return Ok(());
     }
     ui.app.screen.clear()?;
@@ -509,8 +654,8 @@ fn switch_mouse(ui: &mut Ui, host: &Host) -> io::Result<()> {
     } else {
         show_session(ui, host);
     }
-    ui.app.notice(
-        "mouse",
+    ui.app.note("mouse", "Emptiness has it now.");
+    ui.app.explain(
         "What you mark is copied when you let go. Two clicks mark a word, three a line, and the wheel scrolls.\n\
          One click opens or closes a thought, an output or a long message, chooses from a list, or puts the cursor in \
          the input.\n\
@@ -524,9 +669,10 @@ fn change_workspace(ui: &mut Ui, host: &mut Host, rest: &str) {
     let (what, dir) = rest.split_once(' ').unwrap_or((rest, ""));
     let dir = dir.trim();
     let path = files::expand(dir, &host.cwd);
+    let later = if host.agent.sandbox.mode == Mode::ReadOnly { ", after /sandbox workspace" } else { "" };
     let said = match what {
         "add" if dir.is_empty() => return ui.app.set_draft("/workspace add ~/"),
-        "add" => host.agent.sandbox.add(&path).map(|d| format!("Commands can now write in {}.", tilde(&d))),
+        "add" => host.agent.sandbox.add(&path).map(|d| format!("Commands can write in {}{later}.", tilde(&d))),
         "remove" if !dir.is_empty() => {
             host.agent.sandbox.remove(&path).map(|d| format!("Commands can no longer write in {}.", tilde(&d)))
         }
@@ -549,7 +695,10 @@ fn change_workspace(ui: &mut Ui, host: &mut Host, rest: &str) {
         }
         _ => Err("/workspace add DIR\n/workspace remove DIR".into()),
     };
-    ui.app.notice("workspace", &said.unwrap_or_else(|why| why));
+    match said {
+        Ok(said) => ui.app.note("workspace", &said),
+        Err(why) => ui.app.notice("workspace", &why),
+    }
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -558,8 +707,9 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// Lets the person choose what holds the commands, or changes it.
 fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
+    let before = describe_sandbox(host);
     let words: Vec<&str> = rest.split_whitespace().collect();
-    match words.as_slice() {
+    let changed: String = match words.as_slice() {
         [] => {
             let (mode, network) = (host.agent.sandbox.mode, host.agent.sandbox.network);
             let item = |(name, m): (&str, Mode)| {
@@ -578,7 +728,7 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
                 } else {
                     Item::new("network on", "let commands go online without asking", "network on").ink(Ink::Caution)
                 });
-                items.push(if host.agent.sandbox.search == Search::On {
+                items.push(if host.agent.may_search() {
                     Item::new("search off", "ask before the model searches the web", "search off")
                 } else {
                     Item::new("search on", "let the model search the web without asking", "search on")
@@ -591,17 +741,32 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
             }
             return ui.app.show_picker("sandbox", items, false, OnPick::RunCommand("/sandbox"));
         }
-        ["network", "on"] => host.agent.sandbox.network = true,
-        ["network", "off"] => host.agent.sandbox.network = false,
-        ["search", "on"] => host.agent.sandbox.search = Search::On,
-        ["search", "off"] => host.agent.sandbox.search = Search::Ask,
-        ["programs", "in"] => host.agent.sandbox.outside.clear(),
+        ["network", on @ ("on" | "off")] => {
+            host.agent.sandbox.network = *on == "on";
+            if *on == "on" { "Commands can use the network." } else { "Asks before commands use the network." }.into()
+        }
+        ["search", on @ ("on" | "off")] => {
+            host.agent.let_search(*on == "on");
+            host.search = host.agent.sandbox.search;
+            settings::set("search", if *on == "on" { "on" } else { "ask" });
+            match *on {
+                "on" => "The model can search the web, through parallel.ai.",
+                _ if host.agent.sandbox.asks_to_search() => "Asks from now on before the model searches the web.",
+                _ => "Asks before the model searches the web, but only once the network is closed.",
+            }
+            .into()
+        }
+        ["programs", "in"] => {
+            host.agent.sandbox.outside.clear();
+            "Every program runs in the sandbox again.".into()
+        }
         [name] if Mode::find(name).is_some() => match pick_mode(Some(name)) {
             Ok(mode) => {
                 let before = std::mem::replace(&mut host.agent.sandbox.mode, mode);
                 if before != Mode::Yolo {
                     ui.before_yolo = before;
                 }
+                describe_limits(host)
             }
             Err(why) => return ui.app.notice("sandbox", &why),
         },
@@ -611,16 +776,19 @@ fn change_sandbox(ui: &mut Ui, host: &mut Host, rest: &str) {
                 "/sandbox read-only, workspace or yolo\n/sandbox network on or off\n/sandbox search on or off",
             );
         }
-    }
+    };
     ui.app.sync(&host.agent);
-    ui.app.notice("sandbox", &describe_sandbox(host));
+    match describe_sandbox(host) {
+        now if now == before => ui.app.notice("sandbox", &now),
+        _ => ui.app.note("sandbox", &changed),
+    }
 }
 
 /// What commands may do, in a sentence or two for the person.
 fn describe_sandbox(host: &Host) -> String {
     let mut limits = describe_limits(host);
-    if host.agent.sandbox.search == Search::On && host.agent.sandbox.mode != Mode::Yolo {
-        limits += " The model can search the web.";
+    if host.agent.may_search() && host.agent.sandbox.mode != Mode::Yolo {
+        limits += " Searches the web through parallel.ai.";
     }
     let outside: Vec<String> = host.agent.sandbox.outside.iter().map(|p| program_name(p)).collect();
     if host.agent.sandbox.mode == Mode::Yolo || outside.is_empty() {
@@ -710,7 +878,7 @@ fn show_context(ui: &mut Ui, host: &Host) {
         lines.push(Line::of("  CACHE KEPT  ", Ink::Full).with(text, Ink::Dim));
     }
     let width = terminal::size().map_or(80, |s| s.0 as usize);
-    ui.app.print(lines.into_iter().map(|l| l.cut(width)));
+    ui.app.show(lines.into_iter().map(|l| l.cut(width)));
 }
 
 /// The whole session in the person's pager, with nothing folded.
@@ -740,4 +908,39 @@ fn edit_context(ui: &mut Ui, host: &Host) -> io::Result<()> {
         ui.app.notice("context", &e.to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_stand_under_their_providers_and_those_with_a_sign_in_come_first() {
+        let names = [("claude", "Claude"), ("vercel", "Vercel AI Gateway")];
+        let used = "vercel:deepseek/deepseek-v4.1-flash-1214";
+        let items = list_models(&names, &["vercel"], used);
+        assert_eq!(items[0].group, ("Vercel AI Gateway".into(), String::new()));
+        assert_eq!(items.iter().filter(|i| i.current).map(|i| &*i.value).collect::<Vec<_>>(), [used]);
+        let claude = items.iter().find(|i| i.value == "claude:claude-opus-5-6").unwrap();
+        assert_eq!(claude.group, ("Claude".into(), "not signed in".into()));
+        // Every provider has one heading, however the models are sorted.
+        let mut groups: Vec<_> = items.iter().map(|i| &i.group).collect();
+        groups.dedup();
+        assert_eq!(groups.len(), groups.iter().collect::<std::collections::HashSet<_>>().len());
+    }
+
+    #[test]
+    fn a_switch_in_the_middle_is_told_with_its_price() {
+        let mut loss = Loss { from: models()[0], tokens: 133_200, costs: Some((0.0004, 0.0133)) };
+        let text = what_a_switch_costs("gpt-6-luna", &loss);
+        assert!(
+            text.contains("read all 133.2K tokens again") && text.contains("about $0.013 instead of less than $0.001."),
+            "{text}"
+        );
+        let names = |one: &str, other: &str| tell_apart(&Model::find(one).unwrap(), &Model::find(other).unwrap());
+        assert_eq!(names("opus", "vercel:1214"), ("claude-opus-5-6".into(), "deepseek-v4.1-flash-1214".into()));
+        assert_eq!(names("opus", "opus").0, "claude-opus-5-6 via claude");
+        loss.costs = None;
+        assert!(what_a_switch_costs("mine", &loss).contains("tokens again. Better"));
+    }
 }

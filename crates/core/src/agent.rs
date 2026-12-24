@@ -6,6 +6,7 @@ mod cache;
 mod commands;
 mod jobs;
 mod long;
+mod reader;
 mod room;
 mod summary;
 mod turns;
@@ -15,6 +16,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,8 +38,9 @@ use crate::undo::Undo;
 use cache::CacheEntry;
 use long::Long;
 
-pub use aside::{Answer, Aside};
-pub use cache::{REFRESH_AFTER, WORTH_A_WORD};
+use aside::Doing;
+pub use aside::{Answer, Aside, Look, Progress};
+pub use cache::{Loss, REFRESH_AFTER, WORTH_A_WORD};
 
 /// What every model is told at the beginning.
 const ALONE: &str = include_str!("prompt.md").trim_ascii_end();
@@ -255,6 +258,10 @@ pub struct Agent {
     in_turn: bool,
     /// What questions on the side have cost and is not in `meta` yet.
     spent_aside: Arc<Mutex<f64>>,
+    /// For questions on the side.
+    doing: Arc<Mutex<Doing>>,
+    /// The person has allowed searches, in the work or on the side. Both know it from the other.
+    searching: Arc<AtomicBool>,
     /// The context was edited since the last request.
     edited: bool,
     events: UnboundedSender<Event>,
@@ -333,6 +340,8 @@ impl Agent {
             call: String::new(),
             in_turn: false,
             spent_aside: Arc::default(),
+            doing: Arc::default(),
+            searching: Arc::default(),
             _lock: lock,
             events,
         })
@@ -401,7 +410,16 @@ impl Agent {
     }
 
     fn emit(&self, event: Event) {
+        match &event {
+            Event::Started { command, .. } if self.in_turn => self.is_doing(Doing::Running(command.clone())),
+            Event::Finished(_) if self.in_turn => self.is_doing(Doing::Next),
+            _ => {}
+        }
         let _ = self.events.send(event);
+    }
+
+    fn is_doing(&self, now: Doing) {
+        *self.doing.lock().unwrap() = now;
     }
 
     /// A journal that cannot be written is no reason to stop.
@@ -472,7 +490,7 @@ impl Agent {
     }
 
     async fn rounds(&mut self, started: Instant, before: f64) -> io::Result<End> {
-        let mut idle = 0;
+        let (mut idle, chosen) = (0, self.model.name());
         loop {
             let limit = self.longest_reply();
             let reply = match self.request_reply().await? {
@@ -480,6 +498,7 @@ impl Agent {
                 Err(end) => return Ok(end),
             };
             self.count_usage(&reply);
+            self.meta.told.model.clone_from(&chosen);
             if let Stop::Refusal(category) = &reply.stop {
                 let why = format!("declined by a safety classifier ({category})");
                 let Some(other) = self.model.stand_in(category) else {

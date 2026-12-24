@@ -42,9 +42,12 @@ pub struct Screen<W: Write> {
     pub pane: Option<Pane>,
     /// How the terminal shows images, if it does.
     pub graphics: Option<Graphics>,
-    /// The number of the last image, of those that may have to be printed again, and of those that will be.
+    /// How many rows were printed.
+    rows: usize,
+    /// The number of the last image, of those that may have to be printed again with the row where they end, and of those
+    /// that will be.
     number: u32,
-    recent: Vec<u32>,
+    recent: Vec<(u32, usize)>,
     gone: Vec<u32>,
     buf: Vec<u8>,
 }
@@ -62,6 +65,7 @@ impl<W: Write> Screen<W> {
             window: None,
             pane: None,
             graphics: None,
+            rows: 0,
             number: first_number(),
             recent: Vec::new(),
             gone: Vec::new(),
@@ -197,12 +201,17 @@ impl<W: Write> Screen<W> {
         match &mut self.window {
             Some(window) => window.take_back(rows),
             None => {
-                self.replace = rows;
-                if rows > 0 {
-                    self.gone.append(&mut self.recent);
-                }
+                self.replace += rows;
+                self.rows = self.rows.saturating_sub(rows);
+                let stay = self.recent.partition_point(|image| image.1 <= self.rows);
+                self.gone.extend(self.recent.drain(stay..).map(|image| image.0));
             }
         }
+    }
+
+    /// How many rows below what was printed are in use.
+    pub fn live_rows(&self) -> usize {
+        self.live.len()
     }
 
     /// The terminal has a new width. It has wrapped the live lines again by itself, so where they begin has to be
@@ -284,6 +293,7 @@ impl<W: Write> Screen<W> {
     /// itself goes over them.
     fn paint_for_good(&mut self, line: &Line) {
         self.paint(line);
+        self.rows += 1;
         if let (Some(graphics), Some(Picture::Row(image, i))) = (self.graphics, line.picture())
             && i + 1 == image.rows
             && self.has_room(image)
@@ -292,7 +302,7 @@ impl<W: Write> Screen<W> {
             let _ = write!(self.buf, "\r\x1b[{MARGIN}C");
             self.number += 1;
             graphics.show(&mut self.buf, image, self.number);
-            self.recent.push(self.number);
+            self.recent.push((self.number, self.rows));
             self.buf.extend("\n".repeat(*i).bytes());
         }
         self.buf.extend(b"\r\n");

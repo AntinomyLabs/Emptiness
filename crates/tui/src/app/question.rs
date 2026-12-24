@@ -33,6 +33,58 @@ pub(super) struct OpenQuestion {
 }
 
 impl OpenQuestion {
+    pub(super) fn new(question: Question, rows: usize) -> Self {
+        let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
+        let menu = Menu::new(items.collect());
+        let last_key = Instant::now();
+        Self { question, rows, menu, last_key, navigated: false, typed: String::new(), in_sight: false }
+    }
+
+    /// What it is about, whole.
+    pub(super) fn body(&self, width: usize) -> Vec<Line> {
+        body(&self.question, width)
+    }
+
+    /// The choices, and the row of the one that enter makes.
+    pub(super) fn choices(&self, width: usize) -> (Vec<Line>, usize) {
+        (self.menu.lines(width), self.menu.row())
+    }
+
+    /// The choice that a key makes, if it does and there was room for the question.
+    pub(super) fn choose(&mut self, key: KeyEvent) -> Option<usize> {
+        let quiet = std::mem::replace(&mut self.last_key, Instant::now()).elapsed() >= TYPING_GUARD;
+        self.chosen(key, quiet).filter(|_| self.in_sight)
+    }
+
+    fn chosen(&mut self, key: KeyEvent, quiet: bool) -> Option<usize> {
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {
+                self.menu.go(if key.code == KeyCode::Up { -1 } else { 1 });
+                self.navigated |= quiet;
+                None
+            }
+            KeyCode::Enter if quiet || self.navigated => Some(self.menu.row()),
+            KeyCode::Char(c) if quiet && !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let typed = c.to_ascii_lowercase();
+                self.question.choices.iter().position(|choice| choice.0 == typed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Answers with one of the choices. Returns what was asked, and what is to be said about the answer: that it holds
+    /// for longer than one command, or which command was refused, as nothing else tells of that.
+    pub(super) fn answer(self, chosen: usize) -> Option<(String, String)> {
+        let Question { title, choices, answer, command, .. } = self.question;
+        let (key, label) = choices.into_iter().nth(chosen)?;
+        let _ = answer.send(key.to_string());
+        let said = match command {
+            Some(command) if key == 'n' => format!("You said {label}: {}", start(&visible(&command))),
+            _ => format!("You said: {}", Some(label).filter(|label| label.contains("this session"))?),
+        };
+        Some((title, said))
+    }
+
     /// The answer is a line that must not be shown, not one of several choices.
     pub(super) fn is_secret(&self) -> bool {
         self.question.choices.is_empty()
@@ -48,8 +100,13 @@ impl OpenQuestion {
         self.menu.jump(choice)
     }
 
-    pub(super) fn paste(&mut self, text: &str) {
+    /// Something happened that was not meant for it.
+    pub(super) fn disturb(&mut self) {
         self.last_key = Instant::now();
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        self.disturb();
         if self.is_secret() {
             self.typed.extend(text.trim().chars().filter(|c| !c.is_control()));
         }
@@ -66,16 +123,17 @@ impl OpenQuestion {
         (line.cut(width), INDENT + typed)
     }
 
-    /// The choices and how to make one, in `room` rows at most. `esc` says what that key does. After a command so long
-    /// that the title has left the screen, the title comes again: nobody should agree without seeing to what.
-    pub(super) fn lines(&self, width: usize, room: usize, esc: &str) -> Vec<Line> {
+    /// The choices and how to make one, in `room` rows at most. `esc` says what that key does, if the keys go here. After
+    /// a command so long that the title has left the screen, the title comes again: nobody should agree without seeing to
+    /// what.
+    pub(super) fn lines(&self, width: usize, room: usize, esc: Option<&str>) -> Vec<Line> {
         let mut lines = vec![Line::new()];
         if self.is_secret() {
-            lines.push(indent().with(esc, Ink::Dim));
+            lines.push(esc.map_or_else(to_answer, |esc| indent().with(esc, Ink::Dim)));
             return lines;
         }
         let mut choices = self.menu.lines(width);
-        choices.push(help("enter choose", esc).cut(width));
+        choices.push(esc.map_or_else(to_answer, |esc| help("enter choose", esc)).cut(width));
         if self.question.command.is_some() && self.rows + choices.len() > room {
             let mut again = heading(&self.question, width);
             again.truncate(SHOWN_AGAIN);
@@ -94,31 +152,16 @@ impl OpenQuestion {
 }
 
 impl<W: Write> App<W> {
-    /// Puts a question. What it is about is printed whole, above the keys that answer it. A list would hide it.
+    /// Puts a question. What it is about is printed whole, above the keys that answer it, and goes with the answer: a
+    /// command says itself what it was allowed.
     pub fn ask(&mut self, question: Question) {
         (self.picker, self.show_keys) = (None, false);
-        let mut lines = heading(&question, self.width);
-        if let Some(command) = &question.command {
-            let (first, rest) = (Line::of("  $ ", Ink::Dim), Line::of("    ", Ink::Dim));
-            for (i, line) in visible(command).lines().enumerate() {
-                lines.extend(Line::of(line, Ink::Full).wrap(self.width, if i == 0 { &first } else { &rest }, &rest));
-            }
-        }
+        let lines = body(&question, self.width);
         let rows = lines.len();
-        self.print(lines);
+        self.show(lines);
         self.notify("Emptiness has a question");
         self.show_end();
-        let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
-        let menu = Menu::new(items.collect());
-        self.question = Some(OpenQuestion {
-            question,
-            rows,
-            menu,
-            last_key: Instant::now(),
-            navigated: false,
-            typed: String::new(),
-            in_sight: false,
-        });
+        self.question = Some(OpenQuestion::new(question, rows));
     }
 
     /// A key while a question is open.
@@ -130,38 +173,44 @@ impl<W: Write> App<W> {
             // Going away without an answer. A turn ends with it.
             KeyCode::Esc | KeyCode::Char('c') if ctrl || key.code == KeyCode::Esc => {
                 self.agent.cancel.cancel();
-                return;
+                return self.clear();
             }
             KeyCode::Char('u') if ctrl => asked.typed.clear(),
             KeyCode::Char(c) if secret && !ctrl => asked.typed.push(c),
             KeyCode::Backspace if secret => drop(asked.typed.pop()),
-            KeyCode::Enter if secret => return drop(asked.question.answer.send(asked.typed)),
+            KeyCode::Enter if secret => {
+                let _ = asked.question.answer.send(asked.typed);
+                return self.clear();
+            }
             // Whoever has scrolled away comes back to it first.
             _ if !asked.in_sight || self.screen.window.as_ref().is_some_and(|w| w.is_away()) => self.show_end(),
-            KeyCode::Up | KeyCode::Down => {
-                asked.menu.go(if key.code == KeyCode::Up { -1 } else { 1 });
-                asked.navigated |= quiet;
-            }
-            KeyCode::Enter if quiet || asked.navigated => {
-                let chosen = asked.menu.row();
-                return self.answer(asked, chosen);
-            }
-            KeyCode::Char(c) if !ctrl && quiet => {
-                let typed = c.to_ascii_lowercase();
-                if let Some(chosen) = asked.question.choices.iter().position(|choice| choice.0 == typed) {
-                    return self.answer(asked, chosen);
+            _ => {
+                if let Some(chosen) = asked.chosen(key, quiet) {
+                    let lasts = asked.answer(chosen);
+                    self.clear();
+                    return lasts.iter().for_each(|(title, label)| self.note(title, label));
                 }
             }
-            _ => {}
         }
         self.question = Some(asked);
     }
+}
 
-    fn answer(&mut self, asked: OpenQuestion, chosen: usize) {
-        let Some(chosen) = asked.question.choices.get(chosen) else { return };
-        self.put([indent().with(choice(chosen), Ink::Mute).cut(self.width)]);
-        let _ = asked.question.answer.send(chosen.0.to_string());
+/// Below a question that does not have the keys.
+pub(super) fn to_answer() -> Line {
+    indent().with("tab   to answer this", Ink::Caution)
+}
+
+/// All of a question but its choices.
+fn body(question: &Question, width: usize) -> Vec<Line> {
+    let mut lines = heading(question, width);
+    if let Some(command) = &question.command {
+        let (first, rest) = (Line::of("  $ ", Ink::Dim), Line::of("    ", Ink::Dim));
+        for (i, line) in visible(command).lines().enumerate() {
+            lines.extend(Line::of(line, Ink::Full).wrap(width, if i == 0 { &first } else { &rest }, &rest));
+        }
     }
+    lines
 }
 
 /// What is asked, and why.
@@ -174,6 +223,14 @@ fn heading(question: &Question, width: usize) -> Vec<Line> {
         lines.extend(indented(line, Ink::Mute, width));
     }
     lines
+}
+
+/// Enough of a command to know it again.
+fn start(command: &str) -> String {
+    const MOST: usize = 60;
+    let line = command.trim().lines().next().unwrap_or_default();
+    let short: String = line.chars().take(MOST).collect();
+    if short.len() < command.trim().len() { short + "…" } else { short }
 }
 
 fn choice((key, label): &(char, String)) -> String {

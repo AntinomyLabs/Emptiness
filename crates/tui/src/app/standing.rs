@@ -12,6 +12,10 @@ use crate::line::{Ink, Line, Style};
 
 pub struct Standing {
     pub model: String,
+    /// Who serves it.
+    pub provider: &'static str,
+    /// Whether it can look at pictures.
+    pub sees: bool,
     pub effort: String,
     /// Whether all it thinks can be seen, and not only what sums it up.
     pub thinks_aloud: bool,
@@ -36,6 +40,8 @@ impl Standing {
     pub fn of(agent: &Agent) -> Self {
         Self {
             model: agent.model.id.to_string(),
+            provider: agent.model.provider,
+            sees: agent.model.sees,
             effort: agent.model.effort(&agent.effort).to_string(),
             thinks_aloud: agent.model.thinking == Thinking::Plain,
             meter: agent.meter(),
