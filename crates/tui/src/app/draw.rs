@@ -22,6 +22,8 @@ use crate::thumbnail::{MARGIN, Place, Thumbnail};
 
 /// What is in the line above the input when the end is out of sight.
 const LATEST: &str = " ↓ LATEST ";
+/// A wait that is shorter is not worth a word.
+const NOTICED: Duration = Duration::from_millis(100);
 /// How long the circle moves after the last key.
 const ANIMATE_FOR: Duration = Duration::from_secs(120);
 /// Between two frames, after a key or a turn of the wheel, and while something moves by itself.
@@ -111,8 +113,29 @@ impl<W: Write> App<W> {
             // What the live lines have pushed out does not come back when there are fewer again.
             self.printed_rows = self.printed_rows.min(self.size.1.saturating_sub(self.screen.live_rows()));
         }
+        self.fetched.clear();
         (self.dirty, self.last_draw) = (false, Instant::now());
         Ok(())
+    }
+
+    /// Makes the images of all that is about to be printed, side by side. One after the other, a long session would take
+    /// seconds to open. If it can be noticed all the same, it says how far that is.
+    pub fn fetch_images(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut files: Vec<PathBuf> =
+            pending.iter().flat_map(Entry::images).filter_map(|named| self.file(&named)).collect();
+        files.sort();
+        files.dedup();
+        let (since, place) = (Instant::now(), self.place());
+        let images = Thumbnail::all(&files, &place, |done| {
+            if since.elapsed() >= NOTICED && self.last_draw.elapsed() >= motion::FRAME {
+                self.fetching = Some((since, format!("{done} / {} IMAGES", files.len())));
+                let _ = self.draw(); // a terminal that is gone is noticed at the next drawing
+            }
+        });
+        let there = files.into_iter().zip(images).filter_map(|(file, image)| Some((file, Rc::new(image?))));
+        (self.fetched, self.fetching) = (there.collect(), None);
+        (self.pending, self.dirty) = (pending, true);
     }
 
     /// Puts the images in their places. Those that were `made` before stay, if they still fit: it takes long to read one,
@@ -123,7 +146,7 @@ impl<W: Write> App<W> {
         let rows = |line: Line| match line.picture() {
             Some(Picture::In(file)) => {
                 let same = before.next().and_then(|image| image.upgrade()).filter(fits);
-                let image = same.or_else(|| self.image(file).map(Rc::new));
+                let image = same.or_else(|| self.image(file));
                 made.borrow_mut().push(image.as_ref().map(Rc::downgrade).unwrap_or_default());
                 image.map(Thumbnail::lines).unwrap_or_default()
             }
@@ -132,18 +155,28 @@ impl<W: Write> App<W> {
         lines.into_iter().flat_map(rows).collect()
     }
 
-    /// The image in a file that the model or the person named. Nothing is fetched from anywhere.
-    fn image(&self, named: &Path) -> Option<Thumbnail> {
+    fn image(&self, named: &Path) -> Option<Rc<Thumbnail>> {
+        let file = self.file(named)?;
+        let fetched = self.fetched.get(&file).cloned();
+        fetched.or_else(|| Thumbnail::of(&file, &self.place()).map(Rc::new))
+    }
+
+    /// The file that the model or the person named. Nothing is fetched from anywhere.
+    fn file(&self, named: &Path) -> Option<PathBuf> {
         let name = named.to_str()?.trim_start_matches("file://").replace("%20", " ");
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let file = match (name.strip_prefix("~/"), home) {
+        Some(match (name.strip_prefix("~/"), home) {
             (Some(rest), Some(home)) => home.join(rest),
             _ => self.agent.cwd.join(&name),
-        };
+        })
+    }
+
+    /// Where images go.
+    fn place(&self) -> Place {
         let size = crossterm::terminal::window_size().ok().filter(|s| s.columns > 0 && s.rows > 0);
         let character = size.map(|s| (u32::from(s.width / s.columns), u32::from(s.height / s.rows)));
         let (ground, sharp) = (self.screen.theme.ground(), self.screen.graphics.is_some());
-        Thumbnail::of(&file, &Place { columns: self.width, rows: self.height, character, ground, sharp })
+        Place { columns: self.width, rows: self.height, character, ground, sharp }
     }
 
     /// Brings the line that shows the context closer to where it belongs.
@@ -329,6 +362,17 @@ impl<W: Write> App<W> {
             return asked.lines(self.width, room, (!self.side.focused).then_some(esc));
         }
         let mut lines = Vec::new();
+        if let Some((since, how_far)) = &self.fetching {
+            let word = "OPENING THE SESSION";
+            let head = if self.moves() {
+                let mut head = motion::circle(since.elapsed()).with(" ", Ink::Full);
+                head.append(motion::lit(word, since.elapsed()));
+                head
+            } else {
+                Line::of("■ ", Ink::Ochre).with(word, Ink::Full)
+            };
+            return vec![head.and_right(Line::of(how_far, Ink::Mute), self.width)];
+        }
         let Some(work) = &self.work else { return lines };
         // Commands stand close together.
         let joined = work.running.is_some() && self.last_block == Block::Command;

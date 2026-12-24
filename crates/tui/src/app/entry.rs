@@ -1,6 +1,6 @@
 //! What has been printed, kept so that it can be printed again folded or unfolded.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use emptiness_core::{Access, Finished, picture};
@@ -74,6 +74,17 @@ impl Entry {
     /// Whether it is open where nothing was clicked.
     pub(super) fn is_open(&self, unfolded: Unfolded) -> bool {
         if matches!(self, Self::Thought { .. }) { unfolded.thoughts } else { unfolded.commands }
+    }
+
+    /// The images it shows, as they are named in it.
+    pub(super) fn images(&self) -> Vec<PathBuf> {
+        let named = |line: &Line| if let Some(Picture::In(file)) = line.picture() { Some(file.clone()) } else { None };
+        match self {
+            Self::Said(text, _) => picture::named_in(text),
+            Self::Command(done, ..) => done.pictures.clone(),
+            Self::Lines(lines) => lines.iter().filter_map(named).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Its rows. A click on some of them opens or closes the entry with this number.

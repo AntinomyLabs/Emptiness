@@ -157,6 +157,7 @@ pub fn take_up(ui: &mut Ui, host: &mut Host) {
 /// The end of what was said in a session.
 fn show_session(ui: &mut Ui, host: &Host) {
     ui.app.replay(&host.agent.history(), REPLAYED);
+    ui.app.fetch_images();
     if let Some(text) = describe_projects(host) {
         ui.app.notice("workspace", &text);
     }

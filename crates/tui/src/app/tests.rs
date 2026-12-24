@@ -2055,6 +2055,43 @@ fn images_are_shown_where_they_belong() {
     assert_eq!(sent(&mut r.app, wheel(MouseEventKind::ScrollDown)), (1, 1));
 }
 
+/// A long session with many of them is there at once.
+#[test]
+fn the_images_of_a_session_are_made_before_it_is_shown() {
+    let mut r = rig("images-first", 60, 120);
+    let file = |name: &str| r.app.agent.cwd.join(name);
+    let files = [file("green.png"), file("red.png"), file("broken.png"), file("green.png")];
+    let draw = |file: &PathBuf, color| image::RgbImage::from_pixel(320, 160, image::Rgb(color)).save(file).unwrap();
+    draw(&files[0], [0, 200, 0]);
+    draw(&files[1], [200, 0, 0]);
+    std::fs::write(&files[2], "no image").unwrap();
+    let done = |file: &PathBuf| Record::Command(Finished { pictures: vec![file.clone()], ..finished(true) });
+    let mut records = vec![Record::Message { text: "look".into() }];
+    records.extend(files.iter().map(done));
+    records.push(Record::Answer { text: "![red](red.png)".into() });
+    r.app.replay(&records, 50);
+    r.app.fetch_images();
+    assert_eq!(r.app.fetched.len(), 2, "each once, and not the broken one");
+    files.iter().for_each(|file| std::fs::remove_file(file).unwrap_or_default());
+
+    let shown = r.shown();
+    let first = |row: &usize| r.term.screen().cell(*row as u16, 2).unwrap().fgcolor();
+    let rows = (0..shown.len()).filter(|&row| shown[row].starts_with("  ▀"));
+    let mut colors: Vec<_> = rows.map(|row| first(&row)).collect();
+    colors.dedup();
+    let (green, red) = (vt100::Color::Rgb(0, 200, 0), vt100::Color::Rgb(200, 0, 0));
+    assert_eq!(colors, [green, red, green, red], "{shown:#?}");
+    assert!(r.app.fetched.is_empty(), "the window has them now");
+}
+
+#[test]
+fn it_says_that_a_session_is_being_opened() {
+    let mut r = rig("opening-session", 20, 80);
+    r.app.fetching = Some((Instant::now(), "17 / 42 IMAGES".into()));
+    let shown = r.shown();
+    assert!(shown.iter().any(|l| l.contains("OPENING THE SESSION") && l.ends_with("17 / 42 IMAGES")), "{shown:#?}");
+}
+
 #[test]
 fn an_image_in_the_window_is_not_read_again() {
     let mut r = rig("image-stays", 60, 120);

@@ -17,7 +17,7 @@ mod tests;
 mod work;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -148,6 +148,9 @@ pub struct App<W: Write> {
     last_fold: u32,
     last_block: Block,
     opening: Option<Opening>,
+    /// Since when the images of a session are being made, and how far that is. Then those that are to be printed next.
+    fetching: Option<(Instant, String)>,
+    fetched: HashMap<PathBuf, Rc<Thumbnail>>,
     animated: bool,
     focused: bool,
     last_input: Instant,
@@ -198,6 +201,8 @@ impl<W: Write> App<W> {
             last_fold: 0,
             last_block: Block::Nothing,
             opening: None,
+            fetching: None,
+            fetched: HashMap::new(),
             animated: std::env::var("EMPTINESS_MOTION").as_deref() != Ok("off"),
             focused: true,
             last_input: Instant::now(),

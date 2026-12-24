@@ -2,14 +2,18 @@
 //! point is half of a character.
 
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 
 use emptiness_core::picture::{decode, read};
-use image::imageops::FilterType;
+use image::imageops::{FilterType, resize};
 use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
 
 use crate::line::{Ink, Line, Picture, Style};
+use crate::motion::FRAME;
 
 /// The columns before it.
 pub const MARGIN: usize = 2;
@@ -51,9 +55,15 @@ pub struct Place {
     pub sharp: bool,
 }
 
-impl Thumbnail {
-    /// `None` when there is no image in that file, or one that is too large.
-    pub fn of(file: &Path, place: &Place) -> Option<Self> {
+/// What takes long to make of an image, and can be made in another thread.
+struct Small {
+    rows: u32,
+    png: Vec<u8>,
+    points: RgbImage,
+}
+
+impl Small {
+    fn of(file: &Path, place: &Place) -> Option<Self> {
         let bytes = read(file).ok()?;
         let (width, height) =
             ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
@@ -68,14 +78,55 @@ impl Thumbnail {
         let count = |pixels: u32, character: u32| (pixels as f64 * scale / character as f64).ceil().max(1.0) as u32;
         let (columns, rows) = (count(image.width(), width), count(image.height(), height));
 
-        let points = opaque(&image.resize_exact(columns, 2 * rows, FilterType::Triangle), place.ground);
-        let mut png = Vec::new();
-        if place.sharp {
-            let sharp = opaque(&image.resize_exact(columns * width, rows * height, FilterType::Triangle), place.ground);
-            sharp.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
+        let small = |columns, rows| opaque(&image.resize_exact(columns, rows, FilterType::Triangle), place.ground);
+        if !place.sharp {
+            return Some(Self { rows, png: Vec::new(), points: small(columns, 2 * rows) });
         }
-        let points = (0..rows).map(|row| row_of(&points, row)).collect();
-        Some(Self { columns: columns as usize, rows: rows as usize, png, points })
+        let (sharp, mut png) = (small(columns * width, rows * height), Vec::new());
+        sharp.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
+        Some(Self { rows, png, points: resize(&sharp, columns, 2 * rows, FilterType::Triangle) })
+    }
+}
+
+impl From<Small> for Thumbnail {
+    fn from(Small { rows, png, points }: Small) -> Self {
+        let lines = (0..rows).map(|row| row_of(&points, row)).collect();
+        Self { columns: points.width() as usize, rows: rows as usize, png, points: lines }
+    }
+}
+
+impl Thumbnail {
+    /// `None` when there is no image in that file, or one that is too large.
+    pub fn of(file: &Path, place: &Place) -> Option<Self> {
+        Small::of(file, place).map(Self::from)
+    }
+
+    /// Those of several files, made side by side. Meanwhile `wait` is told again and again how many are done.
+    pub fn all(files: &[PathBuf], place: &Place, mut wait: impl FnMut(usize)) -> Vec<Option<Self>> {
+        let mut all: Vec<_> = files.iter().map(|_| None).collect();
+        let (next, (send, made)) = (AtomicUsize::new(0), channel());
+        thread::scope(|scope| {
+            for _ in 0..thread::available_parallelism().map_or(1, usize::from).min(files.len()) {
+                let (next, send) = (&next, send.clone());
+                scope.spawn(move || {
+                    let mine = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|i| *i < files.len());
+                    while let Some(i) = mine() {
+                        let _ = send.send((i, Small::of(&files[i], place)));
+                    }
+                });
+            }
+            drop(send);
+            let mut done = 0;
+            loop {
+                match made.recv_timeout(FRAME) {
+                    Ok((i, small)) => (all[i], done) = (small.map(Self::from), done + 1),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                wait(done);
+            }
+        });
+        all
     }
 
     /// The lines to print. Each knows which row of which image it is.
