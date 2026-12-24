@@ -110,6 +110,7 @@ Type `/` for the commands and choose one with the arrow keys. `/model`, `/effort
 | `/sandbox` | Choose what commands may do, and open or close the network and the web search |
 | `/yolo` | Turn the sandbox and all questions off, or back on |
 | `/login`, `/logout` | Sign in, or remove the stored sign-in. For DeepSeek the list shows your balance |
+| `/help`, `/quit` | Show all commands and keys, or leave |
 
 | Key | |
 |---|---|
@@ -133,7 +134,7 @@ The model can ask for several commands at once. They run one after another, so t
 
 What Emptiness says to a command, and a question that you have answered, go away with your next command or message, or with Esc. When something has changed, a line about it stays. Without the mouse, what your terminal has scrolled away already stays too.
 
-When the connection fails, Emptiness tries again by itself, for about a quarter of an hour if the service cannot be reached. A reply that broke off starts over, and a command that was only half written is never run. A connection can also go without any sign, as behind a proxy or after your computer slept. When nothing has come for 20 seconds, the line above the input says `WAITING FOR THE MODEL`. Emptiness asks again when a reply stands still for 90 seconds in the middle of a text, or for three minutes where a pause can have a reason: before the first word, and while a command is written. A slow service gets twice the time after each such try, and keeps it until it is quick again. What a service sends only to keep the connection open counts as a sign of life. Where a model may be thinking without showing it, Emptiness waits up to ten minutes; press Esc to stop sooner.
+When the connection fails, Emptiness tries again by itself, for about a quarter of an hour if the service cannot be reached. A reply that broke off starts over, and a command that was only half written is never run. A connection can also go without any sign, as behind a proxy or after your computer slept. When nothing has come for 20 seconds, the line above the input says `WAITING FOR THE MODEL`. After three minutes without anything Emptiness asks again. While the model may be thinking without showing it, it waits three times as long; press Esc to stop sooner. A slow service gets twice the time after each such try, and less again once it is quick. What a service sends only to keep the connection open counts as a sign of life for 20 minutes.
 
 The window of `/btw` stands beside the conversation, or below it if the terminal is narrower than 100 columns or has the mouse. It stays open while the work goes on, and what you type there goes on with that talk. `tab` or a click takes you from one to the other, and `esc` closes it. The model answers with the conversation before it, but nothing of the talk stays in the context. `/new` in this window starts over.
 
@@ -301,7 +302,10 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 |---|---|
 | [`crates/core`](crates/core/src) | The agent, without any interface |
 | [`agent.rs`](crates/core/src/agent.rs) | The loop: send the context, run commands, add their output |
-| [`transcript.rs`](crates/core/src/transcript.rs) | The context file and the edits the model makes to it |
+| [`agent/request.rs`](crates/core/src/agent/request.rs) | Getting a reply, and what is done when that fails |
+| [`agent/commands.rs`](crates/core/src/agent/commands.rs), [`bash.rs`](crates/core/src/bash.rs) | Who may run a command, and running it |
+| [`agent/notes.rs`](crates/core/src/agent/notes.rs) | What the model is told besides the output of commands |
+| [`message.rs`](crates/core/src/message.rs), [`transcript.rs`](crates/core/src/transcript.rs) | One message, and the context file with the edits the model makes to it |
 | [`agent/room.rs`](crates/core/src/agent/room.rs), [`agent/summary.rs`](crates/core/src/agent/summary.rs), [`shorten.rs`](crates/core/src/shorten.rs) | When a context is too large, and what goes then |
 | [`agent/aside.rs`](crates/core/src/agent/aside.rs), [`agent/reader.rs`](crates/core/src/agent/reader.rs) | Questions on the side, and what can be looked up for them |
 | [`journal.rs`](crates/core/src/journal.rs) | What happened, whatever the model does to its context |
@@ -316,13 +320,15 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 | [`variables.rs`](crates/core/src/variables.rs) | Keeping sign-ins in environment variables from commands |
 | [`provider.rs`](crates/core/src/provider.rs) | What the loop needs from a provider; one file for each in [`provider/`](crates/core/src/provider) |
 | [`crates/tui`](crates/tui/src) | The terminal interface |
-| [`app.rs`](crates/tui/src/app.rs) | What is on the screen and what the keys do |
-| [`app/entry.rs`](crates/tui/src/app/entry.rs) | What was printed, folded and open |
+| [`app.rs`](crates/tui/src/app.rs) | The state of the screen, and how it changes with what the agent does |
+| [`app/keys.rs`](crates/tui/src/app/keys.rs), [`app/mouse.rs`](crates/tui/src/app/mouse.rs) | What the keys and the mouse do |
+| [`app/draw.rs`](crates/tui/src/app/draw.rs) | The part of the screen that changes: the work, the input and the line below it |
+| [`app/print.rs`](crates/tui/src/app/print.rs), [`app/entry.rs`](crates/tui/src/app/entry.rs), [`app/printed.rs`](crates/tui/src/app/printed.rs) | What is printed, how it looks folded and open, and what can still change of it |
 | [`app/side.rs`](crates/tui/src/app/side.rs) | The talk on the side |
 | [`app/standing.rs`](crates/tui/src/app/standing.rs) | The only place where the screen reads the agent |
 | [`window.rs`](crates/tui/src/window.rs) | Scrolling, marking and clicking while the program has the mouse |
 | [`theme.rs`](crates/tui/src/theme.rs), [`motion.rs`](crates/tui/src/motion.rs) | The colours, and what moves |
-| [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/` |
+| [`commands.rs`](crates/tui/src/commands.rs) | The commands that begin with `/`; those about models and the sandbox are in [`commands/`](crates/tui/src/commands) |
 
 The core knows nothing of the terminal. It says what happens as events and asks the person through questions, so another interface can use it as it is. [`lib.rs`](crates/core/src/lib.rs) names what an interface needs.
 
