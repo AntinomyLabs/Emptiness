@@ -230,7 +230,7 @@ async fn who_works_alone_hears_of_a_person_once_there_is_one() {
     r.agent.turn("well?").await.unwrap();
     assert_eq!(r.sent(2)["system"], r.sent(0)["system"], "the beginning stays, and with it the cache");
     let told = r.sent(2)["messages"].to_string();
-    assert_eq!((told.matches("Surprise the person").count(), told.contains("newer now")), (1, false), "{told}");
+    assert_eq!((told.matches("You are trusted here").count(), told.contains("newer now")), (1, false), "{told}");
 }
 
 #[tokio::test]
