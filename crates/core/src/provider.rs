@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) mod certificates;
+pub mod chatgpt;
 pub mod claude;
 pub mod deepseek;
 mod list;
@@ -32,6 +33,8 @@ use crate::message::Raw;
 pub use list::{Listed, Prices, keep, load, models, old};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+/// Needs nobody to wait for it, and goes on without them.
+pub type Renewal = Pin<Box<dyn Future<Output = Result<OAuth, Failure>> + Send>>;
 
 pub trait Provider {
     /// Its name in the file of sign-ins and in [`Model::provider`].
@@ -40,16 +43,28 @@ pub trait Provider {
     /// Its name for the person.
     fn name(&self) -> &'static str;
 
-    /// The environment variable that can hold its key.
-    fn variable(&self) -> &'static str;
+    /// The environment variable that can hold its key, if there is one.
+    fn variable(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Asks the person for whatever it takes to sign in: a key, or a visit to the browser.
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn>;
 
+    /// The same where there is a sign-in already, good or not.
+    fn sign_in_again<'a>(&'a self, person: &'a Person, _before: &'a OAuth) -> BoxFuture<'a, SignIn> {
+        self.sign_in(person)
+    }
+
+    /// Tells the service that a sign-in is not used any more.
+    fn sign_out<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// A sign-in that is there without this program's doing, such as an environment variable.
     fn ambient(&self) -> Option<Auth> {
-        let key = from_env(self.variable())?;
-        Some(Auth { key: Key::Api(Secret::new(key)), source: self.variable().into() })
+        let variable = self.variable()?;
+        Some(Auth { key: Key::Api(Secret::new(from_env(variable)?)), source: variable.into() })
     }
 
     /// Whether the environment names another server in the place of the provider's own. A key that is there too is for
@@ -59,7 +74,7 @@ pub trait Provider {
     }
 
     /// A new access token for one that runs out. Called with the file of sign-ins locked.
-    fn renew<'a>(&'a self, _old: &'a OAuth) -> BoxFuture<'a, Result<OAuth, Failure>> {
+    fn renew(&self, _old: OAuth) -> Renewal {
         Box::pin(async { Err(Failure::signed_out("this sign-in cannot be renewed")) })
     }
 
@@ -125,6 +140,7 @@ pub fn all() -> Vec<Arc<dyn Provider>> {
         Arc::new(claude::Claude::default()),
         Arc::new(deepseek::DeepSeek::default()),
         Arc::new(openai::OpenAi::default()),
+        Arc::new(chatgpt::ChatGpt::default()),
         Arc::new(vercel::Vercel::default()),
     ];
     if let Ok(Some(named)) = server::named() {
@@ -185,6 +201,8 @@ pub struct Model {
     pub deputy: Option<&'static str>,
     /// With more tokens sent than this, all of them cost twice as much, and the reply half as much again.
     pub long_from: Option<u64>,
+    /// A subscription pays for it, so there are no prices.
+    pub plan: bool,
 }
 
 impl Model {

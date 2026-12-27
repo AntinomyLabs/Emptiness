@@ -237,7 +237,12 @@ impl<W: Write> App<W> {
         // The maker, which gateways put before the name, would look like the provider.
         let name = self.agent.model.rsplit('/').next().unwrap_or_default().to_uppercase();
         let model = Line::of(name, Ink::Azure).with(format!(" / {}", self.agent.effort.to_uppercase()), Ink::Dim);
-        let via = if self.names_provider { format!("  VIA {}", self.agent.provider.to_uppercase()) } else { "".into() };
+        // Where a plan pays, its name stands in the place of the cost.
+        let via = if self.names_provider && !self.agent.plan {
+            format!("  VIA {}", self.agent.provider.to_uppercase())
+        } else {
+            "".into()
+        };
         let whole = model.clone().with(via, Ink::Dim);
         let mut reach = self.agent.reach.clone();
         match self.agent.jobs.iter().filter(|job| job.is_running()).count() {
@@ -271,13 +276,24 @@ impl<W: Write> App<W> {
         let ink = |rate: f64| if rate >= 50.0 { Ink::Jade } else { Ink::Mute };
         let cache = rate.map(|rate| Line::of("CACHE ", Ink::Dim).with(format!("{rate:.1}%"), ink(rate)));
         let mut line = size;
-        for part in cache.into_iter().chain([Line::of(dollars(self.agent.meter.cost), Ink::Ochre)]) {
+        for part in cache.into_iter().chain([self.paid()]) {
             if line.width() > 0 {
                 line.push("   ", Ink::Dim.into());
             }
             line.append(part);
         }
         line
+    }
+
+    /// What the session has cost, and whose plan pays now. How much of that is used the service does not tell.
+    fn paid(&self) -> Line {
+        let (cost, plan) = (self.agent.meter.cost, format!("{} PLAN", self.agent.provider.to_uppercase()));
+        let dollars = Line::of(dollars(cost), Ink::Ochre);
+        match self.agent.plan {
+            true if cost == 0.0 => Line::of(plan, Ink::Dim),
+            true => dollars.with(format!(" + {plan}"), Ink::Dim),
+            false => dollars,
+        }
     }
 
     /// The question, or the work under way and the messages that wait for it.

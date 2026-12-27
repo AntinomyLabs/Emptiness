@@ -125,6 +125,8 @@ pub struct App<W: Write> {
     pub unfolded: Unfolded,
     /// What was marked with the mouse and is to be copied.
     pub marked: Option<String>,
+    /// A page that is to be opened in the browser.
+    pub page: Option<String>,
     /// What can be opened by a click, by the number it was given.
     folds: BTreeMap<u32, Fold>,
     last_fold: u32,
@@ -179,6 +181,7 @@ impl<W: Write> App<W> {
             printed_rows: 0,
             unfolded: Unfolded::default(),
             marked: None,
+            page: None,
             folds: BTreeMap::new(),
             last_fold: 0,
             last_block: Block::Nothing,

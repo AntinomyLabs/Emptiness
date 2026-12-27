@@ -641,7 +641,7 @@ fn question(command: Option<&str>, choices: &[(char, &str)]) -> (Question, tokio
     let (answer, answered) = tokio::sync::oneshot::channel();
     let choices = choices.iter().map(|c| (c.0, c.1.to_string())).collect();
     let (title, text) = ("needs the network".into(), "To fetch a package.".into());
-    (Question { title, text, command: command.map(str::to_string), choices, answer }, answered)
+    (Question { title, text, command: command.map(str::to_string), link: None, choices, answer }, answered)
 }
 
 /// Whoever answers sees what is asked and why, however long the command is and whatever else is on the screen.
@@ -1040,6 +1040,76 @@ fn a_secret_is_never_on_the_screen_or_in_the_history() {
     assert_eq!(answer.try_recv().unwrap(), "sk-test");
     r.press(KeyCode::Up);
     assert!(r.app.input.is_empty());
+}
+
+#[test]
+fn a_page_is_opened_and_its_address_can_be_copied_or_brought_back() {
+    let mut r = rig("page", 20, 70);
+    let page = "https://auth.example.com/authorize?state=1";
+    let ask = || {
+        let (mut q, answer) = question(None, &[]);
+        q.link = Some(page.into());
+        (q, answer)
+    };
+    let (q, mut answer) = ask();
+    r.app.ask(q);
+    assert_eq!(r.app.page.take().as_deref(), Some(page));
+    let shown = r.shown();
+    assert!(shown.iter().any(|l| l.contains("Waiting for your browser")), "{shown:#?}");
+    let at = shown.iter().position(|l| l.trim_end() == "  (C) copy the address").unwrap();
+    assert_eq!(shown[at + 1].trim_end(), "  (O) open the page again");
+    let wants = |r: &mut Rig| (r.app.marked.take().is_some_and(|m| m == page), r.app.page.take().is_some());
+    for (key, wanted) in [('x', (false, false)), ('c', (true, false)), ('o', (false, true))] {
+        r.press(KeyCode::Char(key));
+        assert_eq!(wants(&mut r), wanted, "{key}");
+    }
+    r.press(KeyCode::Enter);
+    assert_eq!(wants(&mut r), (true, false), "the first of them");
+    r.press(KeyCode::Down);
+    r.press(KeyCode::Enter);
+    assert_eq!(wants(&mut r), (false, true));
+    r.app.click(crate::line::Click::Item(0), 0);
+    assert_eq!(wants(&mut r), (true, false));
+    assert!(answer.try_recv().is_err(), "there is nothing to send yet");
+    r.app.handle_terminal(Terminal::Paste("http://127.0.0.1:1/auth/callback?code=2".into())).unwrap();
+    r.press(KeyCode::Enter);
+    assert_eq!(answer.try_recv().unwrap(), "http://127.0.0.1:1/auth/callback?code=2");
+
+    // The page answers by itself.
+    let (q, answer) = ask();
+    r.app.ask(q);
+    r.app.withdraw_question();
+    assert!(r.shown().iter().any(|l| l.contains("Waiting for your browser")));
+    drop(answer);
+    r.app.withdraw_question();
+    assert!(!r.shown().iter().any(|l| l.contains("browser") || l.contains("NEEDS THE NETWORK")));
+}
+
+#[test]
+fn a_model_that_was_chosen_is_shown_before_the_agent_has_it() {
+    let mut r = rig("foresee", 20, 100);
+    let model = |name| emptiness_core::Model::find(name).unwrap();
+    r.app.foresee(&model("chatgpt:gpt-6.3-astra"), "max");
+    let (q, _answer) = question(None, &[]);
+    r.app.ask(q);
+    let last = r.shown().pop().unwrap();
+    assert!(last.starts_with("  GPT-6.3-ASTRA / MAX ") && last.ends_with(" / 872K   CHATGPT PLAN"), "{last}");
+    r.app.foresee(&model("deepseek:flash"), "max");
+    let last = r.shown().pop().unwrap();
+    assert!(last.starts_with("  DEEPSEEK-FLASH / MAX ") && last.ends_with(" / 1M   $0.00"), "{last}");
+}
+
+#[test]
+fn the_name_of_a_plan_stands_in_the_place_of_the_cost() {
+    let mut r = rig("plan", 20, 100);
+    (r.app.agent.plan, r.app.agent.provider, r.app.names_provider) = (true, "chatgpt", true);
+    r.app.dirty = true;
+    let last = r.shown().pop().unwrap();
+    assert!(last.ends_with("   CHATGPT PLAN") && !last.contains("VIA") && !last.contains('$'), "{last}");
+    r.app.agent.meter.cost = 0.25;
+    r.app.dirty = true;
+    let last = r.shown().pop().unwrap();
+    assert!(last.ends_with("   $0.25 + CHATGPT PLAN"), "another model was paid for before: {last}");
 }
 
 /// A turn with a thought before each of two commands and one before the answer.

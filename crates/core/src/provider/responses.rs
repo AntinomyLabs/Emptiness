@@ -15,12 +15,17 @@ use crate::message::{Raw, effort_in, role};
 #[derive(Serialize)]
 pub struct Body<'a> {
     model: &'a str,
-    max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    /// Leads the requests of one conversation to where its cache is, if they cannot mark what is in there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
     stream: bool,
     /// Nothing is left with the service, so its thoughts have to come along, encrypted.
     store: bool,
     include: [&'static str; 1],
-    tools: [Value; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<[Value; 1]>,
     reasoning: Value,
     input: Input<'a>,
 }
@@ -28,26 +33,32 @@ pub struct Body<'a> {
 /// With `summaries` the service sums up what the model thinks.
 pub fn body<'a>(request: &Request<'a>, summaries: bool) -> Body<'a> {
     let mut tool = request.tool.clone();
+    // Strict, every call would have to name every field.
+    let tool = json!({
+        "type": "function", "name": tool["name"], "description": tool["description"],
+        "parameters": tool["input_schema"].take(), "strict": false
+    });
     let mut reasoning = json!({"effort": request.effort, "context": "all_turns"});
     if summaries {
         reasoning["summary"] = "auto".into();
     }
+    // A plan does without a limit and without marks, and wants the tool inside the conversation.
+    let plan = request.model.plan;
+    let marked = || cache_points(request.ends, request.items, |item| role(item) == "user");
     Body {
         model: request.model.id,
-        max_output_tokens: request.model.max_tokens,
+        max_output_tokens: (!plan).then_some(request.model.max_tokens),
+        prompt_cache_key: Some(request.session).filter(|name| plan && !name.is_empty()),
         stream: true,
         store: false,
         include: ["reasoning.encrypted_content"],
-        // Strict, every call would have to name every field.
-        tools: [json!({
-            "type": "function", "name": tool["name"], "description": tool["description"],
-            "parameters": tool["input_schema"].take(), "strict": false
-        })],
+        tools: (!plan).then(|| [tool.clone()]),
         reasoning,
         input: Input {
+            tool: plan.then_some(tool),
             prompt: request.prompt,
             items: request.items,
-            marked: cache_points(request.ends, request.items, |item| role(item) == "user"),
+            marked: if plan { Vec::new() } else { marked() },
             pictures: Pictures::of(request.items, request.model.sees),
             effort_inside: request.model.effort_inside,
         },
@@ -55,6 +66,7 @@ pub fn body<'a>(request: &Request<'a>, summaries: bool) -> Body<'a> {
 }
 
 struct Input<'a> {
+    tool: Option<Value>,
     prompt: &'a str,
     items: &'a [Raw],
     /// The messages that get a mark, as ends of what is in the cache.
@@ -66,6 +78,9 @@ struct Input<'a> {
 impl Serialize for Input<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(None)?;
+        if let Some(tool) = &self.tool {
+            seq.serialize_element(&json!({"type": "additional_tools", "role": "developer", "tools": [tool]}))?;
+        }
         // The field for instructions would put them after the conversation, where they are never in the cache.
         seq.serialize_element(&json!({"role": "developer", "content": self.prompt}))?;
         for (i, item) in self.items.iter().enumerate() {
@@ -234,7 +249,8 @@ fn usage(v: &Value) -> Value {
 fn failure(error: &Value) -> Failure {
     let kind = error["type"].as_str().filter(|kind| *kind != "error");
     let code = error["code"].as_str().or(kind).unwrap_or("server_error");
-    let passes = matches!(code, "server_error" | "server_is_overloaded" | "rate_limit_exceeded" | "slow_down");
+    let passes = matches!(code, "server_error" | "server_is_overloaded" | "rate_limit_exceeded" | "slow_down")
+        || code.ends_with("_unavailable");
     let status = if passes { 200 } else { 400 };
     Failure {
         status: if used_up(error) { 429 } else { status },

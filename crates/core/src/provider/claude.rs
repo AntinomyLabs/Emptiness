@@ -47,6 +47,7 @@ const CLAUDE: Model = Model {
     retires: None,
     deputy: None,
     long_from: None,
+    plan: false,
 };
 
 /// The newest first: a name such as `sonnet` finds the first that fits.
@@ -127,8 +128,8 @@ impl Provider for Claude {
         "Claude"
     }
 
-    fn variable(&self) -> &'static str {
-        "ANTHROPIC_API_KEY"
+    fn variable(&self) -> Option<&'static str> {
+        Some("ANTHROPIC_API_KEY")
     }
 
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {

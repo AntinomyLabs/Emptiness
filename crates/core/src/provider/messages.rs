@@ -151,7 +151,10 @@ impl From<CallError> for Failure {
                 status: api.status().as_u16(),
                 retry: api.is_retryable() && !used_up(&parse_text(api.raw_body())["error"]),
                 retry_after: api.retry_after(),
-                ..Self::fatal(api.message().map_or_else(|| api.to_string(), str::to_string))
+                ..Self::fatal(match (api.message(), parse_text(api.raw_body())["detail"].as_str()) {
+                    (Some(text), _) | (None, Some(text)) => text.to_string(),
+                    _ => api.to_string(),
+                })
             },
             // It was reached, and may be at work.
             CallError::Timeout(late) if !late.is_connect() => Self { begun: true, ..Self::unreached(told(&e)) },

@@ -47,9 +47,12 @@ Run `/login` and choose a provider:
 | Claude | Claude Console account or API key | `ANTHROPIC_API_KEY` |
 | DeepSeek | API key | `DEEPSEEK_API_KEY` |
 | OpenAI | API key | `OPENAI_API_KEY` |
+| ChatGPT (OAuth) | ChatGPT account with a paid plan, in the browser | |
 | Vercel AI Gateway | API key | `AI_GATEWAY_API_KEY` |
 
-API keys are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates. Signing in with a Claude or ChatGPT subscription is not supported.
+Sign-ins are kept in the macOS Keychain; on other systems, in a file only you can read. Usage is billed at API rates, except with ChatGPT. Signing in with a Claude subscription is not supported.
+
+With ChatGPT, the models of OpenAI count against the limits of your plan, and nothing is billed. This is the sign-in that OpenAI offers to open programs, [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/). `/logout` ends it, and so can you in the settings of ChatGPT. When the limit is reached, Emptiness says so and stops: it never goes on with an API key by itself. You can be signed in to OpenAI and ChatGPT at the same time. `--model gpt` then uses the plan, and `openai:gpt` the key.
 
 The gateway has DeepSeek V4.1 Flash in two fixed versions, `1214` and `1017`, and pays for them from the Token Pass of your team if it has one. With an ordinary key it goes on with your credits when the pass is used up; a key that is restricted to the Token Pass stops instead. `/model` lists the other models your key can use, except for Claude, which needs a sign-in of its own.
 
@@ -80,7 +83,7 @@ With `-p`, what comes through a pipe or from a file is added to the message, as 
 
 | Option | |
 |---|---|
-| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017`; `vercel:1017` is the one of that provider (`claude`, `deepseek`, `openai` or `vercel`) |
+| `--model` | `opus` (default), `sonnet`, `fable`, `deepseek`, `gpt`, a full model ID, or a part of one such as `1017`; `vercel:1017` is the one of that provider (`claude`, `deepseek`, `openai`, `chatgpt` or `vercel`) |
 | `--effort` | `low`, `medium`, `high` (default), `xhigh`, `max`; DeepSeek knows `low`, `high` and `max` |
 | `--sandbox` | `read-only`, `workspace` (default), `yolo` |
 | `--yolo` | The same as `--sandbox yolo`: no sandbox and no questions |
@@ -263,7 +266,7 @@ The status line names the model, and with sign-ins at more than one provider als
 
 `/effort` leaves the cache as it is with Claude and OpenAI, which take the change inside the conversation; only Sonnet 5 does not. DeepSeek reads the effort at the beginning of every request, so a change there probably costs the whole cache, and Emptiness says how much that is.
 
-The cost is an estimate from list prices. A Token Pass counts DeepSeek at lower ones. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days. OpenAI charges twice as much for what is sent, and half as much again for the reply, once more than 272,000 tokens are sent; that is counted too.
+The cost is an estimate from list prices. A Token Pass counts DeepSeek at lower ones. DeepSeek charges twice as much at peak hours, which is taken into account, except that public holidays in China are counted as working days. OpenAI charges twice as much for what is sent, and half as much again for the reply, once more than 272,000 tokens are sent; that is counted too. With a ChatGPT plan the line below the input says `CHATGPT PLAN` in place of a cost: how much of the plan is used, OpenAI shows only to you, at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage).
 
 Sessions are kept in `~/.emptiness`, and each can be open in one window at a time. They contain command output and changed files, which may include sensitive data.
 
@@ -332,7 +335,7 @@ DEEPSEEK_BASE_URL=http://127.0.0.1:8123 DEEPSEEK_API_KEY=test cargo run -- --mod
 
 The core knows nothing of the terminal. It says what happens as events and asks the person through questions, so another interface can use it as it is. [`lib.rs`](crates/core/src/lib.rs) names what an interface needs.
 
-To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it, as [`responses.rs`](crates/core/src/provider/responses.rs) does for OpenAI. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
+To add a provider, implement the `Provider` trait and register it in [`provider.rs`](crates/core/src/provider.rs). API keys and OAuth are both supported. Conversations are stored in the Claude Messages format. For a service that speaks it too, [`deepseek.rs`](crates/core/src/provider/deepseek.rs) is a short example; any other has to convert it, as [`responses.rs`](crates/core/src/provider/responses.rs) does for OpenAI. For a sign-in in the browser, [`chatgpt.rs`](crates/core/src/provider/chatgpt.rs) is the example: the core only asks to open a page, so another interface can do that in its own way. An image is stored only as the path of its file: each provider reads it and sends it the way its service wants it.
 
 ## License
 

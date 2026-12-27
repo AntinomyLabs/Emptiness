@@ -21,8 +21,8 @@ usage: emptiness [options] [message]
   -p, --print           print the answer to the message and exit; what comes through a
                         pipe is added to it, and with - or no message it is the message
       --model NAME      opus (default), sonnet, fable, deepseek, gpt, or a full model ID;
-                        PROVIDER:NAME for the one of claude, deepseek, openai or
-                        vercel
+                        PROVIDER:NAME for the one of claude, deepseek, openai,
+                        chatgpt or vercel
       --effort LEVEL    low, medium, high (default), xhigh, max
       --sandbox MODE    workspace (default): commands write only in the project
                         read-only: they change nothing   yolo: no limits
@@ -41,8 +41,8 @@ usage: emptiness [options] [message]
 
 Inside the sandbox commands run without asking. What needs more is asked about first.
 
-sign in:  /login, or set ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY or
-          AI_GATEWAY_API_KEY
+sign in:  /login, also with ChatGPT to use your plan, or set ANTHROPIC_API_KEY,
+          DEEPSEEK_API_KEY, OPENAI_API_KEY or AI_GATEWAY_API_KEY
 search:   works without a key, a few at a time; PARALLEL_API_KEY allows more
 server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL,
           EMPTINESS_SERVER_MODEL and EMPTINESS_SERVER_API_KEY, and for the model
@@ -232,13 +232,27 @@ pub async fn ask_for_models(accounts: &Accounts) -> Vec<String> {
     join_all(asked).await.into_iter().flatten().collect()
 }
 
+/// The model that a person means. The same one can be at several providers: then it is where there is a sign-in for it,
+/// and with several of them where nothing has to be paid.
+pub fn find_model(name: &str, accounts: &Accounts) -> Option<Model> {
+    let model = Model::find(name)?;
+    let mut same: Vec<Model> = models().into_iter().filter(|m| m.id == model.id).collect();
+    if same.len() > 1 && !name.contains(':') {
+        let there: Vec<_> = accounts.signed_in().iter().map(|p| p.id()).collect();
+        same.retain(|m| there.contains(&m.provider));
+        same.sort_by_key(|m| !m.plan);
+        return same.first().copied().or(Some(model));
+    }
+    Some(model)
+}
+
 /// A name that means nothing yet may be that of a new model, so the providers are asked.
 pub async fn pick_model(name: &str, accounts: &Accounts) -> Result<Model, String> {
-    if let Some(model) = Model::find(name) {
+    if let Some(model) = find_model(name, accounts) {
         return Ok(model);
     }
     let silent = ask_for_models(accounts).await;
-    Model::find(name).ok_or_else(|| {
+    find_model(name, accounts).ok_or_else(|| {
         let none = format!("there is no model {name:?} here; /model shows those there are");
         [vec![none], silent].concat().join("\n")
     })

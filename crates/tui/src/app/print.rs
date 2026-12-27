@@ -128,11 +128,16 @@ impl<W: Write> App<W> {
             1 => "   1 COMMAND".into(),
             n => format!("   {n} COMMANDS"),
         };
-        let mut line = Line::of(format!("  {}{commands}   ", seconds(took)), Ink::Dim);
+        let mut line = Line::of(format!("  {}{commands}", seconds(took)), Ink::Dim);
         if let Some(speed) = speed {
-            line.append(speed.with("   ", Ink::Dim));
+            line.push("   ", Ink::Dim.into());
+            line.append(speed);
         }
-        self.put([Line::new(), line.with(dollars(self.agent.meter.cost - work.cost), Ink::Dim)]);
+        let cost = self.agent.meter.cost - work.cost;
+        if !self.agent.plan || cost > 0.0 {
+            line.push(&format!("   {}", dollars(cost)), Ink::Dim.into());
+        }
+        self.put([Line::new(), line]);
     }
 
     /// Where things stand, for someone who comes back. If nobody wanted it, nobody has to know that there is none, and
@@ -241,7 +246,8 @@ impl<W: Write> App<W> {
 
     /// Part of the context had to be paid in full, which nothing else on the screen explains.
     pub(super) fn print_miss(&mut self, miss: &Miss) {
-        let paid = format!("{} TOKENS PAID IN FULL AGAIN, {}", short(miss.tokens), dollars(miss.cost));
+        let cost = if self.agent.plan { String::new() } else { format!(", {}", dollars(miss.cost)) };
+        let paid = format!("{} TOKENS PAID IN FULL AGAIN{cost}", short(miss.tokens));
         let mut lines = vec![Line::of("○ CACHE MISSED  ", Ink::Ochre).with(paid, Ink::Mute).cut(self.width)];
         lines.extend(indented(&miss.why, Ink::Dim, self.width));
         self.print(lines);

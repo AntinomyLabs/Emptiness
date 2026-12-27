@@ -1,12 +1,14 @@
 //! What the interface knows of the agent beside its events. It is read here and nowhere else in the interface.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use emptiness_core::provider::Thinking;
-use emptiness_core::{Agent, Cancel, Inbox, Job, Meter, Mode, Sandbox};
+use emptiness_core::{Agent, Cancel, Inbox, Job, Meter, Mode, Model, Sandbox};
 
+use super::App;
 use crate::format::program_name;
 use crate::line::{Ink, Line, Style};
 
@@ -16,6 +18,8 @@ pub struct Standing {
     pub provider: &'static str,
     /// Whether it can look at pictures.
     pub sees: bool,
+    /// Whether a subscription pays for it.
+    pub plan: bool,
     pub effort: String,
     /// Whether all it thinks can be seen, and not only what sums it up.
     pub thinks_aloud: bool,
@@ -42,6 +46,7 @@ impl Standing {
             model: agent.model.id.to_string(),
             provider: agent.model.provider,
             sees: agent.model.sees,
+            plan: agent.model.plan,
             effort: agent.model.effort(&agent.effort).to_string(),
             thinks_aloud: agent.model.thinking == Thinking::Plain,
             meter: agent.meter(),
@@ -55,6 +60,24 @@ impl Standing {
             inbox: agent.inbox.clone(),
             cancel: agent.cancel.clone(),
         }
+    }
+
+    /// Shows another model, which the agent does not have yet.
+    fn foresee(&mut self, model: &Model, effort: &str) {
+        self.model = model.id.to_string();
+        (self.provider, self.sees, self.plan) = (model.provider, model.sees, model.plan);
+        self.effort = model.effort(effort).to_string();
+        self.thinks_aloud = model.thinking == Thinking::Plain;
+        self.meter.window = model.window;
+    }
+}
+
+impl<W: Write> App<W> {
+    /// The person has chosen this model, and something is still to be done before the agent gets it. Until
+    /// [`sync`](App::sync) the screen shows what they chose.
+    pub fn foresee(&mut self, model: &Model, effort: &str) {
+        self.agent.foresee(model, effort);
+        self.dirty = true;
     }
 }
 

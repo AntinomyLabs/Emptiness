@@ -16,7 +16,7 @@ use crate::graphics::Graphics;
 use crate::host::Feed;
 use crate::screen::Screen;
 use crate::theme::{self, Theme};
-use crate::{clipboard, recap, settings, window};
+use crate::{browser, clipboard, recap, settings, window};
 
 /// The terminal in raw mode, and back as it was when this goes away.
 pub struct Raw;
@@ -157,7 +157,10 @@ impl Ui {
                     self.app.handle_event(event);
                     self.catch_up(feed);
                 }
-                Some(question) = feed.questions.recv() => self.app.ask(question),
+                Some(question) = feed.questions.recv() => {
+                    self.app.ask(question);
+                    self.open_page();
+                }
                 heard = hear(&mut self.asking) => self.tell(heard),
                 Some(news) = self.beside.next() => news(&mut self.app),
                 done = &mut work => break done,
@@ -218,7 +221,16 @@ impl Ui {
         if let Some(text) = self.app.marked.take() {
             self.app.say_copied(&text, clipboard::copy(&text));
         }
+        self.open_page();
         Ok(action)
+    }
+
+    fn open_page(&mut self) {
+        if let Some(page) = self.app.page.take()
+            && !browser::open(&page)
+        {
+            self.app.explain(&format!("Open this page in your browser:\n{page}"));
+        }
     }
 
     /// Leaves the terminal to something else until that is done.

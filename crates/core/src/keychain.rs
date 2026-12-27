@@ -16,6 +16,8 @@ const SERVICE: &str = "emptiness";
 const NOT_FOUND: i32 = 44;
 /// `security` reads its commands in pieces of 4096 bytes.
 const MAX_COMMAND: usize = 4000;
+/// How much one item takes for sure, however long the names in its command are.
+pub const ROOM: usize = 1400;
 
 /// One item in a keychain.
 #[derive(Debug, Clone)]
@@ -34,6 +36,11 @@ impl Keychain {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         let file = home.join("Library/Keychains/login.keychain-db");
         (cfg!(target_os = "macos") && file.exists()).then(|| Self::at(&file, account))
+    }
+
+    /// Another item of the same person.
+    pub fn beside(&self, name: &str) -> Self {
+        Self { account: format!("{} {name}", self.account), ..self.clone() }
     }
 
     pub fn read(&self) -> io::Result<Option<String>> {

@@ -14,7 +14,7 @@ use crate::app::{App, OnPick};
 use crate::format::{dollars, short};
 use crate::host::Host;
 use crate::menu::Item;
-use crate::options::{ask_for_models, pick_effort, pick_model};
+use crate::options::{ask_for_models, find_model, pick_effort, pick_model};
 use crate::settings;
 use crate::ui::Ui;
 
@@ -38,7 +38,7 @@ pub(super) async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io
         });
         return Ok(());
     }
-    let picked = match Model::find(name) {
+    let picked = match find_model(name, &host.accounts) {
         Some(model) => Some(Ok(model)),
         None => ask_for_model(ui, host, name).await?,
     };
@@ -55,7 +55,8 @@ pub(super) async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io
     let goes = anew || answer == Some('y');
     // Without a sign-in nothing could be asked of it, now or at the next start.
     let provider = host.accounts.provider(&model);
-    let ready = goes && (host.accounts.source(&*provider).is_some() || sign_in(ui, host, &*provider).await?);
+    let ready =
+        goes && (host.accounts.source(&*provider).is_some() || sign_in(ui, host, &*provider, Some(&model)).await?);
     if anew || !ready {
         ui.app.restore_queued(); // typed while the model was looked for, and meant for it
     }
@@ -65,7 +66,8 @@ pub(super) async fn change_model(ui: &mut Ui, host: &mut Host, name: &str) -> io
     if anew {
         host.new_session()?;
     }
-    use_model(ui, host, model);
+    // A sign-in brings a new list, which can say more about it.
+    use_model(ui, host, Model::find(&model.name()).unwrap_or(model));
     if anew {
         show_opening(ui, host);
     }
@@ -152,6 +154,9 @@ fn list_models(names: &[(&str, &str)], there: &[&str], used: &str) -> Vec<Item> 
 
 fn price(m: &Model) -> String {
     let end = m.retires.map_or_else(String::new, |day| format!("; out of service on {day}"));
+    if m.plan {
+        return format!("part of your plan{end}");
+    }
     if !m.has_price() {
         return format!("price not known here, so its costs are not counted{end}");
     }
@@ -230,26 +235,35 @@ pub(super) fn change_effort(ui: &mut Ui, host: &mut Host, level: &str) {
 /// What a change costs where it makes the cache useless.
 fn price_of_new_effort(model: &Model, context: u64) -> Option<String> {
     let (read, write) = model.cache_cost(context);
+    let more = if model.has_price() { format!(", about {} more", dollars(write - read)) } else { String::new() };
     (!model.effort_inside && context >= WORTH_A_WORD).then(|| {
         format!(
             "This model reads the effort at the beginning of a conversation, so the cache is probably lost: the next \
-             request may pay for all {} tokens again, about {} more.",
-            short(context),
-            dollars(write - read)
+             request may pay for all {} tokens again{more}.",
+            short(context)
         )
     })
 }
 
-/// Signs in. Whoever does that for the first time wants to use the provider.
+/// Signs in. Whoever does that wants to use the provider, so a model of it comes with that.
 pub(super) async fn log_in(ui: &mut Ui, host: &mut Host, name: &str) -> io::Result<()> {
     let Some(provider) = find_provider(host, name) else {
         list_providers(ui, host, "/login");
         return Ok(());
     };
-    if sign_in(ui, host, &*provider).await? {
-        use_first_of(ui, host, &*provider);
+    let model = model_there(provider.id(), &host.agent.model);
+    if sign_in(ui, host, &*provider, model.as_ref()).await?
+        && let Some(model) = model_there(provider.id(), &host.agent.model)
+    {
+        change_model(ui, host, &model.name()).await?;
     }
     Ok(())
+}
+
+/// What to use at a provider in the place of `used`: the same model, or else the one to begin with there.
+fn model_there(provider: &str, used: &Model) -> Option<Model> {
+    let theirs: Vec<Model> = models().into_iter().filter(|m| m.provider == provider).collect();
+    theirs.iter().find(|m| m.id == used.id).or(theirs.first()).copied()
 }
 
 pub(super) async fn log_out(ui: &mut Ui, host: &mut Host, name: &str) {
@@ -261,12 +275,25 @@ pub(super) async fn log_out(ui: &mut Ui, host: &mut Host, name: &str) {
     see_sign_ins(ui, host);
 }
 
-/// Asks for a sign-in. Says whether there is one now.
-async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::Result<bool> {
+/// Asks for a sign-in, to use `model` with it. Says whether there is one now.
+async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider, model: Option<&Model>) -> io::Result<bool> {
     let cancel = host.agent.cancel.clone();
+    model.iter().for_each(|model| ui.app.foresee(model, &host.agent.effort));
     ui.app.begin_wait("SIGNING IN");
-    let outcome = ui.drive(&mut host.feed, &cancel, host.accounts.sign_in(provider, &host.person)).await?;
+    let signing_in = async {
+        let mut outcome = host.accounts.sign_in(provider, &host.person).await;
+        // It may have others than are known here, and this tells whether the sign-in is good.
+        if let Some(Ok(said)) = &mut outcome
+            && let Err(why) = host.accounts.ask_for_models(provider).await
+        {
+            *said += &format!("\nIt did not say which models it has: {}", why.text);
+        }
+        outcome
+    };
+    let outcome = ui.drive(&mut host.feed, &cancel, signing_in).await?;
+    ui.app.withdraw_question();
     ui.app.end_turn(End::Done);
+    ui.app.sync(&host.agent);
     let there = see_sign_ins(ui, host);
     match &outcome {
         Some(Ok(said)) => ui.app.note("sign-in", said),
@@ -274,15 +301,6 @@ async fn sign_in(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) -> io::R
         None => {}
     }
     Ok(there.contains(&provider.id()))
-}
-
-/// Whoever signs in for the first time wants to use it.
-fn use_first_of(ui: &mut Ui, host: &mut Host, provider: &dyn Provider) {
-    if !see_sign_ins(ui, host).contains(&host.agent.model.provider)
-        && let Some(first) = models().into_iter().find(|m| m.provider == provider.id())
-    {
-        use_model(ui, host, first);
-    }
 }
 
 /// Looks up who there is a sign-in for. With several of them the status line says which one it is.
@@ -332,6 +350,28 @@ mod tests {
         let mut groups: Vec<_> = items.iter().map(|i| &i.group).collect();
         groups.dedup();
         assert_eq!(groups.len(), groups.iter().collect::<std::collections::HashSet<_>>().len());
+    }
+
+    #[test]
+    fn a_sign_in_brings_the_same_model_or_the_first_one() {
+        let there = |provider, used| model_there(provider, &Model::find(used).unwrap()).map(|m| m.name());
+        assert_eq!(there("chatgpt", "deepseek").as_deref(), Some("chatgpt:gpt-6.2-sol"));
+        assert_eq!(there("chatgpt", "openai:gpt-6-luna").as_deref(), Some("chatgpt:gpt-6-luna"));
+        assert_eq!(there("chatgpt", "chatgpt:astra").as_deref(), Some("chatgpt:gpt-6.3-astra"), "signed in again");
+        assert_eq!(there("nobody", "opus"), None);
+    }
+
+    #[test]
+    fn a_plan_has_no_prices() {
+        let find = |name: &str| Model::find(name).unwrap();
+        let (plan, paid) = (find("chatgpt:sol"), find("openai:sol"));
+        assert_eq!((plan.id, price(&plan)), (paid.id, "part of your plan".into()));
+        assert_eq!((name_to_keep(&plan), name_to_keep(&paid)), ("chatgpt:gpt-6.2-sol".into(), "gpt-6.2-sol".into()));
+        for model in [plan, paid] {
+            assert_eq!(find(&name_to_keep(&model)).provider, model.provider, "the next start pays in the same way");
+        }
+        let told = |model| price_of_new_effort(&model, 200_000);
+        assert!(told(plan).unwrap().ends_with("pay for all 200K tokens again.") && told(paid).is_none());
     }
 
     #[test]

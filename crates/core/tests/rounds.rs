@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use emptiness_core::message::{SAID, parts};
 use emptiness_core::provider::Provider;
+use emptiness_core::provider::chatgpt::ChatGpt;
 use emptiness_core::provider::claude::Claude;
 use emptiness_core::provider::deepseek::DeepSeek;
 use emptiness_core::provider::openai::OpenAi;
@@ -33,12 +34,15 @@ fn agent(
     let keys = serde_json::json!({
         "claude": key("c-key"), "deepseek": key("d-key"), "vercel": key("v-key"), "server": key("s-key"),
         "openai": key("o-key"),
+        "chatgpt": {"type": "oauth", "access": "plan-token", "refresh": "r", "expires": u32::MAX, "client": "o"},
     });
     std::fs::write(home.join("auth.json"), keys.to_string()).unwrap();
     let deepseek = DeepSeek::at(&format!("{url}/anthropic"));
     let (gateway, server) = (Arc::new(Vercel::at(url)), Arc::new(Server::at(url)));
     let openai = Arc::new(OpenAi::at(&format!("{url}/v1/")));
-    let accounts = Accounts::with(home, vec![Arc::new(Claude::at(url)), Arc::new(deepseek), openai, gateway, server]);
+    let chatgpt = Arc::new(ChatGpt::at(url, "http://localhost:9", home));
+    let claude = Arc::new(Claude::at(url));
+    let accounts = Accounts::with(home, vec![claude, Arc::new(deepseek), openai, chatgpt, gateway, server]);
     let mode = if Sandbox::supported() { Mode::Workspace } else { Mode::Yolo };
     let sandbox = Sandbox::new(mode, home, &session.cwd);
     let (tx, events) = unbounded_channel();
@@ -1694,6 +1698,53 @@ async fn openai_says_what_waiting_does_not_help() {
     assert!(!r.dir.join("never").exists());
     let after_cut = r.sent(4)["input"].to_string();
     assert!(after_cut.contains("not run: the reply ended in the middle of this call"));
+}
+
+#[tokio::test]
+async fn a_chatgpt_plan_gets_only_what_it_takes() {
+    let limit = r#"{"error": {"message": "You have reached your limit.", "code": "subscription_sharing_usage_limit_exceeded"}}"#;
+    let busy =
+        json!({"status": "failed", "error": {"code": "subscription_sharing_usage_unavailable", "message": "Not now."}});
+    let script = move |n, _: &Value| match n {
+        0 => now(vec![think("Easy."), bash("call_1", "greet", "echo hi")]),
+        1 => Answer::Ends(vec![think("Hm.")], busy.clone()),
+        2 => now(vec![say("Done.")]),
+        3 => now(vec![say("Again.")]),
+        4 => Answer::Error(429, limit),
+        _ => Answer::Error(403, r#"{"detail": "Not in this country."}"#),
+    };
+    let mut r = rig("plan", Box::new(script));
+    r.agent.model = Model::find("chatgpt:sol").unwrap();
+    r.agent.settings.retry_after = Duration::from_millis(1);
+    assert_eq!(r.agent.turn("greet me").await.unwrap(), End::Done, "a trouble of the moment is tried again");
+    let head = r.mock.heads.lock().unwrap()[0].to_lowercase();
+    assert!(head.starts_with("post /v1/responses ") && head.contains("authorization: bearer plan-token"), "{head}");
+    let (first, second) = (r.sent(0), r.sent(1));
+    assert!(head.contains(&format!("session-id: {}", first["prompt_cache_key"].as_str().unwrap())), "{head}");
+    let mut fields: Vec<_> = first.as_object().unwrap().keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["include", "input", "model", "prompt_cache_key", "reasoning", "store", "stream"]);
+    let tool = &first["input"][0];
+    assert_eq!((&tool["type"], &tool["tools"][0]["name"]), (&"additional_tools".into(), &"bash".into()));
+    assert_eq!(first["input"][1]["role"], "developer");
+    let sent = first["input"].as_array().unwrap();
+    assert_eq!(second["input"].as_array().unwrap()[..sent.len()], sent[..], "so that the cache has it");
+    assert!(!second.to_string().contains("prompt_cache_breakpoint"));
+
+    r.agent.effort = "low".into();
+    r.agent.turn("again").await.unwrap();
+    let third = r.sent(3);
+    assert!(third["reasoning"]["effort"] == "low" && !third.to_string().contains("configuration_update"));
+    assert_eq!(r.agent.meter().cost, 0.0);
+
+    let mut why = Vec::new();
+    for _ in 0..2 {
+        let End::Stopped { why: this, .. } = r.agent.turn("go").await.unwrap() else { panic!("it goes on") };
+        why.push(this);
+    }
+    assert!(why[0].contains("reached your limit.\nWhat is left of your plan: https://chatgpt.com/"), "{why:?}");
+    assert!(why[1].contains("Not in this country."), "{why:?}");
+    assert_eq!(r.mock.requests.lock().unwrap().len(), 6, "waiting does not help");
 }
 
 #[tokio::test]

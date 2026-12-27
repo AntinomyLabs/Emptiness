@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod clipboard;
 mod commands;
 mod diff;

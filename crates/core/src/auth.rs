@@ -13,15 +13,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::ask::Person;
-use crate::keychain::Keychain;
+use crate::keychain::{Keychain, ROOM};
 use crate::provider::{self, Failure, Model, Provider, SignIn};
 
 /// A token with less time left than this is renewed before it is used.
 const MARGIN_S: u64 = 300;
 /// How long to wait for another process that is changing the file.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// A sign-in of more letters than this gets items of its own in the Keychain.
+const LONG: usize = 500;
+/// How often to look for a sign-in that another process is writing.
+const LOOKS: usize = 20;
 
 /// Text that must not end up in a log or an error message.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +94,50 @@ pub enum Key {
 /// also when the file in it is replaced.
 pub const FOLDER: &str = "sign-ins";
 
+/// What stands among the sign-ins in the Keychain for one that is too long to be there itself, as tokens are: how many
+/// items of its own it has, and how to know that they belong together.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Apart {
+    items: usize,
+    sum: String,
+}
+
+impl Apart {
+    fn of(v: &Value) -> Option<Self> {
+        Self::deserialize(v).ok()
+    }
+
+    /// Writes a sign-in into items of its own.
+    fn write(keychain: &Keychain, provider: &str, text: &str) -> io::Result<Self> {
+        let (mut items, mut rest) = (0, text);
+        while !rest.is_empty() {
+            let (piece, after) = rest.split_at(rest.floor_char_boundary(ROOM));
+            (items, rest) = (items + 1, after);
+            keychain.beside(&format!("{provider} {items}")).write(piece)?;
+        }
+        Ok(Self { items, sum: sum(text) })
+    }
+
+    /// `None` when they do not belong together: another process is writing them.
+    fn read(&self, keychain: &Keychain, provider: &str) -> io::Result<Option<String>> {
+        let mut text = String::new();
+        for n in 1..=self.items {
+            text += &keychain.beside(&format!("{provider} {n}")).read()?.unwrap_or_default();
+        }
+        Ok(Some(text).filter(|text| sum(text) == self.sum))
+    }
+
+    /// Removes the items after the first `kept`.
+    fn remove(&self, keychain: &Keychain, provider: &str, kept: usize) -> io::Result<()> {
+        (kept + 1..=self.items).try_for_each(|n| keychain.beside(&format!("{provider} {n}")).remove())
+    }
+}
+
+fn sum(text: &str) -> String {
+    Sha256::digest(text).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The sign-ins, one for each provider: in the Keychain, or where there is none in `auth.json`, which nobody else can
 /// read. Every change reads them again under a lock, so that two processes cannot undo each other's.
 #[derive(Debug, Clone)]
@@ -110,7 +159,7 @@ impl Store {
         let store = Self { home: home.into(), path, before, keychain };
         // A file from an earlier version moves. If that fails it stays, and is read as before.
         if store.before.exists() || store.keychain.is_some() && store.path.exists() {
-            let _ = store.load().and_then(|all| store.save(&all));
+            let _ = store.load().and_then(|mut all| store.save(&mut all));
         }
         store
     }
@@ -143,8 +192,15 @@ impl Store {
         Ok(all)
     }
 
-    fn save(&self, all: &Map<String, Value>) -> io::Result<()> {
+    /// What gets items of its own is replaced in `all` by what stands there for it.
+    fn save(&self, all: &mut Map<String, Value>) -> io::Result<()> {
         if let Some(keychain) = &self.keychain {
+            for (provider, v) in all.iter_mut() {
+                let text = v.to_string();
+                if text.len() > LONG {
+                    *v = serde_json::to_value(Apart::write(keychain, provider, &text)?)?;
+                }
+            }
             if all.is_empty() {
                 keychain.remove()?
             } else {
@@ -162,10 +218,20 @@ impl Store {
     }
 
     pub fn read(&self, provider: &str) -> io::Result<Option<Credential>> {
-        let Some(v) = self.load()?.remove(provider) else { return Ok(None) };
         // Without the reason: it could quote what it failed on.
-        let unknown = |_| io::Error::other(format!("the sign-in for {provider} in {} is not valid", self.place()));
-        serde_json::from_value(v).map(Some).map_err(unknown)
+        let unknown = || io::Error::other(format!("the sign-in for {provider} in {} is not valid", self.place()));
+        for _ in 0..LOOKS {
+            let Some(v) = self.load()?.remove(provider) else { return Ok(None) };
+            let whole = match (&self.keychain, Apart::of(&v)) {
+                (Some(keychain), Some(apart)) => apart.read(keychain, provider)?,
+                _ => return serde_json::from_value(v).map(Some).map_err(|_| unknown()),
+            };
+            if let Some(text) = whole {
+                return serde_json::from_str(&text).map(Some).map_err(|_| unknown());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(unknown())
     }
 
     /// Keeps `credential` for `provider`, or forgets the one there is.
@@ -178,11 +244,16 @@ impl Store {
 
     fn put(&self, provider: &str, credential: Option<&Credential>) -> io::Result<()> {
         let mut all = self.load()?;
-        match credential {
+        let before = match credential {
             Some(c) => all.insert(provider.into(), serde_json::to_value(c)?),
             None => all.remove(provider),
         };
-        self.save(&all)
+        self.save(&mut all)?;
+        if let (Some(keychain), Some(old)) = (&self.keychain, before.as_ref().and_then(Apart::of)) {
+            let kept = all.get(provider).and_then(Apart::of).map_or(0, |new| new.items);
+            old.remove(keychain, provider, kept)?;
+        }
+        Ok(())
     }
 
     /// Held until the file is dropped. Beside `auth.json`, because that one is replaced with every change.
@@ -308,34 +379,44 @@ impl Accounts {
                 Ok(Auth { key: Key::Bearer(token.access), source: "stored sign-in".into() })
             }
             None => provider.ambient().ok_or_else(|| {
-                let (name, variable) = (provider.name(), provider.variable());
-                Failure::signed_out(format!("not signed in to {name}, and {variable} is not set"))
+                let unset = provider.variable().map(|variable| format!(", and {variable} is not set"));
+                Failure::signed_out(format!("not signed in to {}{}", provider.name(), unset.unwrap_or_default()))
             }),
         }
     }
 
-    /// One process renews, under the lock; the others find its token when they get there. A renewal that has begun is
-    /// not given up, because the old token may already be worthless.
+    /// One process renews, under the lock; the others find its token when they get there. A renewal that has begun goes
+    /// on also when nobody waits for it any more, because the old token may already be worthless.
     async fn renew(&self, provider: &dyn Provider) -> Result<Option<Credential>, Failure> {
         let broken = |e: io::Error| Failure::fatal(e.to_string());
-        let _lock = self.store.lock().await.map_err(broken)?;
+        let lock = self.store.lock().await.map_err(broken)?;
         let current = self.store.read(provider.id()).map_err(broken)?;
         let Some(Credential::Oauth(old)) =
             current.as_ref().filter(|c| matches!(c, Credential::Oauth(t) if t.runs_out()))
         else {
             return Ok(current);
         };
-        let new = Credential::Oauth(provider.renew(old).await?);
-        self.store.put(provider.id(), Some(&new)).map_err(broken)?;
-        Ok(Some(new))
+        let (renewal, store, id) = (provider.renew(old.clone()), self.store.clone(), provider.id());
+        let renewed = tokio::spawn(async move {
+            let _lock = lock;
+            let new = Credential::Oauth(renewal.await?);
+            store.put(id, Some(&new)).map_err(broken)?;
+            Ok(Some(new))
+        });
+        renewed.await.map_err(|e| Failure::fatal(e.to_string()))?
     }
 
     /// Signs in and says how it went. `None` when the person thought better of it.
     pub async fn sign_in(&self, provider: &dyn Provider, person: &Person) -> Option<Result<String, String>> {
-        match provider.sign_in(person).await {
+        let outcome = match self.store.read(provider.id()) {
+            Ok(Some(Credential::Oauth(before))) => provider.sign_in_again(person, &before).await,
+            _ => provider.sign_in(person).await,
+        };
+        match outcome {
             SignIn::Done(credential) => {
                 let kept = self.store.write(provider.id(), Some(&credential)).await;
-                let mut said = format!("Signed in to {}. The key is in {}.", provider.name(), self.store.place());
+                let what = if matches!(credential, Credential::ApiKey { .. }) { "key" } else { "sign-in" };
+                let mut said = format!("Signed in to {}. The {what} is in {}.", provider.name(), self.store.place());
                 if let Some(there) = for_elsewhere(provider) {
                     said += &format!("\n{} is used before it, as the environment names another server.", there.source);
                 }
@@ -350,11 +431,17 @@ impl Accounts {
     /// Forgets the stored sign-in and says what is left.
     pub async fn sign_out(&self, provider: &dyn Provider) -> Result<String, String> {
         let still = provider.ambient().map(|auth| format!("\nStill signed in through {}.", auth.source));
-        let still = still.unwrap_or_default();
-        if !self.store.read(provider.id()).map_or(true, |c| c.is_some()) {
+        let mut still = still.unwrap_or_default();
+        let stored = self.store.read(provider.id());
+        if matches!(stored, Ok(None)) {
             return Err(format!("There is no stored sign-in.{still}"));
         }
         self.store.write(provider.id(), None).await.map_err(|e| e.to_string())?;
+        if let Ok(Some(Credential::Oauth(token))) = stored
+            && let Err(why) = provider.sign_out(&token).await
+        {
+            still += &format!("\n{} could not be told, so it still knows of it: {}", provider.name(), why.text);
+        }
         Ok(format!("The stored sign-in is gone.{still}"))
     }
 }

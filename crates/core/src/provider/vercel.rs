@@ -70,8 +70,8 @@ impl Provider for Vercel {
         "Vercel AI Gateway"
     }
 
-    fn variable(&self) -> &'static str {
-        VARIABLE
+    fn variable(&self) -> Option<&'static str> {
+        Some(VARIABLE)
     }
 
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {

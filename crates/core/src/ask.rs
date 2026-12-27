@@ -10,6 +10,8 @@ pub struct Question {
     pub text: String,
     /// A command the question is about. It has to be shown whole.
     pub command: Option<String>,
+    /// A page to open in the person's browser. It is answered there, or with a line of text as if there were no choices.
+    pub link: Option<String>,
     /// A key and what it stands for. Without any, the answer is a line of text that must not be shown.
     pub choices: Vec<(char, String)>,
     /// Dropping it counts as no answer.
@@ -37,12 +39,18 @@ impl Person {
         choices: &[(char, &str)],
     ) -> Option<char> {
         let choices = choices.iter().map(|c| (c.0, c.1.to_string())).collect();
-        self.ask(title, text, command, choices).await?.chars().next()
+        self.ask(title, text, command, None, choices).await?.chars().next()
     }
 
     pub async fn secret(&self, title: &str, text: &str) -> Option<String> {
-        let line = self.ask(title, text, None, Vec::new()).await?;
+        let line = self.ask(title, text, None, None, Vec::new()).await?;
         Some(line.trim().to_string()).filter(|l| !l.is_empty())
+    }
+
+    /// Sends the person to a page. Returns what they bring back from there. Usually the page answers itself, and then
+    /// whoever asked stops waiting for this.
+    pub async fn open(&self, title: &str, text: &str, link: &str) -> Option<String> {
+        self.ask(title, text, None, Some(link), Vec::new()).await
     }
 
     async fn ask(
@@ -50,11 +58,13 @@ impl Person {
         title: &str,
         text: &str,
         command: Option<&str>,
+        link: Option<&str>,
         choices: Vec<(char, String)>,
     ) -> Option<String> {
         let (answer, answered) = oneshot::channel();
-        let (title, text, command) = (title.to_string(), text.to_string(), command.map(str::to_string));
-        self.0.as_ref()?.send(Question { title, text, command, choices, answer }).ok()?;
+        let (title, text) = (title.to_string(), text.to_string());
+        let (command, link) = (command.map(str::to_string), link.map(str::to_string));
+        self.0.as_ref()?.send(Question { title, text, command, link, choices, answer }).ok()?;
         answered.await.ok()
     }
 }

@@ -14,6 +14,8 @@ use crate::menu::{Item, Menu};
 /// How long the keys must have been quiet before one of them answers a question. Someone who is typing when the
 /// question comes up must not agree to it by accident.
 pub(super) const TYPING_GUARD: Duration = Duration::from_millis(600);
+/// What can be done about a page that somebody is sent to, with the keys for it.
+const ABOUT_A_PAGE: [(char, &str); 2] = [('c', "copy the address"), ('o', "open the page again")];
 /// How much of the title and the reason is shown again above the choices.
 const SHOWN_AGAIN: usize = 5;
 
@@ -33,8 +35,11 @@ pub(super) struct OpenQuestion {
 
 impl OpenQuestion {
     pub(super) fn new(question: Question, rows: usize) -> Self {
-        let items = question.choices.iter().map(|c| Item::new(choice(c), "", ""));
-        let menu = Menu::new(items.collect());
+        let mut items: Vec<_> = question.choices.iter().map(|c| Item::new(choice(c.0, &c.1), "", "")).collect();
+        if question.link.is_some() {
+            items.extend(ABOUT_A_PAGE.map(|(key, label)| Item::new(choice(key, label), "", "")));
+        }
+        let menu = Menu::new(items);
         let last_key = Instant::now();
         Self { question, rows, menu, last_key, navigated: false, typed: String::new(), in_sight: false }
     }
@@ -89,6 +94,16 @@ impl OpenQuestion {
         Some((title, said))
     }
 
+    /// The page that it sends the person to.
+    fn link(&self) -> Option<String> {
+        self.question.link.clone()
+    }
+
+    /// Whoever asked does not wait for the answer any more.
+    fn is_over(&self) -> bool {
+        self.question.answer.is_closed()
+    }
+
     /// The answer is a line that must not be shown, not one of several choices.
     pub(super) fn is_secret(&self) -> bool {
         self.question.choices.is_empty()
@@ -121,6 +136,9 @@ impl OpenQuestion {
         let typed = self.typed.chars().count().min(width.saturating_sub(INDENT + 1));
         let line = Line::of("› ", Ink::Full);
         let line = match typed {
+            0 if self.question.link.is_some() => {
+                line.with("Waiting for your browser, or for the address of its last page", Ink::Dim)
+            }
             0 => line.with("Paste it here, then press enter", Ink::Dim),
             _ => line.with("•".repeat(typed), Ink::Full),
         };
@@ -132,7 +150,7 @@ impl OpenQuestion {
     /// what.
     pub(super) fn lines(&self, width: usize, room: usize, esc: Option<&str>) -> Vec<Line> {
         let mut lines = vec![Line::new()];
-        if self.is_secret() {
+        if self.is_secret() && self.question.link.is_none() {
             lines.push(esc.map_or_else(to_answer, |esc| indent().with(esc, Ink::Dim)));
             return lines;
         }
@@ -162,10 +180,18 @@ impl<W: Write> App<W> {
         (self.picker, self.show_keys) = (None, false);
         let lines = body(&question, self.width);
         let rows = lines.len();
+        self.page = question.link.clone();
         self.show(lines);
         self.notify("Emptiness has a question");
         self.show_end();
         self.question = Some(OpenQuestion::new(question, rows));
+    }
+
+    /// Takes a question back whose answer came another way.
+    pub fn withdraw_question(&mut self) {
+        if self.question.take_if(|asked| asked.is_over()).is_some() {
+            self.clear();
+        }
     }
 
     /// A key while a question is open.
@@ -180,6 +206,13 @@ impl<W: Write> App<W> {
                 return self.clear();
             }
             KeyCode::Char('u') if ctrl => asked.typed.clear(),
+            KeyCode::Up if asked.link().is_some() => asked.menu.go(-1),
+            KeyCode::Down if asked.link().is_some() => asked.menu.go(1),
+            // An address is pasted, never typed.
+            KeyCode::Char(c) if asked.link().is_some() && !ctrl => self.do_with_page(&asked, c),
+            KeyCode::Enter if asked.link().is_some() && asked.typed.is_empty() => {
+                self.do_with_page(&asked, ABOUT_A_PAGE[asked.menu.row()].0);
+            }
             KeyCode::Char(c) if secret && !ctrl => asked.typed.push(c),
             KeyCode::Backspace if secret => drop(asked.typed.pop()),
             KeyCode::Enter if secret => {
@@ -197,6 +230,17 @@ impl<W: Write> App<W> {
             }
         }
         self.question = Some(asked);
+    }
+}
+
+impl<W: Write> App<W> {
+    /// One of [`ABOUT_A_PAGE`], by its key.
+    fn do_with_page(&mut self, asked: &OpenQuestion, key: char) {
+        match key.to_ascii_lowercase() {
+            'c' => self.marked = asked.link(),
+            'o' => self.page = asked.link(),
+            _ => {}
+        }
     }
 }
 
@@ -237,6 +281,6 @@ fn start(command: &str) -> String {
     if short.len() < command.trim().len() { short + "…" } else { short }
 }
 
-fn choice((key, label): &(char, String)) -> String {
+fn choice(key: char, label: &str) -> String {
     format!("({}) {label}", key.to_ascii_uppercase())
 }

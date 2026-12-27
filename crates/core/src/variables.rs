@@ -21,7 +21,7 @@ pub fn sign_ins() -> Vec<(OsString, OsString)> {
 /// among the providers.
 fn owners() -> Vec<String> {
     let providers = provider::all();
-    let keys = providers.iter().map(|p| p.variable()).chain([server::VARIABLE, search::VARIABLE]);
+    let keys = providers.iter().filter_map(|p| p.variable()).chain([server::VARIABLE, search::VARIABLE]);
     keys.filter_map(|key| key.strip_suffix("_API_KEY")).map(str::to_string).collect()
 }
 

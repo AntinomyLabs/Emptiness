@@ -44,6 +44,7 @@ pub(super) const DEEPSEEK: Model = Model {
     retires: None,
     deputy: None,
     long_from: None,
+    plan: false,
 };
 
 /// The prices are those outside the peak hours. Writing to the cache costs nothing extra.
@@ -96,8 +97,8 @@ impl Provider for DeepSeek {
         "DeepSeek"
     }
 
-    fn variable(&self) -> &'static str {
-        VARIABLE
+    fn variable(&self) -> Option<&'static str> {
+        Some(VARIABLE)
     }
 
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {

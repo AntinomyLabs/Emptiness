@@ -22,7 +22,7 @@ const URL: &str = "https://api.openai.com";
 const OTHER_URL: &str = "OPENAI_BASE_URL";
 
 /// What the models have in common.
-const OPENAI: Model = Model {
+pub(super) const OPENAI: Model = Model {
     id: "",
     provider: ID,
     window: 1_050_000,
@@ -43,6 +43,7 @@ const OPENAI: Model = Model {
     retires: None,
     deputy: None,
     long_from: Some(272_000),
+    plan: false,
 };
 
 /// The first is the one to begin with. Older ones are left out: they cost more, or can do less.
@@ -82,8 +83,8 @@ impl Provider for OpenAi {
         "OpenAI"
     }
 
-    fn variable(&self) -> &'static str {
-        VARIABLE
+    fn variable(&self) -> Option<&'static str> {
+        Some(VARIABLE)
     }
 
     fn sign_in<'a>(&'a self, person: &'a Person) -> BoxFuture<'a, SignIn> {
@@ -146,7 +147,7 @@ fn refuses_summaries(failure: &Failure) -> bool {
 }
 
 /// Whether a model is one of those here, or a newer one of the same line, which takes the same requests.
-fn is_current(id: &str) -> bool {
+pub(super) fn is_current(id: &str) -> bool {
     let Some((version, line)) = version_and_line(id) else { return false };
     MODELS.iter().filter_map(|m| version_and_line(m.id)).any(|known| known.1 == line && known.0 <= version)
 }

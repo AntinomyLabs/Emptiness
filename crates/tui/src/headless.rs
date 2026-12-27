@@ -63,7 +63,10 @@ pub async fn headless(mut host: Host, mut message: String) -> Result<(), String>
         End::Done => {
             print_out(&host.agent.last_answer().unwrap_or_default())?;
             let m = host.agent.meter();
-            say(&format!("[{} rounds, {} tokens of context, {}]", m.round, short(m.context), dollars(m.cost)));
+            let model = &host.agent.model;
+            let plan = (model.plan && m.cost == 0.0).then(|| format!("{} plan", model.provider));
+            let cost = plan.unwrap_or_else(|| dollars(m.cost));
+            say(&format!("[{} rounds, {} tokens of context, {cost}]", m.round, short(m.context)));
             let running = host.agent.running();
             if !running.is_empty() {
                 say(&format!("[still running: {running}]"));
