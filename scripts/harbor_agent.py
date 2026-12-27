@@ -31,7 +31,8 @@ from harbor.models.trial.config import TrialConfig
 from harbor.models.trajectories import Trajectory
 
 PROGRAMS = Path(__file__).resolve().parent.parent / "target" / "linux"
-LONGEST_TEXT = 20_000
+# More than the model is shown of an output, which is 32,000 bytes: the record has all that the model saw.
+LONGEST_TEXT = 40_000
 # What the start of the program takes of the agent's time.
 START = 10
 OWN = "EMPTINESS_SERVER"
