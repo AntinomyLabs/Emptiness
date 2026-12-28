@@ -64,9 +64,10 @@ export EMPTINESS_SERVER_MODEL=zai-org/GLM-5.3-Flash
 export EMPTINESS_SERVER_API_KEY=...            # any word, if the server wants none
 export EMPTINESS_SERVER_WINDOW=200000          # the size of its context, in tokens
 export EMPTINESS_SERVER_MAX_TOKENS=32000       # its longest reply, thoughts included
+export EMPTINESS_SERVER_IMAGES=off             # only if the model cannot see images
 ```
 
-It is then the model Emptiness starts with. The last two may be left out if these numbers fit. Prices are not known there, so the cost stays at $0.00, and images are not sent.
+It is then the model Emptiness starts with. The window and the longest reply may be left out if these numbers fit. Prices are not known there, so the cost stays at $0.00.
 
 When a safety classifier of Claude declines a request, an older Claude model answers for the rest of the turn, and a line says which one. Some refusals are meant to stand, and end the turn.
 

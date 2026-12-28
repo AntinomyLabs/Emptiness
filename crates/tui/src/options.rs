@@ -46,7 +46,8 @@ sign in:  /login, also with ChatGPT to use your plan, or set ANTHROPIC_API_KEY,
 search:   works without a key, a few at a time; PARALLEL_API_KEY allows more
 server:   any other that speaks the Claude Messages format: EMPTINESS_SERVER_URL,
           EMPTINESS_SERVER_MODEL and EMPTINESS_SERVER_API_KEY, and for the model
-          EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens)
+          EMPTINESS_SERVER_WINDOW and EMPTINESS_SERVER_MAX_TOKENS (in tokens), and
+          EMPTINESS_SERVER_IMAGES=off if it cannot see images
 also:     EMPTINESS_MODEL, EMPTINESS_EFFORT, EMPTINESS_SANDBOX, EMPTINESS_HOME,
           EMPTINESS_THEME=light|dark, EMPTINESS_MOTION=off,
           EMPTINESS_KEEP_CACHE=off (or seconds, 240), EMPTINESS_CONTEXT (how large

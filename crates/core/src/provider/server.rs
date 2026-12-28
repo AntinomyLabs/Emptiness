@@ -15,7 +15,7 @@ use crate::auth::{Auth, Key};
 const ID: &str = "server";
 pub const VARIABLE: &str = "EMPTINESS_SERVER_API_KEY";
 
-/// What to assume where nothing was said. It sees no pictures, because one that cannot refuses the whole request.
+/// What to assume where nothing was said.
 const UNKNOWN: Model = Model {
     provider: ID,
     window: 200_000,
@@ -23,7 +23,6 @@ const UNKNOWN: Model = Model {
     peak_hours: &[],
     efforts: &EFFORTS,
     thinks_aloud: false,
-    sees: false,
     ..DEEPSEEK
 };
 
@@ -59,8 +58,14 @@ fn read(set: impl Fn(&str) -> Option<String>) -> Result<Option<Named>, String> {
         return Err("EMPTINESS_SERVER_MAX_TOKENS has to be less than EMPTINESS_SERVER_WINDOW".into());
     }
     let max_tokens = u32::try_from(longest).map_err(|_| "EMPTINESS_SERVER_MAX_TOKENS is too large")?;
+    // A model that cannot see refuses the whole request, so there has to be a way to send it none.
+    let sees = match set("EMPTINESS_SERVER_IMAGES").as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err("EMPTINESS_SERVER_IMAGES is off, if the model cannot see images, or on".into()),
+    };
     let url = address(&url).to_string();
-    Ok(Some(Named { url, model: Model { id: forever(&model), window, max_tokens, ..UNKNOWN } }))
+    Ok(Some(Named { url, model: Model { id: forever(&model), window, max_tokens, sees, ..UNKNOWN } }))
 }
 
 pub struct Server {
@@ -141,16 +146,18 @@ mod tests {
         let (url, model) = (("URL", "http://localhost:8000/v1/"), ("MODEL", "zai-org/GLM-5.3-Flash"));
         let usual = told(&[url, model]).unwrap().unwrap();
         assert_eq!((&*usual.url, usual.model.id), ("http://localhost:8000", "zai-org/GLM-5.3-Flash"));
-        assert_eq!((usual.model.window, usual.model.max_tokens), (200_000, 32_000));
-        let other = told(&[url, model, ("WINDOW", "262144"), ("MAX_TOKENS", "65536")]).unwrap().unwrap().model;
-        assert_eq!((other.window, other.max_tokens, other.has_price()), (262_144, 65_536, false));
+        assert_eq!((usual.model.window, usual.model.max_tokens, usual.model.sees), (200_000, 32_000, true));
+        let more = [url, model, ("WINDOW", "262144"), ("MAX_TOKENS", "65536"), ("IMAGES", "off")];
+        let other = told(&more).unwrap().unwrap().model;
+        assert_eq!((other.window, other.max_tokens, other.sees, other.has_price()), (262_144, 65_536, false, false));
         assert_eq!(told(&[url, model, ("WINDOW", "32768")]).unwrap().unwrap().model.max_tokens, 16_384);
     }
 
     #[test]
     fn what_makes_no_sense_is_said_at_once() {
         let (url, model) = (("URL", "http://localhost:8000"), ("MODEL", "m"));
-        for wrong in [vec![url], vec![model], vec![url, model, ("WINDOW", "200k")], vec![url, model, ("WINDOW", "0")]] {
+        let but = |name, value| vec![url, model, (name, value)];
+        for wrong in [vec![url], vec![model], but("WINDOW", "200k"), but("WINDOW", "0"), but("IMAGES", "yes")] {
             assert!(told(&wrong).unwrap_err().contains("EMPTINESS_SERVER_"), "{wrong:?}");
         }
         assert!(told(&[url, model, ("WINDOW", "1000"), ("MAX_TOKENS", "1000")]).is_err());
