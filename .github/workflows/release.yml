@@ -1,0 +1,100 @@
+# Makes a release of a pushed tag such as v0.1.4: tests it, builds the three programs, publishes them, and takes the
+# formula of Homebrew to them. The first line of the tag's message is the title, the rest is the text.
+# Started by hand, it only tests and builds.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag fits the version and has a text
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml || { echo "Cargo.toml has another version"; exit 1; }
+          git fetch -q --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ] || { echo "The tag has no message: git tag -a"; exit 1; }
+          [ -n "$(git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME")" ] || { echo "The message has only a title"; exit 1; }
+
+  test:
+    needs: check
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: check
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      matrix:
+        include:
+          - { system: linux, os: ubuntu-latest }
+          - { system: macos, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: ./scripts/build-${{ matrix.system }}.sh
+      - name: Collect the programs
+        run: |
+          mkdir programs
+          if [ "$RUNNER_OS" = Linux ]; then
+            for arch in x86_64 aarch64; do cp "target/linux/emptiness-$arch" "programs/emptiness-linux-$arch"; done
+            programs/emptiness-linux-x86_64 --version
+          else
+            cp target/macos/emptiness-macos-aarch64 programs/
+            programs/emptiness-macos-aarch64 --version
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: programs/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch -q --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
+          (cd programs && sha256sum emptiness-linux-aarch64 emptiness-linux-x86_64 emptiness-macos-aarch64 > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" programs/* --verify-tag --notes-file notes.md \
+            --title "$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")"
+
+  homebrew:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: AntinomyLabs/homebrew-tap
+          # May write to that repository, and to no other.
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+      - name: Take the formula to this version
+        run: |
+          ./update.sh "${GITHUB_REF_NAME#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -q -am "[feat] Emptiness ${GITHUB_REF_NAME#v}"
+          git push
