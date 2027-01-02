@@ -297,14 +297,7 @@ To build programs for Linux that run on any distribution, for `x86_64` and `aarc
 
 The programs for Linux end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
 
-GitHub runs the tests on macOS and Linux for every push to `main` and every pull request. To make a release, set the version in `Cargo.toml` and push it with a tag. The first line of the tag's message is the title of the release, the rest its text:
-
-```shell
-git tag -a v0.1.4 -F notes.md --cleanup=verbatim
-git push origin main v0.1.4
-```
-
-The programs are then built, published and given to Homebrew, if the tests pass.
+GitHub runs the tests on macOS and Linux for every push to `main` and every pull request. A release is made there too: under Actions, Release, "Run workflow", choose `patch`, `minor` or `major`. If the tests pass, the version goes up, and the programs are built and published.
 
 [`scripts/harbor_agent.py`](scripts/harbor_agent.py) runs them on the tasks of a benchmark with [Harbor](https://docs.harborframework.com). It says how.
 
