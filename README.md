@@ -221,6 +221,7 @@ Good to know:
 - On macOS, Chromium without a window works inside the sandbox, so the agent can test a page and take pictures of it with Playwright without asking. Chrome and other browsers need to leave it.
 - Docker does not work inside the sandbox.
 - On Linux, commands share processes of their own: they can end what an earlier command left running, but see none of your programs. Without the network they share a localhost of their own as well: they reach the servers that commands started, but none of yours, and you cannot reach theirs. No single program can be let out. Bubblewrap cannot keep a command from making files that are not there yet: a repository where the workspace has none, a submodule, or a `commondir` that points git elsewhere. Git would take settings from those.
+- On Linux, commands cannot use Unix sockets, which could lead out of the sandbox. Python 3.14 and newer uses them for `multiprocessing`, unless a program asks for the start method `fork`; otherwise it needs to leave the sandbox.
 
 ## Editing files
 

@@ -103,7 +103,8 @@ async fn work_in_the_workspace_is_not_hindered() {
             "cat $PLACE/outside/file",
             "echo '{}' > $PLACE/home/sessions/one/new && mv $PLACE/home/sessions/one/new $PLACE/home/sessions/one/transcript.json",
             "echo x > \"$GOCACHE/probe\"",
-            "python3 -c 'import multiprocessing as m; m.Pool(2).map(abs, [1])'",
+            // Since Python 3.14 another way is the usual one on Linux. It needs Unix sockets, which are closed there.
+            "python3 -c 'import multiprocessing as m; m.get_context(\"fork\").Pool(2).map(abs, [1])'",
             "echo 'int main(){return 0;}' > m.c && cc m.c -o m && ./m",
         ],
     )
