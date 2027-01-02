@@ -17,7 +17,13 @@ The idea comes from [FreeHand](https://github.com/microsoft/FreeHand) by Microso
 
 ## Quickstart
 
-On Linux, take the program from the [latest release](https://github.com/AntinomyLabs/Emptiness/releases/latest). It runs on any distribution that has bash:
+With [Homebrew](https://brew.sh), on Macs with Apple silicon and on Linux:
+
+```shell
+brew install antinomylabs/tap/emptiness
+```
+
+Without it, on Linux, take the program from the [latest release](https://github.com/AntinomyLabs/Emptiness/releases/latest). It runs on any distribution that has bash:
 
 ```shell
 mkdir -p ~/.local/bin
@@ -25,7 +31,7 @@ curl -fL "https://github.com/AntinomyLabs/Emptiness/releases/latest/download/emp
 chmod +x ~/.local/bin/emptiness
 ```
 
-On macOS, or to build it yourself, install it with Rust 1.94.1 or newer:
+On other Macs, or to build it yourself, install it with Rust 1.94.1 or newer:
 
 ```shell
 cargo install --locked --git https://github.com/AntinomyLabs/Emptiness emptiness
@@ -35,8 +41,10 @@ Start it in the directory you want to work in:
 
 ```shell
 cd /path/to/project
-emptiness
+emp
 ```
+
+Without Homebrew, the command is `emptiness`.
 
 On Linux the sandbox is bubblewrap: install the package `bubblewrap` first. Without it, Emptiness starts only with `--yolo`, and then commands have all of your permissions.
 
@@ -285,7 +293,9 @@ To build programs for Linux that run on any distribution, for `x86_64` and `aarc
 ./scripts/build-linux.sh
 ```
 
-They end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
+`./scripts/build-macos.sh` builds the one for Macs with Apple silicon, on such a Mac.
+
+The programs for Linux end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
 
 [`scripts/harbor_agent.py`](scripts/harbor_agent.py) runs them on the tasks of a benchmark with [Harbor](https://docs.harborframework.com). It says how.
 
