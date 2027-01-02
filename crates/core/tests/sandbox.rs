@@ -182,11 +182,13 @@ async fn commands_share_processes_and_a_localhost_of_their_own() {
 async fn commands_see_no_other_programs() {
     let p = place("programs", Mode::Workspace);
     let mut other = Plain::new("sleep").arg("98.7654").spawn().unwrap();
-    let list = "pwd; cat /proc/[0-9]*/cmdline | tr '\\0' ' '; echo; [ $(basename $(readlink /proc/self)) -lt 1000 ]";
+    let list = "pwd; cat /proc/[0-9]*/cmdline | tr '\\0' ' '; echo; readlink /proc/self/ns/pid";
+    let ours = std::fs::read_link("/proc/self/ns/pid").unwrap();
     for access in [None, Some(Access::Network)] {
         let (own, text) = p.run(list, access).await;
         assert!(own && text.contains("read -r _"), "it sees the processes it shares: {text}");
         assert!(!text.contains("98.7654"), "a program of the person: {text}");
+        assert!(!text.contains(ours.to_str().unwrap()), "its processes are not those of the person: {text}");
         assert!(text.starts_with(&format!("{}\n", p.dir.join("work").display())), "it is where it was started: {text}");
     }
     // The processes that hold the others up see all files as they are: nobody gets there through them.

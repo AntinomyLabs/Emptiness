@@ -230,6 +230,8 @@ mod tests {
         }
     }
 
+    /// Only macOS lets single programs out of the sandbox.
+    #[cfg(target_os = "macos")]
     #[test]
     fn only_programs_that_make_sense_are_offered() {
         let dir = real(&std::env::temp_dir()).join(format!("emptiness-programs-{}", std::process::id()));
