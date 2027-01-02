@@ -298,7 +298,7 @@ To build programs for Linux that run on any distribution, for `x86_64` and `aarc
 
 The programs for Linux end up in `target/linux`, and need only bash to be installed where they run. Without git, `/undo` is not available.
 
-GitHub runs the tests on macOS and Linux for every push to `main` and every pull request. A release is made there too: under Actions, Release, "Run workflow", choose `patch`, `minor` or `major`. If the tests pass, the version goes up, and the programs are built and published.
+GitHub runs the tests on macOS and Linux for every push to `main` and every pull request. A release is made there too: under Actions, Release, "Run workflow", choose `patch`, `minor` or `major`. If the tests pass, the version goes up, and the programs are built, published and given to Homebrew.
 
 [`scripts/harbor_agent.py`](scripts/harbor_agent.py) runs them on the tasks of a benchmark with [Harbor](https://docs.harborframework.com). It says how.
 

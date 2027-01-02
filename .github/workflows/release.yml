@@ -1,5 +1,5 @@
 # Makes a release, started by hand: "Run workflow", and how far the version goes up. If the tests pass, the version is set
-# and tagged, and the programs for Linux and macOS are built and published.
+# and tagged, the programs for Linux and macOS are built and published, and the formula of Homebrew is taken to them.
 name: Release
 run-name: Release (${{ inputs.bump }})
 on:
@@ -117,3 +117,25 @@ jobs:
             printf 'The [README](https://github.com/%s/blob/%s/README.md#quickstart) says how to install it.\n' "$GITHUB_REPOSITORY" "$TAG"
           } > notes.md
           gh release create "$TAG" programs/* --verify-tag --title "Emptiness ${TAG#v}" --notes-file notes.md
+
+  homebrew:
+    needs: [version, build, publish]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || inputs.bump == 'trial' && needs.build.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: AntinomyLabs/homebrew-tap
+          # May write to that repository, and to no other.
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+      - name: Take the formula to this version
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          # A trial only sees whether the key still works.
+          if [ -z "$TAG" ]; then git push --dry-run; exit 0; fi
+          ./update.sh "${TAG#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --quiet || git commit -q -am "[feat] Emptiness ${TAG#v}"
+          git push
